@@ -1,0 +1,110 @@
+{
+  "name": "openchamber-acpx",
+  "version": "1.0.0",
+  "description": "OpenChamber extension & OpenCode V2 plugin using acpx to act as an outbound ACP client for local and remote coding agents.",
+  "license": "MIT",
+  "private": false,
+  "type": "module",
+  "homepage": "https://github.com/chen-ye/openchamber-acpx#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chen-ye/openchamber-acpx.git"
+  },
+  "bugs": {
+    "url": "https://github.com/chen-ye/openchamber-acpx/issues"
+  },
+  "keywords": [
+    "openchamber",
+    "openchamber-extension",
+    "opencode",
+    "opencode-plugin",
+    "acp",
+    "agent-client-protocol",
+    "acpx"
+  ],
+  "files": [
+    "package.json",
+    "README.md",
+    "LICENSE",
+    "dist/**",
+    "plugin/index.js",
+    "plugin/bridge.js",
+    "skills/**"
+  ],
+  "scripts": {
+    "build": "bun scripts/build.ts",
+    "check": "bunx openchamber-guest-check",
+    "typecheck": "bunx tsc --noEmit",
+    "test": "bun test",
+    "verify": "bun run typecheck && bun run build && bun test && bun run check"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.8.2"
+    },
+    "id": "openchamber-acpx",
+    "name": "ACPX",
+    "icon": "terminal-box",
+    "contributes": {
+      "statusSection": {
+        "source": {
+          "path": "/status",
+          "interval": 2500
+        },
+        "title": "ACPX",
+        "defaultExpanded": false
+      },
+      "skills": "skills",
+      "opencodePlugin": "plugin",
+      "tools": [
+        {
+          "match": "acp_delegate",
+          "name": "ACP Harness",
+          "icon": "terminal-box",
+          "title": "{input.agent} · {input.sessionKey}",
+          "subtitle": "{metadata.toolTitle}",
+          "output": "markdown"
+        },
+        {
+          "match": "acp_session",
+          "name": "ACP Session",
+          "icon": "terminal-box",
+          "title": "{input.action} · {input.agent}",
+          "subtitle": "{input.sessionKey}",
+          "output": "json"
+        }
+      ],
+      "service": {
+        "entry": "dist/service/main.js",
+        "runtime": "host",
+        "permissions": {
+          "exec": [
+            "claude",
+            "gemini",
+            "agy",
+            "opencode",
+            "npx",
+            "node",
+            "bun"
+          ]
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.1",
+    "@openchamber/sdk": "2.8.2",
+    "acpx": "^0.23.0",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.0.2"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  }
+}

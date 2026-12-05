@@ -1,0 +1,46 @@
+# dependencies (bun install)
+node_modules/
+
+# output (keep dist/ and plugin/index.js tracked for OpenChamber installs)
+out/
+*.tgz
+
+# code coverage
+coverage/
+*.lcov
+
+# logs
+logs/
+*.log
+report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+
+# dotenv environment variable files
+.env
+.env.*
+!.env.example
+
+# secrets, keys, and databases
+*.pem
+*.key
+*.p12
+*.sqlite*
+*.db
+*.duckdb
+
+# local agent/editor state
+.opencode/
+.omo/
+.claude/
+.cursor/
+
+# caches
+.eslintcache
+.cache
+*.tsbuildinfo
+
+# IntelliJ based IDEs
+.idea/
+
+# Finder (MacOS) folder config
+.DS_Store
+
