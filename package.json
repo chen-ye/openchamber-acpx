@@ -41,7 +41,7 @@
   "openchamber": {
     "apiVersion": 1,
     "engines": {
-      "openchamber": ">=2.8.2"
+      "openchamber": ">=2.9.0"
     },
     "id": "openchamber-acpx",
     "name": "ACPX",
@@ -94,7 +94,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.1",
-    "@openchamber/sdk": "2.8.2",
+    "@openchamber/sdk": "2.9.0",
     "acpx": "^0.23.0",
     "ws": "^8.23.1"
   },

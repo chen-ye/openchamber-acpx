@@ -6,7 +6,7 @@
       "name": "openchamber-acpx",
       "dependencies": {
         "@agentclientprotocol/sdk": "^2.12.1",
-        "@openchamber/sdk": "2.8.2",
+        "@openchamber/sdk": "2.9.0",
         "acpx": "^0.23.0",
         "ws": "^8.23.1",
       },
@@ -80,7 +80,7 @@
 
     "@esbuild/win32-x64": ["@esbuild/win32-x64@0.28.2", "", { "os": "win32", "cpu": "x64" }, "sha512-5ebpxr3nWMzrL/rnUI755Jkuee0bHL/Gq0WTF9lvcpv73wAp5eu8MfBUgWK9bhWvZjj7yX8etf/8tI8Ney695g=="],
 
-    "@openchamber/sdk": ["@openchamber/sdk@2.8.2", "", { "dependencies": { "zod": "^4.3.6" }, "bin": { "openchamber-guest-check": "scripts/check-guest.ts", "openchamber-guest-bundle": "scripts/bundle-guest.ts" } }, "sha512-lFBmcOfVQ3f/Mh+VVE9qhFyh8E2hhIwwvv67kjf73TtCuI3Bpec7BbiOP7LYmRW4dPLUMr7BTOoKVwbotly2XQ=="],
+    "@openchamber/sdk": ["@openchamber/sdk@2.9.0", "", { "dependencies": { "zod": "^4.3.6" }, "bin": { "openchamber-guest-check": "scripts/check-guest.ts", "openchamber-guest-bundle": "scripts/bundle-guest.ts" } }, "sha512-BqyRu5Xt75OGx8sg+ivKv4k68pXcNJUqr6ds6VA1BQYxDWC5JmXrVLMLYZwmXc+Elroee6A34SOh7QNZU/sEzA=="],
 
     "@openclaw/fs-safe": ["@openclaw/fs-safe@0.28.2", "", { "optionalDependencies": { "@openclaw/fs-safe-darwin-arm64": "0.28.2", "@openclaw/fs-safe-darwin-x64": "0.28.2", "@openclaw/fs-safe-freebsd-arm64": "0.28.2", "@openclaw/fs-safe-freebsd-x64": "0.28.2", "@openclaw/fs-safe-linux-arm64-gnu": "0.28.2", "@openclaw/fs-safe-linux-arm64-musl": "0.28.2", "@openclaw/fs-safe-linux-x64-gnu": "0.28.2", "@openclaw/fs-safe-linux-x64-musl": "0.28.2", "@openclaw/fs-safe-win32-arm64-msvc": "0.28.2", "@openclaw/fs-safe-win32-x64-msvc": "0.28.2", "jszip": "^3.10.2" } }, "sha512-E427wECKcxzy57PdDCaK4jAextCkmgq5RL8SF4osJZuSRSad/re2ES+t4toyWDpt652FsrGL/cGLmMOOmkPreg=="],
 

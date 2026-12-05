@@ -67,6 +67,7 @@ function installGuestScrollbarActivity(doc) {
 }
 var GUEST_SCROLLBAR_SCRIPT = `(${installGuestScrollbarActivity.toString()})(document);`;
 // node_modules/@openchamber/sdk/dist/workspace.js
+var GUEST_PROJECT_ICON_DATA_URL_MAX = 400000;
 var GUEST_STORAGE_KEY_MAX = 128;
 var GUEST_STORAGE_VALUE_BYTES = 65536;
 var GUEST_STORAGE_KEYS_MAX = 2000;
@@ -100,6 +101,9 @@ var GUEST_STATUS_VIEW_NOTE_MAX = 300;
 var GUEST_STATUS_VIEW_ICON = /^[a-z0-9][a-z0-9-]{0,39}$/;
 // node_modules/@openchamber/sdk/dist/host-version.js
 var OPENCHAMBER_ENGINE_PATTERN = /^(>=)?\d+\.\d+\.\d+$/;
+// node_modules/@openchamber/sdk/dist/capabilities.js
+var DECLARED_GUEST_CAPABILITIES = ["prompt", "sessions", "files", "model", "shells", "microphone"];
+
 // node_modules/@openchamber/sdk/dist/manifest.js
 var PANEL_ID = /^[a-z][a-z0-9-]*$/;
 var GUEST_SURFACE_DOCKS = ["top", "bottom", "left", "right"];
@@ -188,7 +192,6 @@ var SOURCE_CONTROL_DEFAULT_INSTANCES_MAX = 4;
 var SOURCE_CONTROL_URL_TEMPLATES_MAX = 8;
 var SOURCE_CONTROL_URL_TEMPLATE_MAX = 256;
 var SOURCE_CONTROL_URL_TOKENS = ["{owner}", "{namespace+}", "{repo}", "{number}"];
-var DECLARED_GUEST_CAPABILITIES = ["prompt", "sessions", "files", "model", "shells", "microphone"];
 var GUEST_ORIGINS_MAX = 8;
 var GUEST_FILESYSTEM_PATTERNS_MAX = 16;
 var GUEST_FILESYSTEM_PATTERN_MAX = 256;
@@ -306,6 +309,7 @@ var GUEST_POPOVER_SIDES = ["left", "right", "top", "bottom"];
 var GUEST_POPOVER_CLOSE_REASONS = ["escape", "outside", "anchor", "owner", "closed", "replaced"];
 
 // node_modules/@openchamber/sdk/dist/navigation.js
+var PROJECT_KNOWLEDGE_TABS = ["notes", "todos", "plans"];
 var GUEST_COMMIT_SHA = /^[0-9a-f]{7,64}$/i;
 var GUEST_WALKTHROUGH_BASE_MAX = 255;
 
@@ -6224,6 +6228,14 @@ function object(shape, params) {
   };
   return new ZodObject(def);
 }
+function strictObject(shape, params) {
+  return new ZodObject({
+    type: "object",
+    shape,
+    catchall: never(),
+    ...normalizeParams(params)
+  });
+}
 function looseObject(shape, params) {
   return new ZodObject({
     type: "object",
@@ -6625,6 +6637,26 @@ var sourceControlCapabilitiesSchema = object({
   revisions: boolean2().optional()
 }).strict();
 
+// node_modules/@openchamber/sdk/dist/manifest-document.js
+var packageEnvelopeSchema = union([
+  object({ openchamber: _null3() }),
+  object({ openchamber: object({}).passthrough() })
+]);
+var manifestEngineSchema = object({ engines: object({ openchamber: string2() }) });
+
+// node_modules/@openchamber/sdk/dist/tracker-capabilities.js
+var trackerCapabilitiesSchema = object({
+  multipleAccounts: boolean2().default(false),
+  stateUpdate: boolean2().default(false),
+  children: boolean2().default(false),
+  labels: boolean2().default(false),
+  priority: boolean2().default(false),
+  fields: boolean2().default(false),
+  filters: object({ people: boolean2().default(false), priority: boolean2().default(false) }).strict().default({ people: false, priority: false }),
+  projectMapping: boolean2().default(false),
+  sessionComments: boolean2().default(false)
+}).strict();
+
 // node_modules/@openchamber/sdk/dist/source-control-urls.js
 var urlTemplatesSchema = array(string2().trim().min(1)).max(SOURCE_CONTROL_URL_TEMPLATES_MAX);
 var sourceControlUrlsSchema = object({
@@ -6942,16 +6974,7 @@ var trackerSchema = object({
       scopes: array(string2().trim().min(1).max(64)).max(32).optional()
     }).strict().optional()
   }).strict().refine((auth) => auth.token !== undefined || auth.oauth !== undefined, { message: "declare token, oauth or both" }),
-  capabilities: object({
-    multipleAccounts: boolean2().default(false),
-    stateUpdate: boolean2().default(false),
-    children: boolean2().default(false),
-    labels: boolean2().default(false),
-    priority: boolean2().default(false),
-    filters: object({ people: boolean2().default(false), priority: boolean2().default(false) }).strict().default({ people: false, priority: false }),
-    projectMapping: boolean2().default(false),
-    sessionComments: boolean2().default(false)
-  }).strict(),
+  capabilities: trackerCapabilitiesSchema,
   stateFilters: array(string2().trim().regex(TRACKER_STATE_FILTER)).min(TRACKER_BASE_STATE_FILTERS.length).max(TRACKER_STATE_FILTERS_MAX).refine((filters) => new Set(filters).size === filters.length, { message: "state filters must be unique" }).refine((filters) => TRACKER_BASE_STATE_FILTERS.every((filter, index) => filters[index] === filter), {
     message: `state filters start with ${TRACKER_BASE_STATE_FILTERS.map((filter) => `"${filter}"`).join(", ")}`
   }),
@@ -7175,6 +7198,7 @@ var contributesSchema = object({
   sessionControl: object({ content: literal(true).optional(), answers: literal(true).optional() }).strict().optional(),
   instructions: literal(true).optional(),
   marks: literal(true).optional(),
+  providerAccounts: literal(true).optional(),
   skills: string2().trim().refine(isSafeAssetPath).optional(),
   opencodePlugin: string2().trim().refine(isSafeAssetPath).optional(),
   mentions: object({ label: string2().trim().min(1).max(GUEST_MENTIONS_LABEL_MAX) }).strict().optional(),
@@ -7342,7 +7366,7 @@ var openChamberManifestSchema = object({
       });
       return;
     }
-    for (const key of ["sessionControl", "instructions", "marks", "mentions", "waits"]) {
+    for (const key of ["sessionControl", "instructions", "marks", "mentions", "waits", "providerAccounts"]) {
       if (contributes[key] !== undefined && !contributes.service) {
         ctx.addIssue({
           code: "custom",
@@ -7404,10 +7428,6 @@ var packageManifestSchema = object({
   version: packageVersionSchema.optional(),
   openchamber: openChamberManifestSchema
 });
-var packageEnvelopeSchema = union([
-  object({ openchamber: _null3() }),
-  object({ openchamber: object({}).passthrough() })
-]);
 var identityBlockSchema = looseObject({
   id: string2().optional(),
   name: string2().optional(),
@@ -7476,6 +7496,19 @@ var guestSessionWorktreeSchema = union([
   boolean2(),
   object({ kind: literal("existing"), directory: identity }).strict(),
   object({ kind: literal("new"), name: string2().trim().min(1).max(200).optional(), baseBranch: string2().trim().min(1).max(200).optional() }).strict()
+]);
+var guestProjectIconSchema = discriminatedUnion("kind", [
+  object({
+    kind: literal("image"),
+    mime: string2().trim().min(1).max(100),
+    dataUrl: string2().min(1).max(GUEST_PROJECT_ICON_DATA_URL_MAX),
+    background: string2().trim().min(1).max(64).nullable()
+  }).strict(),
+  object({
+    kind: literal("symbol"),
+    symbol: string2().trim().min(1).max(64),
+    color: string2().trim().min(1).max(64).nullable()
+  }).strict()
 ]);
 var storageKey = string2().min(1).max(GUEST_STORAGE_KEY_MAX);
 var guestStorageRequestSchema = discriminatedUnion("op", [
@@ -7678,7 +7711,12 @@ var serviceHostCallSchema = discriminatedUnion("method", [
     method: literal("status.set"),
     input: object({ needsConfiguration: string2().trim().min(1).max(SERVICE_STATUS_MESSAGE_MAX).nullable() }).strict()
   }).strict(),
-  object({ method: literal("marks.set"), input: markInput }).strict()
+  object({ method: literal("marks.set"), input: markInput }).strict(),
+  object({ method: literal("providerAccounts.list"), input: object({}).strict() }).strict(),
+  object({
+    method: literal("providerAccounts.activate"),
+    input: object({ providerId: shortText, accountId: shortText, expectedActiveAccountId: shortText.optional() }).strict()
+  }).strict()
 ]);
 var mentionItemSchema = object({
   id: string2().min(1).max(MENTION_ID_MAX),
@@ -7754,6 +7792,19 @@ var guestPopoverClosedEventSchema = object({
   id: string2().regex(GUEST_POPOVER_ID),
   reason: _enum(GUEST_POPOVER_CLOSE_REASONS)
 }).strict();
+// node_modules/@openchamber/sdk/dist/navigation-schemas.js
+var guestOpenSurfacePayloadSchema = (item) => object({
+  surfaceId: string2().trim().min(1),
+  options: union([
+    strictObject({ tab: _enum(PROJECT_KNOWLEDGE_TABS), item: never().optional() }),
+    strictObject({ item, tab: never().optional() })
+  ]).nullable().catch(null).optional()
+});
+var guestOpenSessionPayloadSchema = object({
+  sessionId: string2().min(1).max(1024),
+  messageId: string2().max(128).optional().catch(undefined)
+});
+
 // node_modules/@openchamber/sdk/dist/protocol.js
 var fileBytesSchema = _instanceof(Uint8Array).refine((bytes) => bytes.byteLength <= GUEST_FILE_EDITOR_CONTENT_MAX);
 var fileTextSchema = string2().max(GUEST_FILE_EDITOR_CONTENT_MAX);
@@ -7874,6 +7925,7 @@ var microphoneOpenResultPayloadSchema = object({
 var hostResultPayloadSchema = union([
   guestStorageResultSchema,
   guestWorkspaceSnapshotSchema,
+  guestProjectIconSchema,
   shellOutputResultPayloadSchema,
   shellStopResultPayloadSchema,
   startSessionResultPayloadSchema,
@@ -7887,6 +7939,7 @@ var hostResultPayloadSchema = union([
   generateResultPayloadSchema,
   microphoneOpenResultPayloadSchema
 ]);
+var linkTargetSchema = string2().min(1).max(1024).optional();
 var attachPayloadSchema = object({
   providerId: string2().trim().regex(ATTACH_PROVIDER_ID),
   id: string2().trim().min(1).max(GUEST_ATTACH_ID_MAX),
@@ -7955,7 +8008,7 @@ var linkItemSchema = object({
   identifier: string2().trim().min(1).max(GUEST_ATTACH_ID_MAX),
   url: string2().trim().min(1).max(GUEST_ATTACH_URL_MAX).optional()
 }).strict();
-var guestItemSchema = union([messageItemSchema, sessionItemSchema, selectionItemSchema, fileItemSchema, diffItemSchema, linkItemSchema, attachPayloadSchema]).nullable();
+var guestItemSchema = union([messageItemSchema, sessionItemSchema, selectionItemSchema, fileItemSchema, diffItemSchema, linkItemSchema, attachPayloadSchema]);
 var devicePixels = number2().finite().min(0);
 var deviceContextSchema = object({
   formFactor: _enum(DEVICE_FORM_FACTORS),
@@ -7974,7 +8027,7 @@ var readyPayloadSchema = object({
   surface: _enum(["panel", "dialog", "page", "background", "status", "file", "popover", "block"]),
   connection: guestConnectionSchema,
   settings: guestSettingsSchema,
-  item: guestItemSchema,
+  item: guestItemSchema.nullable(),
   block: object({ name: string2().min(1), args: record(string2(), string2()), answered: string2().nullable() }).optional(),
   popover: object({ id: string2().min(1).max(80), data: guestPopoverDataSchema }).strict().optional(),
   features: object({
@@ -7982,7 +8035,9 @@ var readyPayloadSchema = object({
     statusControls: literal(true).optional(),
     popovers: literal(true).optional(),
     lateGenerateResults: literal(true).optional(),
-    microphone: literal(true).optional()
+    microphone: literal(true).optional(),
+    sessionLinks: literal(true).optional(),
+    openSessionAnchor: literal(true).optional()
   }).optional(),
   device: deviceContextSchema.optional()
 });
@@ -8103,7 +8158,7 @@ var hostMessageSchema = union([
     ...envelope,
     type: literal("item"),
     payload: object({
-      item: guestItemSchema
+      item: guestItemSchema.nullable()
     })
   }),
   object({
@@ -8200,7 +8255,8 @@ var guestMessageSchema = discriminatedUnion("type", [
   object({ ...envelope, type: literal("popover-open"), id: string2().min(1), payload: guestPopoverRequestSchema }),
   object({ ...envelope, type: literal("popover-close"), id: string2().min(1), payload: object({ id: string2().min(1).max(80), reason: _enum(["closed", "escape"]).optional() }).strict() }),
   object({ ...envelope, type: literal("popover-anchor"), id: string2().min(1), payload: object({ id: string2().min(1).max(80), active: boolean2() }).strict() }),
-  object({ ...envelope, type: literal("open-session"), id: string2().min(1), payload: object({ sessionId: string2().min(1).max(1024) }) }),
+  object({ ...envelope, type: literal("open-session"), id: string2().min(1), payload: guestOpenSessionPayloadSchema }),
+  object({ ...envelope, type: literal("project-icon"), id: string2().min(1), payload: object({ projectId: string2().min(1).max(1024) }) }),
   object({
     ...envelope,
     type: literal("hello")
@@ -8235,9 +8291,7 @@ var guestMessageSchema = discriminatedUnion("type", [
     ...envelope,
     type: literal("open-surface"),
     id: string2().min(1),
-    payload: object({
-      surfaceId: string2().trim().min(1).max(64)
-    })
+    payload: guestOpenSurfacePayloadSchema(guestItemSchema)
   }),
   object({
     ...envelope,
@@ -8285,8 +8339,9 @@ var guestMessageSchema = discriminatedUnion("type", [
     ...envelope,
     type: literal("session-link"),
     id: string2().min(1),
-    payload: attachPayloadSchema
+    payload: attachPayloadSchema.extend({ sessionId: linkTargetSchema })
   }),
+  object({ ...envelope, type: literal("session-unlink"), id: string2().min(1), payload: object({ url: string2().trim().min(1).max(GUEST_ATTACH_URL_MAX), sessionId: linkTargetSchema }) }),
   object({
     ...envelope,
     type: literal("close"),
@@ -8433,6 +8488,11 @@ var guestMessageSchema = discriminatedUnion("type", [
   }),
   object({ ...envelope, type: literal("microphone-close"), id: string2().min(1) })
 ]);
+// node_modules/@openchamber/sdk/dist/tracker-provider-items.js
+var TRACKER_PROVIDER_FIELDS_MAX = 20;
+var TRACKER_PROVIDER_FIELD_LABEL_MAX = 128;
+var TRACKER_PROVIDER_FIELD_VALUE_MAX = 1024;
+
 // node_modules/@openchamber/sdk/dist/source-control-reviews.js
 var SOURCE_CONTROL_REVIEW_STATES = [
   "approved",
@@ -8750,7 +8810,11 @@ var trackerUrl = string2().min(1).max(2048).refine((value) => /^https?:\/\//i.te
 var trackerCategory = _enum(["triage", "backlog", "todo", "in-progress", "done", "canceled"]);
 var trackerPriority = _enum(["none", "urgent", "high", "medium", "low"]);
 var trackerPerson = object({ name: string2().max(256).nullable(), avatarUrl: string2().max(2048).nullable() }).strict();
-var trackerContainer = object({ id: trackerText, key: string2().max(64).nullable(), name: string2().min(1).max(256) }).strict();
+var trackerContainerRef = object({ id: trackerText, key: string2().max(64).nullable(), name: string2().min(1).max(256) }).strict();
+var trackerContainer = trackerContainerRef.extend({
+  kind: _enum(["project", "board", "sprint"]).optional(),
+  parent: trackerContainerRef.nullable().optional()
+}).strict();
 var trackerState = object({ id: trackerText.nullable(), name: string2().max(256), category: trackerCategory.nullable() }).strict();
 var trackerItemFields = {
   id: trackerText,
@@ -8760,6 +8824,11 @@ var trackerItemFields = {
   state: trackerState.nullable(),
   priority: trackerPriority.nullable().optional(),
   labels: array(object({ id: trackerText, name: string2().min(1).max(256), color: string2().max(32).nullable() }).strict()).max(TRACKER_PROVIDER_LIST_MAX).optional(),
+  fields: array(object({
+    id: string2().trim().min(1).max(1024),
+    label: string2().trim().min(1).max(TRACKER_PROVIDER_FIELD_LABEL_MAX),
+    value: string2().trim().min(1).max(TRACKER_PROVIDER_FIELD_VALUE_MAX)
+  }).strict()).max(TRACKER_PROVIDER_FIELDS_MAX).refine((fields) => new Set(fields.map((field) => field.id)).size === fields.length, "Field ids must be unique").optional(),
   assignee: trackerPerson.nullable().optional(),
   container: trackerContainer.nullable().optional(),
   progress: object({ total: number2().int().nonnegative(), done: number2().int().nonnegative(), more: boolean2() }).strict().nullable().optional(),
