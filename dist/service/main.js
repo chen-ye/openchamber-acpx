@@ -9531,7 +9531,7 @@ function buildBuiltinTargets(env, homeDir) {
   const geminiBin = findExecutable("gemini", env, homeDir);
   const agyBin = findExecutable("agy", env, homeDir);
   const agyParBin = findExecutable("agy_acp_server.par", env, homeDir);
-  const agyArgv = agyBin ? [agyBin, "acp", "--process-per-session", "--app-data-dir", "antigravity-acp-opencode"] : agyParBin ? [agyParBin, ...process.platform === "linux" ? ["--uid="] : []] : ["agy", "acp", "--process-per-session", "--app-data-dir", "antigravity-acp-opencode"];
+  const agyArgv = agyBin ? [agyBin, "acp", "--process-per-session"] : agyParBin ? [agyParBin, ...process.platform === "linux" ? ["--uid="] : []] : ["agy", "acp", "--process-per-session"];
   const agyAvailable = Boolean(agyBin || agyParBin);
   const opencodeBin = findExecutable("opencode", env, homeDir);
   const opencodeArgv = opencodeBin ? [opencodeBin, "acp"] : [npxBin ?? "npx", "-y", `--package=${OPENCODE_FALLBACK_PACKAGE}`, "--", "opencode", "acp"];

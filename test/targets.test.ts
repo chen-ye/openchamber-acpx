@@ -102,8 +102,6 @@ describe('resolveTargets', () => {
       path.join(bin, 'agy'),
       'acp',
       '--process-per-session',
-      '--app-data-dir',
-      'antigravity-acp-opencode',
     ]);
 
     const remoteWs = byId.get('remote-ws');

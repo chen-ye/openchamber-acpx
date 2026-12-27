@@ -262,10 +262,10 @@ function buildBuiltinTargets(env: NodeJS.ProcessEnv, homeDir: string): ResolvedT
   const agyBin = findExecutable('agy', env, homeDir);
   const agyParBin = findExecutable('agy_acp_server.par', env, homeDir);
   const agyArgv = agyBin
-    ? [agyBin, 'acp', '--process-per-session', '--app-data-dir', 'antigravity-acp-opencode']
+    ? [agyBin, 'acp', '--process-per-session']
     : agyParBin
       ? [agyParBin, ...(process.platform === 'linux' ? ['--uid='] : [])]
-      : ['agy', 'acp', '--process-per-session', '--app-data-dir', 'antigravity-acp-opencode'];
+      : ['agy', 'acp', '--process-per-session'];
   const agyAvailable = Boolean(agyBin || agyParBin);
 
   const opencodeBin = findExecutable('opencode', env, homeDir);
