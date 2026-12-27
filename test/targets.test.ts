@@ -101,7 +101,6 @@ describe('resolveTargets', () => {
     expect(byId.get('agy')?.argv).toEqual([
       path.join(bin, 'agy'),
       'acp',
-      '--process-per-session',
     ]);
 
     const remoteWs = byId.get('remote-ws');

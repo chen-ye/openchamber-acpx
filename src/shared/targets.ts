@@ -262,10 +262,10 @@ function buildBuiltinTargets(env: NodeJS.ProcessEnv, homeDir: string): ResolvedT
   const agyBin = findExecutable('agy', env, homeDir);
   const agyParBin = findExecutable('agy_acp_server.par', env, homeDir);
   const agyArgv = agyBin
-    ? [agyBin, 'acp', '--process-per-session']
+    ? [agyBin, 'acp']
     : agyParBin
       ? [agyParBin, ...(process.platform === 'linux' ? ['--uid='] : [])]
-      : ['agy', 'acp', '--process-per-session'];
+      : ['agy', 'acp'];
   const agyAvailable = Boolean(agyBin || agyParBin);
 
   const opencodeBin = findExecutable('opencode', env, homeDir);
@@ -306,7 +306,7 @@ function buildBuiltinTargets(env: NodeJS.ProcessEnv, homeDir: string): ResolvedT
     {
       id: 'agy',
       name: 'Antigravity (ACP)',
-      description: 'Local Antigravity CLI in isolated --process-per-session ACP mode',
+      description: 'Local Antigravity CLI in native ACP mode',
       transport: 'stdio',
       isRemote: false,
       argv: agyArgv,

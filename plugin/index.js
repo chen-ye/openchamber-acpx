@@ -41802,7 +41802,7 @@ function buildBuiltinTargets(env, homeDir) {
   const geminiBin = findExecutable("gemini", env, homeDir);
   const agyBin = findExecutable("agy", env, homeDir);
   const agyParBin = findExecutable("agy_acp_server.par", env, homeDir);
-  const agyArgv = agyBin ? [agyBin, "acp", "--process-per-session"] : agyParBin ? [agyParBin, ...process.platform === "linux" ? ["--uid="] : []] : ["agy", "acp", "--process-per-session"];
+  const agyArgv = agyBin ? [agyBin, "acp"] : agyParBin ? [agyParBin, ...process.platform === "linux" ? ["--uid="] : []] : ["agy", "acp"];
   const agyAvailable = Boolean(agyBin || agyParBin);
   const opencodeBin = findExecutable("opencode", env, homeDir);
   const opencodeArgv = opencodeBin ? [opencodeBin, "acp"] : [npxBin ?? "npx", "-y", `--package=${OPENCODE_FALLBACK_PACKAGE}`, "--", "opencode", "acp"];
@@ -41839,7 +41839,7 @@ function buildBuiltinTargets(env, homeDir) {
     {
       id: "agy",
       name: "Antigravity (ACP)",
-      description: "Local Antigravity CLI in isolated --process-per-session ACP mode",
+      description: "Local Antigravity CLI in native ACP mode",
       transport: "stdio",
       isRemote: false,
       argv: agyArgv,
