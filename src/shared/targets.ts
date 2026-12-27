@@ -59,27 +59,67 @@ function defaultSearchDirs(homeDir: string): string[] {
   ];
 }
 
+function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (name in env) return env[name];
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === target) return value;
+  }
+  return undefined;
+}
+
+function executableExtensions(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  if (platform !== 'win32') return [];
+  const raw = getEnvCaseInsensitive(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD';
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const ext = trimmed.startsWith('.') ? trimmed : `.${trimmed}`;
+    const key = ext.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(ext);
+  }
+  return out;
+}
+
+function resolveExecutableCandidate(basePath: string, exts: readonly string[]): string | undefined {
+  if (isExecutableFile(basePath)) return basePath;
+  const lower = basePath.toLowerCase();
+  for (const ext of exts) {
+    if (lower.endsWith(ext.toLowerCase())) continue;
+    const candidate = `${basePath}${ext}`;
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 export function findExecutable(
   command: string,
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
 ): string | undefined {
   if (!command) return undefined;
+  const exts = executableExtensions(env, platform);
   if (command.includes('/') || command.includes('\\') || path.isAbsolute(command)) {
-    const expanded = expandHome(command, homeDir);
-    return isExecutableFile(expanded) ? expanded : undefined;
+    return resolveExecutableCandidate(expandHome(command, homeDir), exts);
   }
 
-  const pathDirs = (env.PATH ?? '')
-    .split(path.delimiter)
+  const rawPath = getEnvCaseInsensitive(env, 'PATH') ?? '';
+  const delimiter = platform === 'win32' ? ';' : path.delimiter;
+  const pathDirs = rawPath
+    .split(delimiter)
     .map((dir) => dir.trim())
     .filter(Boolean);
   const seen = new Set<string>();
   for (const dir of [...pathDirs, ...defaultSearchDirs(homeDir)]) {
     if (seen.has(dir)) continue;
     seen.add(dir);
-    const candidate = path.join(dir, command);
-    if (isExecutableFile(candidate)) return candidate;
+    const found = resolveExecutableCandidate(path.join(dir, command), exts);
+    if (found) return found;
   }
   return undefined;
 }

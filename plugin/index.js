@@ -3278,15 +3278,15 @@ var init_temp_workspace_admission = __esm(() => {
 });
 
 // plugin/src/index.ts
-import { existsSync as existsSync3 } from "node:fs";
-import path76 from "node:path";
+import { existsSync as existsSync4 } from "node:fs";
+import path77 from "node:path";
 import { fileURLToPath as fileURLToPath5 } from "node:url";
 
 // src/plugin/manager.ts
 import { randomBytes as randomBytes2, randomUUID as randomUUID12 } from "node:crypto";
 import http from "node:http";
-import os7 from "node:os";
-import path75 from "node:path";
+import os8 from "node:os";
+import path76 from "node:path";
 
 // node_modules/acpx/dist/agent-registry-CxpAF3nI.js
 import fs from "node:fs";
@@ -41604,6 +41604,9 @@ function defaultTargetsFilePath(homeDir = os6.homedir()) {
 function defaultAcpxStateDir(homeDir = os6.homedir()) {
   return path74.join(homeDir, ".acpx");
 }
+function defaultAcpxSessionsDir(homeDir = os6.homedir()) {
+  return path74.join(defaultAcpxStateDir(homeDir), "sessions");
+}
 function defaultCookieJarDir(homeDir = os6.homedir()) {
   return path74.join(defaultAcpxStateDir(homeDir), "cookies");
 }
@@ -41622,22 +41625,66 @@ function defaultSearchDirs(homeDir) {
     "/bin"
   ];
 }
-function findExecutable(command, env = process.env, homeDir = os6.homedir()) {
+function getEnvCaseInsensitive(env, name) {
+  if (name in env)
+    return env[name];
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === target)
+      return value;
+  }
+  return;
+}
+function executableExtensions(env, platform) {
+  if (platform !== "win32")
+    return [];
+  const raw = getEnvCaseInsensitive(env, "PATHEXT") ?? ".COM;.EXE;.BAT;.CMD";
+  const out = [];
+  const seen = new Set;
+  for (const part of raw.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed)
+      continue;
+    const ext = trimmed.startsWith(".") ? trimmed : `.${trimmed}`;
+    const key = ext.toLowerCase();
+    if (seen.has(key))
+      continue;
+    seen.add(key);
+    out.push(ext);
+  }
+  return out;
+}
+function resolveExecutableCandidate(basePath, exts) {
+  if (isExecutableFile(basePath))
+    return basePath;
+  const lower = basePath.toLowerCase();
+  for (const ext of exts) {
+    if (lower.endsWith(ext.toLowerCase()))
+      continue;
+    const candidate = `${basePath}${ext}`;
+    if (isExecutableFile(candidate))
+      return candidate;
+  }
+  return;
+}
+function findExecutable(command, env = process.env, homeDir = os6.homedir(), platform = process.platform) {
   if (!command)
     return;
+  const exts = executableExtensions(env, platform);
   if (command.includes("/") || command.includes("\\") || path74.isAbsolute(command)) {
-    const expanded = expandHome(command, homeDir);
-    return isExecutableFile(expanded) ? expanded : undefined;
+    return resolveExecutableCandidate(expandHome(command, homeDir), exts);
   }
-  const pathDirs = (env.PATH ?? "").split(path74.delimiter).map((dir) => dir.trim()).filter(Boolean);
+  const rawPath = getEnvCaseInsensitive(env, "PATH") ?? "";
+  const delimiter = platform === "win32" ? ";" : path74.delimiter;
+  const pathDirs = rawPath.split(delimiter).map((dir) => dir.trim()).filter(Boolean);
   const seen = new Set;
   for (const dir of [...pathDirs, ...defaultSearchDirs(homeDir)]) {
     if (seen.has(dir))
       continue;
     seen.add(dir);
-    const candidate = path74.join(dir, command);
-    if (isExecutableFile(candidate))
-      return candidate;
+    const found = resolveExecutableCandidate(path74.join(dir, command), exts);
+    if (found)
+      return found;
   }
   return;
 }
@@ -41978,6 +42025,35 @@ function buildAgentRegistry(targets) {
   return createAgentRegistry({ overrides });
 }
 
+// src/shared/session-store-view.ts
+import { existsSync as existsSync3, readdirSync as readdirSync3, readFileSync as readFileSync4, renameSync, writeFileSync as writeFileSync2 } from "node:fs";
+import os7 from "node:os";
+import path75 from "node:path";
+function readSavedAcpxSessionOptions(acpxRecordId, options = {}) {
+  const homeDir = options.homeDir ?? os7.homedir();
+  const dir = options.sessionsDir ?? defaultAcpxSessionsDir(homeDir);
+  if (!existsSync3(dir))
+    return;
+  const candidates = [
+    path75.join(dir, `${encodeURIComponent(acpxRecordId)}.json`),
+    path75.join(dir, `${acpxRecordId}.json`)
+  ];
+  const filePath = candidates.find((candidate) => existsSync3(candidate));
+  if (!filePath)
+    return;
+  try {
+    const parsed = JSON.parse(readFileSync4(filePath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || !parsed.acpx)
+      return;
+    return {
+      currentModelId: typeof parsed.acpx.current_model_id === "string" ? parsed.acpx.current_model_id : undefined,
+      configOptions: Array.isArray(parsed.acpx.config_options) ? parsed.acpx.config_options : undefined
+    };
+  } catch {
+    return;
+  }
+}
+
 // src/plugin/elicitation.ts
 var MACHINE_TITLE_RE = /^(boolean|string|number|integer|array|object)(\s+with\b.*|\s+in\b.*)?$/i;
 function pickFieldTitle(key, prop) {
@@ -42116,6 +42192,10 @@ async function runSessionElicitation(formDomain, sessionID, titlePrefix, request
 // src/plugin/manager.ts
 var EVENT_RING_MAX = 200;
 var DEFAULT_PROMPT_TIMEOUT_SEC = 1800;
+var TARGETS_CONTEXT_HEADER = `
+
+Configured ACP targets:
+`;
 
 class AcpHarnessManager {
   instanceId;
@@ -42123,6 +42203,7 @@ class AcpHarnessManager {
   localRuntime;
   remoteRuntime;
   sessions = new Map;
+  sessionsDir;
   liveDir;
   server = null;
   registration = null;
@@ -42141,7 +42222,8 @@ class AcpHarnessManager {
         return buildAgentRegistry(targets).list();
       }
     };
-    const stateDir = host.sessionsDir ? path75.dirname(host.sessionsDir) : defaultAcpxStateDir(host.homeDir);
+    const stateDir = host.sessionsDir ? path76.dirname(host.sessionsDir) : defaultAcpxStateDir(host.homeDir);
+    this.sessionsDir = host.sessionsDir ?? path76.join(stateDir, "sessions");
     const factory = deps.runtimeFactory ?? ((opts) => new AcpxRuntime({
       cwd: opts.cwd,
       sessionStore: createFileSessionStore({ stateDir }),
@@ -42199,7 +42281,7 @@ class AcpHarnessManager {
   listTargets(cwd = this.host.directory) {
     return resolveTargets({
       cwd,
-      homeDir: this.host.homeDir ?? os7.homedir(),
+      homeDir: this.host.homeDir ?? os8.homedir(),
       env: process.env,
       targetsFilePath: this.host.targetsFilePath ?? defaultTargetsFilePath(this.host.homeDir),
       bridgeScriptPath: this.host.bridgeScriptPath
@@ -42211,11 +42293,13 @@ class AcpHarnessManager {
       const status = !t.available ? `unavailable: ${t.unavailableReason}` : t.authIssue ? `auth warning: ${t.authIssue}` : "ready";
       return `- ${t.id} [${t.transport}${t.isRemote ? ", remote" : ", local"}] (${status}): ${t.description}`;
     });
-    return `
-
-Configured ACP targets:
-${lines.join(`
+    return `${TARGETS_CONTEXT_HEADER}${lines.join(`
 `)}`;
+  }
+  applyDelegateToolDescription(existingDescription) {
+    const markerIdx = existingDescription.indexOf(TARGETS_CONTEXT_HEADER);
+    const base = markerIdx >= 0 ? existingDescription.slice(0, markerIdx) : existingDescription;
+    return `${base}${this.buildDelegateToolContextSuffix()}`;
   }
   hasActiveTurns() {
     for (const entry of this.sessions.values()) {
@@ -42229,7 +42313,7 @@ ${lines.join(`
     for (const entry of this.sessions.values()) {
       if (entry.state === "running" && entry.activeTurn) {
         active.push({
-          title: `${entry.agent} · ${entry.sessionKey}`,
+          title: entry.label ?? `${entry.agent} · ${entry.sessionKey}`,
           description: entry.toolTitle ?? "Running ACP turn"
         });
       }
@@ -42259,12 +42343,14 @@ ${lines.join(`
       throw new Error("ACP plugin manager has been shut down.");
     const signal = context.signal;
     const agent = input.agent.trim();
-    const sessionKey = (input.sessionKey ?? "default").trim() || "default";
-    const cwd = path75.resolve(input.cwd ?? this.host.directory);
+    const requestId = randomUUID12();
+    const explicitSessionKey = input.sessionKey?.trim() || undefined;
+    const ensureMode = input.mode ?? (explicitSessionKey ? "persistent" : "oneshot");
+    const sessionKey = explicitSessionKey ?? (ensureMode === "oneshot" ? `oneshot-${requestId.slice(0, 8)}` : "default");
+    const cwd = path76.resolve(input.cwd ?? this.host.directory);
     const target = this.resolveTargetForCall(agent, cwd);
     const runtime = target.isRemote ? this.remoteRuntime : this.localRuntime;
-    const ensureMode = input.mode ?? "persistent";
-    const requestId = randomUUID12();
+    const runInBackground = input.background ?? true;
     const ensureInput = {
       sessionKey,
       agent: target.id,
@@ -42273,17 +42359,28 @@ ${lines.join(`
       ...input.model ? { sessionOptions: { model: input.model } } : {}
     };
     const handle = await runtime.ensureSession(ensureInput);
-    const entry = this.upsertEntry(target, runtime, handle, sessionKey, cwd);
+    const entry = this.upsertEntry(target, runtime, handle, sessionKey, cwd, ensureMode === "oneshot" ? requestId : undefined);
+    const label = input.description?.trim();
+    entry.label = label || undefined;
+    const savedOptions = (input.model || input.effort) && handle.acpxRecordId ? readSavedAcpxSessionOptions(handle.acpxRecordId, {
+      sessionsDir: this.sessionsDir,
+      homeDir: this.host.homeDir
+    }) : undefined;
     if (input.agentMode && runtime.setMode) {
       await runtime.setMode({ handle, mode: input.agentMode });
     }
-    if (input.model && runtime.setModel) {
+    if (input.model && runtime.setModel && savedOptions?.currentModelId !== input.model) {
       await runtime.setModel({ handle, model: input.model });
     }
     if (input.effort && runtime.setConfigOption) {
-      await runtime.setConfigOption({ handle, key: "reasoning_effort", value: input.effort });
+      const effortKey = resolveEffortConfigOptionKey(savedOptions?.configOptions);
+      if (!effortKey) {
+        const advertised = (savedOptions?.configOptions ?? []).map((opt) => opt.id).filter((id) => Boolean(id));
+        throw new Error(`ACP target "${target.id}" does not advertise a thinking/effort config option (advertised: ${advertised.join(", ")})`);
+      }
+      await runtime.setConfigOption({ handle, key: effortKey, value: input.effort });
     }
-    const onPermissionRequest = this.createPermissionHandler(target.id, sessionKey, context);
+    const onPermissionRequest = this.createPermissionHandler(entry, target.id, sessionKey, context);
     const onElicitation = this.createElicitationHandler(target.name, context);
     const timeoutMs = (input.timeoutSec ?? DEFAULT_PROMPT_TIMEOUT_SEC) * 1000;
     const turn = runtime.startTurn({
@@ -42301,8 +42398,8 @@ ${lines.join(`
     entry.startedAt = Date.now();
     entry.updatedAt = entry.startedAt;
     entry.error = undefined;
-    entry.toolTitle = `Starting ${target.id} (${target.transport})`;
-    if (input.background) {
+    entry.toolTitle = label || `Starting ${target.id} (${target.transport})`;
+    if (runInBackground) {
       const onStartAbort = () => {
         turn.cancel({ reason: "Background startup aborted" }).catch(() => {});
       };
@@ -42311,14 +42408,17 @@ ${lines.join(`
         await turn.promptStarted;
       } catch (err) {
         entry.activeTurn = null;
-        entry.state = "error";
+        entry.state = ensureMode === "oneshot" ? "closed" : "error";
         entry.error = err instanceof Error ? err.message : String(err);
         entry.updatedAt = Date.now();
+        if (ensureMode === "oneshot") {
+          await runtime.close({ handle, reason: "Oneshot startup failed" }).catch(() => {});
+        }
         throw err;
       } finally {
         signal.removeEventListener("abort", onStartAbort);
       }
-      this.runBackgroundTurn(entry, turn, context.sessionID);
+      this.runBackgroundTurn(entry, turn, context.sessionID, ensureMode);
       const output = `Started **${target.id}** (${target.transport}) turn in background for session \`${sessionKey}\` (\`requestId\`: \`${requestId}\`). You will be woken automatically on completion, or you can inspect/cancel via \`acp_session\`.`;
       return {
         content: output,
@@ -42390,7 +42490,7 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
     }
   }
   async sessionAction(input) {
-    const cwd = path75.resolve(input.cwd ?? this.host.directory);
+    const cwd = path76.resolve(input.cwd ?? this.host.directory);
     if (input.action === "list") {
       const payload = this.getStatusPayload();
       return {
@@ -42403,7 +42503,7 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
       throw new Error(`Parameter "agent" is required for acp_session action "${input.action}"`);
     }
     const sessionKey = (input.sessionKey ?? "default").trim() || "default";
-    const entry = await this.findOrEnsureEntry(agent, sessionKey, cwd);
+    const entry = this.requireExistingEntry(agent, sessionKey, cwd);
     switch (input.action) {
       case "status": {
         const runtimeStatus = entry.runtime.getStatus ? await entry.runtime.getStatus({ handle: entry.handle }).catch(() => {
@@ -42531,31 +42631,35 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
     }
     return found;
   }
-  async findOrEnsureEntry(agent, sessionKey, cwd) {
-    const key = sessionMapKey(agent, cwd, sessionKey);
-    const existing = this.sessions.get(key);
-    if (existing)
-      return existing;
-    const target = this.resolveTargetForCall(agent, cwd);
-    const runtime = target.isRemote ? this.remoteRuntime : this.localRuntime;
-    const handle = await runtime.ensureSession({
-      sessionKey,
-      agent: target.id,
-      mode: "persistent",
-      cwd
-    });
-    return this.upsertEntry(target, runtime, handle, sessionKey, cwd);
+  requireExistingEntry(agent, sessionKey, cwd) {
+    const resolvedCwd = path76.resolve(cwd);
+    const persistent = this.sessions.get(sessionMapKey(agent, resolvedCwd, sessionKey));
+    if (persistent)
+      return persistent;
+    let latestRunning;
+    for (const entry of this.sessions.values()) {
+      if (entry.agent !== agent || entry.cwd !== resolvedCwd || entry.sessionKey !== sessionKey)
+        continue;
+      if (entry.state !== "running")
+        continue;
+      if (!latestRunning || entry.updatedAt > latestRunning.updatedAt) {
+        latestRunning = entry;
+      }
+    }
+    if (latestRunning)
+      return latestRunning;
+    throw new Error(`No managed session found for ${agent} · ${sessionKey} in ${resolvedCwd}. Start one with acp_delegate first.`);
   }
-  upsertEntry(target, runtime, handle, sessionKey, cwd) {
-    const key = sessionMapKey(target.id, cwd, sessionKey);
-    const existing = this.sessions.get(key);
+  upsertEntry(target, runtime, handle, sessionKey, cwd, oneshotRequestId) {
+    const key = sessionMapKey(target.id, cwd, sessionKey, oneshotRequestId);
+    const existing = oneshotRequestId ? undefined : this.sessions.get(key);
     if (existing) {
       existing.handle = handle;
       existing.updatedAt = Date.now();
       return existing;
     }
     const created = {
-      id: `${target.id}:${cwd}:${sessionKey}`,
+      id: oneshotRequestId ? `${target.id}:${cwd}:${sessionKey}:oneshot:${oneshotRequestId}` : `${target.id}:${cwd}:${sessionKey}`,
       agent: target.id,
       sessionKey,
       cwd,
@@ -42586,6 +42690,7 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
   async consumeTurn(entry, turn, onProgress) {
     const chunks = [];
     const toolSummary = [];
+    let rollingTail = "";
     let lastProgressAt = 0;
     const drainEvents = (async () => {
       for await (const ev of turn.events) {
@@ -42594,7 +42699,8 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
           this.pushBufferedEvent(entry, mapped);
           if (mapped.type === "text_delta") {
             chunks.push(mapped.text);
-            entry.lastText = chunks.join("").slice(-240);
+            rollingTail = (rollingTail + mapped.text).slice(-240);
+            entry.lastText = rollingTail;
           } else if (mapped.type === "tool_call") {
             const title = mapped.title ?? mapped.text;
             entry.toolTitle = title;
@@ -42633,13 +42739,14 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
     entry.updatedAt = Date.now();
     return { text: chunks.join(""), toolSummary, result };
   }
-  async runBackgroundTurn(entry, turn, parentSessionID) {
+  async runBackgroundTurn(entry, turn, parentSessionID, ensureMode) {
+    const description = entry.label ?? `${entry.agent} · ${entry.sessionKey}`;
     try {
       const { text, toolSummary, result } = await this.consumeTurn(entry, turn);
       const body = result.status === "failed" ? `Error: ${result.error.message}` : formatTurnMarkdown(entry.target, entry.sessionKey, turn.requestId, text, toolSummary);
       await this.host.session.synthetic({
         sessionID: parentSessionID,
-        description: `${entry.agent} · ${entry.sessionKey}`,
+        description,
         text: `<acp-result agent="${entry.agent}" sessionKey="${entry.sessionKey}" requestId="${turn.requestId}" status="${result.status}">
 ${body}
 </acp-result>`,
@@ -42658,7 +42765,7 @@ ${body}
       entry.updatedAt = Date.now();
       await this.host.session.synthetic({
         sessionID: parentSessionID,
-        description: `${entry.agent} · ${entry.sessionKey}`,
+        description,
         text: `<acp-result agent="${entry.agent}" sessionKey="${entry.sessionKey}" requestId="${turn.requestId}" status="failed">
 ${message}
 </acp-result>`,
@@ -42674,9 +42781,13 @@ ${message}
       if (entry.activeTurn === turn) {
         entry.activeTurn = null;
       }
+      if (ensureMode === "oneshot") {
+        entry.state = "closed";
+        await entry.runtime.close({ handle: entry.handle, reason: "Oneshot completed" }).catch(() => {});
+      }
     }
   }
-  createPermissionHandler(agentId, sessionKey, context) {
+  createPermissionHandler(entry, agentId, sessionKey, context) {
     return async (request, { signal }) => {
       const toolCall = request.raw.toolCall;
       if (toolCall.toolCallId?.startsWith("interaction_") || signal.aborted) {
@@ -42706,7 +42817,12 @@ ${message}
         });
         const allowOpt = request.raw.options.find((opt) => opt.kind === "allow_once") ?? request.raw.options.find((opt) => opt.kind === "allow_always");
         return allowOpt ? { outcome: "selected", optionId: allowOpt.optionId } : { outcome: "allow_once" };
-      } catch {
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.pushBufferedEvent(entry, {
+          type: "error",
+          text: `Permission rejected for ${title}: ${message}`
+        });
         return signal.aborted ? { outcome: "cancel" } : { outcome: "reject_once" };
       }
     };
@@ -42765,8 +42881,15 @@ ${message}
     res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ ok: false, error: "Not found" }));
   }
 }
-function sessionMapKey(agent, cwd, sessionKey) {
-  return `${agent}\x00${path75.resolve(cwd)}\x00${sessionKey}`;
+function sessionMapKey(agent, cwd, sessionKey, oneshotRequestId) {
+  const base = `${agent}\x00${path76.resolve(cwd)}\x00${sessionKey}`;
+  return oneshotRequestId ? `${base}\x00oneshot\x00${oneshotRequestId}` : base;
+}
+function resolveEffortConfigOptionKey(configOptions) {
+  if (!configOptions || configOptions.length === 0)
+    return "reasoning_effort";
+  const match = configOptions.find((opt) => opt.category === "thought_level" && opt.id) ?? configOptions.find((opt) => opt.id === "thought_level") ?? configOptions.find((opt) => opt.id === "reasoning_effort");
+  return match?.id;
 }
 function mapRuntimeEvent(ev) {
   switch (ev.type) {
@@ -42834,12 +42957,12 @@ function readRequestJson(req) {
 
 // plugin/src/index.ts
 function resolveBridgeScriptPath() {
-  const here = path76.dirname(fileURLToPath5(import.meta.url));
+  const here = path77.dirname(fileURLToPath5(import.meta.url));
   const candidates = [
-    path76.resolve(here, "bridge.js"),
-    path76.resolve(here, "..", "dist", "bridge", "main.js")
+    path77.resolve(here, "bridge.js"),
+    path77.resolve(here, "..", "dist", "bridge", "main.js")
   ];
-  return candidates.find((candidate) => existsSync3(candidate));
+  return candidates.find((candidate) => existsSync4(candidate));
 }
 function createAcpHarnessesPlugin(deps) {
   return {
@@ -42858,7 +42981,7 @@ function createAcpHarnessesPlugin(deps) {
       await ctx.tool.transform((tools) => {
         tools.add({
           name: "acp_delegate",
-          description: "Delegate a task to an external ACP agent harness (local stdio like claude, gemini, agy, opencode, or remote ws/http endpoints configured in ~/.config/openchamber-acpx/targets.json). Persistent sessions preserve context across turns; use background=true for long independent tasks.",
+          description: "Delegate a task to an external ACP agent harness (local stdio like claude, gemini, agy, opencode, or remote ws/http endpoints configured in ~/.config/openchamber-acpx/targets.json). Starts a fresh isolated oneshot session in the background by default and wakes this session via synthetic notification when done; pass sessionKey to reuse a persistent session across turns.",
           options: { codemode: false },
           input: {
             type: "object",
@@ -42873,14 +42996,18 @@ function createAcpHarnessesPlugin(deps) {
                 type: "string",
                 description: "Prompt instructions to send to the ACP harness."
               },
+              description: {
+                type: "string",
+                description: "Optional short 3-5 word label for the task, displayed in status and wake notifications."
+              },
               sessionKey: {
                 type: "string",
-                description: 'Logical session name within the workspace (defaults to "default").'
+                description: "Logical persistent session name within the workspace. Omit to run a fresh isolated oneshot session."
               },
               mode: {
                 type: "string",
                 enum: ["persistent", "oneshot"],
-                description: 'Use "persistent" (default) to retain context across calls, or "oneshot" for stateless runs.'
+                description: 'Defaults to "persistent" when sessionKey is passed, or "oneshot" when sessionKey is omitted.'
               },
               cwd: {
                 type: "string",
@@ -42892,7 +43019,7 @@ function createAcpHarnessesPlugin(deps) {
               },
               effort: {
                 type: "string",
-                description: 'Optional reasoning effort config value (e.g. "low", "medium", "high").'
+                description: 'Optional reasoning/thinking effort value (maps to the harness config option such as "thought_level" or "reasoning_effort").'
               },
               agentMode: {
                 type: "string",
@@ -42900,7 +43027,7 @@ function createAcpHarnessesPlugin(deps) {
               },
               background: {
                 type: "boolean",
-                description: "Return once the prompt starts and wake this session via synthetic notification when done."
+                description: "Defaults to true: return once the prompt starts and wake this session via synthetic notification when done. Pass false to block until completion."
               },
               timeoutSec: {
                 type: "number",
@@ -42963,7 +43090,7 @@ function createAcpHarnessesPlugin(deps) {
         const delegateTool = event.tools?.acp_delegate;
         if (!delegateTool)
           return;
-        delegateTool.description = `${delegateTool.description}${manager.buildDelegateToolContextSuffix()}`;
+        delegateTool.description = manager.applyDelegateToolDescription(delegateTool.description);
       };
       await ctx.session.hook("context", injectTargetsContext);
       await ctx.session.hook("compaction", injectTargetsContext);

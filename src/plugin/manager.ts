@@ -27,6 +27,7 @@ import {
   defaultTargetsFilePath,
   resolveTargets,
 } from '../shared/targets.ts';
+import { readSavedAcpxSessionOptions } from '../shared/session-store-view.ts';
 import type {
   BufferedTurnEvent,
   LivePluginRegistration,
@@ -38,6 +39,7 @@ import { runSessionElicitation, type SessionFormDomain } from './elicitation.ts'
 
 const EVENT_RING_MAX = 200;
 const DEFAULT_PROMPT_TIMEOUT_SEC = 1800;
+const TARGETS_CONTEXT_HEADER = '\n\nConfigured ACP targets:\n';
 
 export interface OpenCodeToolCallContext {
   readonly sessionID: string;
@@ -81,6 +83,7 @@ export interface OpenCodePluginBridgeContext {
 export interface AcpDelegateInput {
   readonly agent: string;
   readonly prompt: string;
+  readonly description?: string;
   readonly sessionKey?: string;
   readonly mode?: 'persistent' | 'oneshot';
   readonly cwd?: string;
@@ -109,6 +112,7 @@ interface ManagedSessionEntry {
   readonly target: ResolvedTarget;
   readonly runtime: AcpRuntimeLike;
   handle: AcpRuntimeHandle;
+  label?: string;
   state: LiveSessionSnapshot['state'];
   requestId?: string;
   toolTitle?: string;
@@ -139,6 +143,7 @@ export class AcpHarnessManager {
   private readonly localRuntime: AcpRuntimeLike;
   private readonly remoteRuntime: AcpRuntimeLike;
   private readonly sessions = new Map<string, ManagedSessionEntry>();
+  private readonly sessionsDir: string;
   private readonly liveDir: string;
   private server: http.Server | null = null;
   private registration: LivePluginRegistration | null = null;
@@ -164,6 +169,7 @@ export class AcpHarnessManager {
     };
 
     const stateDir = host.sessionsDir ? path.dirname(host.sessionsDir) : defaultAcpxStateDir(host.homeDir);
+    this.sessionsDir = host.sessionsDir ?? path.join(stateDir, 'sessions');
     const factory: RuntimeFactory =
       deps.runtimeFactory ??
       ((opts) =>
@@ -243,7 +249,13 @@ export class AcpHarnessManager {
           : 'ready';
       return `- ${t.id} [${t.transport}${t.isRemote ? ', remote' : ', local'}] (${status}): ${t.description}`;
     });
-    return `\n\nConfigured ACP targets:\n${lines.join('\n')}`;
+    return `${TARGETS_CONTEXT_HEADER}${lines.join('\n')}`;
+  }
+
+  applyDelegateToolDescription(existingDescription: string): string {
+    const markerIdx = existingDescription.indexOf(TARGETS_CONTEXT_HEADER);
+    const base = markerIdx >= 0 ? existingDescription.slice(0, markerIdx) : existingDescription;
+    return `${base}${this.buildDelegateToolContextSuffix()}`;
   }
 
   hasActiveTurns(): boolean {
@@ -258,7 +270,7 @@ export class AcpHarnessManager {
     for (const entry of this.sessions.values()) {
       if (entry.state === 'running' && entry.activeTurn) {
         active.push({
-          title: `${entry.agent} · ${entry.sessionKey}`,
+          title: entry.label ?? `${entry.agent} · ${entry.sessionKey}`,
           description: entry.toolTitle ?? 'Running ACP turn',
         });
       }
@@ -296,12 +308,15 @@ export class AcpHarnessManager {
     // Read context.signal immediately to opt into OpenCode cooperative stop semantics.
     const signal = context.signal;
     const agent = input.agent.trim();
-    const sessionKey = (input.sessionKey ?? 'default').trim() || 'default';
+    const requestId = randomUUID();
+    const explicitSessionKey = input.sessionKey?.trim() || undefined;
+    const ensureMode = input.mode ?? (explicitSessionKey ? 'persistent' : 'oneshot');
+    const sessionKey =
+      explicitSessionKey ?? (ensureMode === 'oneshot' ? `oneshot-${requestId.slice(0, 8)}` : 'default');
     const cwd = path.resolve(input.cwd ?? this.host.directory);
     const target = this.resolveTargetForCall(agent, cwd);
     const runtime = target.isRemote ? this.remoteRuntime : this.localRuntime;
-    const ensureMode = input.mode ?? 'persistent';
-    const requestId = randomUUID();
+    const runInBackground = input.background ?? true;
 
     const ensureInput: AcpRuntimeEnsureInput = {
       sessionKey,
@@ -311,19 +326,45 @@ export class AcpHarnessManager {
       ...(input.model ? { sessionOptions: { model: input.model } } : {}),
     };
     const handle = await runtime.ensureSession(ensureInput);
-    const entry = this.upsertEntry(target, runtime, handle, sessionKey, cwd);
+    const entry = this.upsertEntry(
+      target,
+      runtime,
+      handle,
+      sessionKey,
+      cwd,
+      ensureMode === 'oneshot' ? requestId : undefined,
+    );
+    const label = input.description?.trim();
+    entry.label = label || undefined;
+
+    const savedOptions =
+      (input.model || input.effort) && handle.acpxRecordId
+        ? readSavedAcpxSessionOptions(handle.acpxRecordId, {
+            sessionsDir: this.sessionsDir,
+            homeDir: this.host.homeDir,
+          })
+        : undefined;
 
     if (input.agentMode && runtime.setMode) {
       await runtime.setMode({ handle, mode: input.agentMode });
     }
-    if (input.model && runtime.setModel) {
+    if (input.model && runtime.setModel && savedOptions?.currentModelId !== input.model) {
       await runtime.setModel({ handle, model: input.model });
     }
     if (input.effort && runtime.setConfigOption) {
-      await runtime.setConfigOption({ handle, key: 'reasoning_effort', value: input.effort });
+      const effortKey = resolveEffortConfigOptionKey(savedOptions?.configOptions);
+      if (!effortKey) {
+        const advertised = (savedOptions?.configOptions ?? [])
+          .map((opt) => opt.id)
+          .filter((id): id is string => Boolean(id));
+        throw new Error(
+          `ACP target "${target.id}" does not advertise a thinking/effort config option (advertised: ${advertised.join(', ')})`,
+        );
+      }
+      await runtime.setConfigOption({ handle, key: effortKey, value: input.effort });
     }
 
-    const onPermissionRequest = this.createPermissionHandler(target.id, sessionKey, context);
+    const onPermissionRequest = this.createPermissionHandler(entry, target.id, sessionKey, context);
     const onElicitation = this.createElicitationHandler(target.name, context);
     const timeoutMs = (input.timeoutSec ?? DEFAULT_PROMPT_TIMEOUT_SEC) * 1000;
 
@@ -343,9 +384,9 @@ export class AcpHarnessManager {
     entry.startedAt = Date.now();
     entry.updatedAt = entry.startedAt;
     entry.error = undefined;
-    entry.toolTitle = `Starting ${target.id} (${target.transport})`;
+    entry.toolTitle = label || `Starting ${target.id} (${target.transport})`;
 
-    if (input.background) {
+    if (runInBackground) {
       const onStartAbort = () => {
         void turn.cancel({ reason: 'Background startup aborted' }).catch(() => {});
       };
@@ -354,15 +395,18 @@ export class AcpHarnessManager {
         await turn.promptStarted;
       } catch (err) {
         entry.activeTurn = null;
-        entry.state = 'error';
+        entry.state = ensureMode === 'oneshot' ? 'closed' : 'error';
         entry.error = err instanceof Error ? err.message : String(err);
         entry.updatedAt = Date.now();
+        if (ensureMode === 'oneshot') {
+          await runtime.close({ handle, reason: 'Oneshot startup failed' }).catch(() => {});
+        }
         throw err;
       } finally {
         signal.removeEventListener('abort', onStartAbort);
       }
 
-      void this.runBackgroundTurn(entry, turn, context.sessionID);
+      void this.runBackgroundTurn(entry, turn, context.sessionID, ensureMode);
       const output = `Started **${target.id}** (${target.transport}) turn in background for session \`${sessionKey}\` (\`requestId\`: \`${requestId}\`). You will be woken automatically on completion, or you can inspect/cancel via \`acp_session\`.`;
       return {
         content: output,
@@ -456,7 +500,7 @@ export class AcpHarnessManager {
       throw new Error(`Parameter "agent" is required for acp_session action "${input.action}"`);
     }
     const sessionKey = (input.sessionKey ?? 'default').trim() || 'default';
-    const entry = await this.findOrEnsureEntry(agent, sessionKey, cwd);
+    const entry = this.requireExistingEntry(agent, sessionKey, cwd);
 
     switch (input.action) {
       case 'status': {
@@ -583,20 +627,22 @@ export class AcpHarnessManager {
     return found;
   }
 
-  private async findOrEnsureEntry(agent: string, sessionKey: string, cwd: string): Promise<ManagedSessionEntry> {
-    const key = sessionMapKey(agent, cwd, sessionKey);
-    const existing = this.sessions.get(key);
-    if (existing) return existing;
+  private requireExistingEntry(agent: string, sessionKey: string, cwd: string): ManagedSessionEntry {
+    const resolvedCwd = path.resolve(cwd);
+    const persistent = this.sessions.get(sessionMapKey(agent, resolvedCwd, sessionKey));
+    if (persistent) return persistent;
 
-    const target = this.resolveTargetForCall(agent, cwd);
-    const runtime = target.isRemote ? this.remoteRuntime : this.localRuntime;
-    const handle = await runtime.ensureSession({
-      sessionKey,
-      agent: target.id,
-      mode: 'persistent',
-      cwd,
-    });
-    return this.upsertEntry(target, runtime, handle, sessionKey, cwd);
+    let latestRunning: ManagedSessionEntry | undefined;
+    for (const entry of this.sessions.values()) {
+      if (entry.agent !== agent || entry.cwd !== resolvedCwd || entry.sessionKey !== sessionKey) continue;
+      if (entry.state !== 'running') continue;
+      if (!latestRunning || entry.updatedAt > latestRunning.updatedAt) {
+        latestRunning = entry;
+      }
+    }
+    if (latestRunning) return latestRunning;
+
+    throw new Error(`No managed session found for ${agent} · ${sessionKey} in ${resolvedCwd}. Start one with acp_delegate first.`);
   }
 
   private upsertEntry(
@@ -605,16 +651,19 @@ export class AcpHarnessManager {
     handle: AcpRuntimeHandle,
     sessionKey: string,
     cwd: string,
+    oneshotRequestId?: string,
   ): ManagedSessionEntry {
-    const key = sessionMapKey(target.id, cwd, sessionKey);
-    const existing = this.sessions.get(key);
+    const key = sessionMapKey(target.id, cwd, sessionKey, oneshotRequestId);
+    const existing = oneshotRequestId ? undefined : this.sessions.get(key);
     if (existing) {
       existing.handle = handle;
       existing.updatedAt = Date.now();
       return existing;
     }
     const created: ManagedSessionEntry = {
-      id: `${target.id}:${cwd}:${sessionKey}`,
+      id: oneshotRequestId
+        ? `${target.id}:${cwd}:${sessionKey}:oneshot:${oneshotRequestId}`
+        : `${target.id}:${cwd}:${sessionKey}`,
       agent: target.id,
       sessionKey,
       cwd,
@@ -651,6 +700,7 @@ export class AcpHarnessManager {
   ): Promise<{ readonly text: string; readonly toolSummary: string[]; readonly result: AcpRuntimeTurnResult }> {
     const chunks: string[] = [];
     const toolSummary: string[] = [];
+    let rollingTail = '';
     let lastProgressAt = 0;
 
     const drainEvents = (async () => {
@@ -660,7 +710,8 @@ export class AcpHarnessManager {
           this.pushBufferedEvent(entry, mapped);
           if (mapped.type === 'text_delta') {
             chunks.push(mapped.text);
-            entry.lastText = chunks.join('').slice(-240);
+            rollingTail = (rollingTail + mapped.text).slice(-240);
+            entry.lastText = rollingTail;
           } else if (mapped.type === 'tool_call') {
             const title = mapped.title ?? mapped.text;
             entry.toolTitle = title;
@@ -706,7 +757,9 @@ export class AcpHarnessManager {
     entry: ManagedSessionEntry,
     turn: AcpRuntimeTurn,
     parentSessionID: string,
+    ensureMode: 'persistent' | 'oneshot',
   ): Promise<void> {
+    const description = entry.label ?? `${entry.agent} · ${entry.sessionKey}`;
     try {
       const { text, toolSummary, result } = await this.consumeTurn(entry, turn);
       const body =
@@ -715,7 +768,7 @@ export class AcpHarnessManager {
           : formatTurnMarkdown(entry.target, entry.sessionKey, turn.requestId, text, toolSummary);
       await this.host.session.synthetic({
         sessionID: parentSessionID,
-        description: `${entry.agent} · ${entry.sessionKey}`,
+        description,
         text: `<acp-result agent="${entry.agent}" sessionKey="${entry.sessionKey}" requestId="${turn.requestId}" status="${result.status}">\n${body}\n</acp-result>`,
         metadata: {
           source: 'openchamber-acpx',
@@ -733,7 +786,7 @@ export class AcpHarnessManager {
       await this.host.session
         .synthetic({
           sessionID: parentSessionID,
-          description: `${entry.agent} · ${entry.sessionKey}`,
+          description,
           text: `<acp-result agent="${entry.agent}" sessionKey="${entry.sessionKey}" requestId="${turn.requestId}" status="failed">\n${message}\n</acp-result>`,
           metadata: {
             source: 'openchamber-acpx',
@@ -748,10 +801,15 @@ export class AcpHarnessManager {
       if (entry.activeTurn === turn) {
         entry.activeTurn = null;
       }
+      if (ensureMode === 'oneshot') {
+        entry.state = 'closed';
+        await entry.runtime.close({ handle: entry.handle, reason: 'Oneshot completed' }).catch(() => {});
+      }
     }
   }
 
   private createPermissionHandler(
+    entry: ManagedSessionEntry,
     agentId: string,
     sessionKey: string,
     context: OpenCodeToolCallContext,
@@ -787,8 +845,13 @@ export class AcpHarnessManager {
           request.raw.options.find((opt) => opt.kind === 'allow_once') ??
           request.raw.options.find((opt) => opt.kind === 'allow_always');
         return allowOpt ? { outcome: 'selected', optionId: allowOpt.optionId } : { outcome: 'allow_once' };
-      } catch {
+      } catch (err) {
         // Never throw from onPermissionRequest — acpx falls through to permissionMode if a handler throws.
+        const message = err instanceof Error ? err.message : String(err);
+        this.pushBufferedEvent(entry, {
+          type: 'error',
+          text: `Permission rejected for ${title}: ${message}`,
+        });
         return signal.aborted ? { outcome: 'cancel' } : { outcome: 'reject_once' };
       }
     };
@@ -849,8 +912,25 @@ export class AcpHarnessManager {
   }
 }
 
-function sessionMapKey(agent: string, cwd: string, sessionKey: string): string {
-  return `${agent}\0${path.resolve(cwd)}\0${sessionKey}`;
+function sessionMapKey(
+  agent: string,
+  cwd: string,
+  sessionKey: string,
+  oneshotRequestId?: string,
+): string {
+  const base = `${agent}\0${path.resolve(cwd)}\0${sessionKey}`;
+  return oneshotRequestId ? `${base}\0oneshot\0${oneshotRequestId}` : base;
+}
+
+function resolveEffortConfigOptionKey(
+  configOptions: ReadonlyArray<{ readonly id?: string; readonly category?: string }> | undefined,
+): string | undefined {
+  if (!configOptions || configOptions.length === 0) return 'reasoning_effort';
+  const match =
+    configOptions.find((opt) => opt.category === 'thought_level' && opt.id) ??
+    configOptions.find((opt) => opt.id === 'thought_level') ??
+    configOptions.find((opt) => opt.id === 'reasoning_effort');
+  return match?.id;
 }
 
 function mapRuntimeEvent(ev: AcpRuntimeEvent): Omit<BufferedTurnEvent, 'cursor' | 'timestamp'> | null {

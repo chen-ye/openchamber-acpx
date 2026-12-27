@@ -249,12 +249,14 @@ describe('AcpHarnessManager & OpenCode plugin integration', () => {
         tools: { acp_delegate: { description: registeredTools.get('acp_delegate')!.description } },
       };
       await sessionHooks.get('context')?.(contextEvent);
+      await sessionHooks.get('compaction')?.(contextEvent);
       expect(contextEvent.tools.acp_delegate.description).toContain('remote-ws [ws, remote]');
+      expect(contextEvent.tools.acp_delegate.description.split('Configured ACP targets:').length - 1).toBe(1);
 
       const toolCtrl = new AbortController();
       const delegateTool = registeredTools.get('acp_delegate')!;
       const res = (await delegateTool.execute(
-        { agent: 'remote-ws', sessionKey: 'audit', prompt: 'Check auth' },
+        { agent: 'remote-ws', sessionKey: 'audit', prompt: 'Check auth', background: false },
         {
           sessionID: 'ses_parent',
           agent: 'orchestrator',
@@ -289,7 +291,7 @@ describe('AcpHarnessManager & OpenCode plugin integration', () => {
       // Rejected OpenCode permission must return reject_once rather than throwing into fallback mode.
       allowPermission = false;
       await delegateTool.execute(
-        { agent: 'remote-ws', sessionKey: 'audit', prompt: 'Try edit' },
+        { agent: 'remote-ws', sessionKey: 'audit', prompt: 'Try edit', background: false },
         {
           sessionID: 'ses_parent',
           agent: 'orchestrator',
@@ -417,7 +419,7 @@ describe('AcpHarnessManager & OpenCode plugin integration', () => {
     const reg = await manager.startControlServer();
     try {
       const pendingTurn = manager.delegate(
-        { agent: 'remote-ws', sessionKey: 'slow', prompt: 'wait-for-cancel' },
+        { agent: 'remote-ws', sessionKey: 'slow', prompt: 'wait-for-cancel', background: false },
         {
           sessionID: 'ses_p',
           agent: 'orchestrator',
@@ -441,6 +443,163 @@ describe('AcpHarnessManager & OpenCode plugin integration', () => {
 
       const outcome = await pendingTurn;
       expect(outcome.metadata.status).toBe('cancelled');
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test('closes background oneshot handles and isolates oneshot entries from persistent default session', async () => {
+    const root = makeTempDir();
+    const sessionsDir = path.join(root, 'sessions');
+    const targetsFile = path.join(root, 'targets.json');
+    const fakeBridge = path.join(root, 'bridge.js');
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(fakeBridge, '// fake\n', 'utf8');
+    writeFileSync(
+      targetsFile,
+      JSON.stringify({ targets: { 'remote-ws': { transport: 'ws', url: 'wss://example.com/acp' } } }),
+      'utf8',
+    );
+
+    const controlled = createControlledRuntime({});
+    const syntheticWakeups: Array<Record<string, unknown>> = [];
+    const manager = new AcpHarnessManager(
+      {
+        directory: root,
+        bridgeScriptPath: fakeBridge,
+        targetsFilePath: targetsFile,
+        sessionsDir,
+        liveRegistryDir: path.join(root, 'live'),
+        permission: { assert: async () => {} },
+        session: {
+          synthetic: async (payload) => {
+            syntheticWakeups.push(payload);
+          },
+        },
+      },
+      { runtimeFactory: controlled.factory },
+    );
+
+    try {
+      // Persistent session under explicit default key.
+      await manager.delegate(
+        { agent: 'remote-ws', sessionKey: 'default', prompt: 'hello persistent', background: false },
+        {
+          sessionID: 'ses_p',
+          agent: 'orchestrator',
+          messageID: 'm1',
+          id: 'c1',
+          signal: new AbortController().signal,
+          progress: async () => {},
+        },
+      );
+
+      // Overlapping call omitting sessionKey/mode/background should default to fresh background oneshot.
+      const bgOneshot = await manager.delegate(
+        {
+          agent: 'remote-ws',
+          description: 'Quick auth sanity check',
+          prompt: 'hello oneshot',
+        },
+        {
+          sessionID: 'ses_p',
+          agent: 'orchestrator',
+          messageID: 'm2',
+          id: 'c2',
+          signal: new AbortController().signal,
+          progress: async () => {},
+        },
+      );
+      expect(bgOneshot.metadata.status).toBe('running');
+      expect(String(bgOneshot.metadata.sessionKey)).toStartWith('oneshot-');
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(controlled.calls.filter((c) => c.method === 'runtime.close').length).toBe(1);
+      expect(syntheticWakeups.length).toBe(1);
+      expect(syntheticWakeups[0]?.description).toBe('Quick auth sanity check');
+
+      // Persistent session must still be idle (not clobbered to closed by oneshot).
+      const status = await manager.sessionAction({ action: 'status', agent: 'remote-ws', sessionKey: 'default' });
+      expect(status.metadata.state).toBe('idle');
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test('acp_session errors on missing session without spawning and maps effort to thought_level', async () => {
+    const root = makeTempDir();
+    const sessionsDir = path.join(root, 'sessions');
+    const targetsFile = path.join(root, 'targets.json');
+    const fakeBridge = path.join(root, 'bridge.js');
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(fakeBridge, '// fake\n', 'utf8');
+    writeFileSync(
+      targetsFile,
+      JSON.stringify({ targets: { 'remote-ws': { transport: 'ws', url: 'wss://example.com/acp' } } }),
+      'utf8',
+    );
+    // Simulate persisted ACP session record advertising thought_level + matching current_model_id.
+    writeFileSync(
+      path.join(sessionsDir, `${encodeURIComponent('rec-effort-check')}.json`),
+      JSON.stringify({
+        acpxRecordId: 'rec-effort-check',
+        acpx: {
+          current_model_id: 'gemini-4-carbon',
+          config_options: [
+            { id: 'model', category: 'model' },
+            { id: 'thought_level', category: 'thought_level' },
+          ],
+        },
+      }),
+      'utf8',
+    );
+
+    const controlled = createControlledRuntime({});
+    const manager = new AcpHarnessManager(
+      {
+        directory: root,
+        bridgeScriptPath: fakeBridge,
+        targetsFilePath: targetsFile,
+        sessionsDir,
+        liveRegistryDir: path.join(root, 'live'),
+        permission: { assert: async () => {} },
+        session: { synthetic: async () => {} },
+      },
+      { runtimeFactory: controlled.factory },
+    );
+
+    try {
+      await expect(
+        manager.sessionAction({ action: 'status', agent: 'remote-ws', sessionKey: 'does-not-exist' }),
+      ).rejects.toThrow('No managed session found');
+      expect(controlled.calls.filter((c) => c.method === 'ensureSession').length).toBe(0);
+
+      await manager.delegate(
+        {
+          agent: 'remote-ws',
+          sessionKey: 'effort-check',
+          model: 'gemini-4-carbon',
+          effort: 'high',
+          prompt: 'check config option mapping',
+          background: false,
+        },
+        {
+          sessionID: 'ses_p',
+          agent: 'orchestrator',
+          messageID: 'm3',
+          id: 'c3',
+          signal: new AbortController().signal,
+          progress: async () => {},
+        },
+      );
+
+      // Should skip redundant setModel when current_model_id already matches, and use thought_level for effort.
+      expect(controlled.calls.filter((c) => c.method === 'setModel').length).toBe(0);
+      expect(controlled.calls.find((c) => c.method === 'setConfigOption')?.payload).toEqual({
+        key: 'thought_level',
+        value: 'high',
+      });
     } finally {
       await manager.shutdown();
     }

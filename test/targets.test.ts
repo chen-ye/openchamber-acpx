@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveTargets } from '../src/shared/targets.ts';
+import { findExecutable, resolveTargets } from '../src/shared/targets.ts';
 
 const tempDirs: string[] = [];
 
@@ -124,5 +124,26 @@ describe('resolveTargets', () => {
     expect(sshBox?.isRemote).toBe(true);
     expect(sshBox?.fs).toBe(false);
     expect(sshBox?.terminal).toBe(false);
+  });
+
+  test('resolves Windows PATHEXT extensions and case-insensitive Path env var', () => {
+    const root = makeTempDir();
+    const home = path.join(root, 'home');
+    const bin = path.join(root, 'bin');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(bin, { recursive: true });
+
+    const agyExe = makeFakeExe(bin, 'agy.exe');
+    const claudeCmd = makeFakeExe(bin, 'claude.CMD');
+
+    const env: NodeJS.ProcessEnv = {
+      Path: bin,
+      Pathext: '.COM;.exe;.BAT;.CMD',
+    };
+
+    expect(findExecutable('agy', env, home, 'win32')).toBe(agyExe);
+    expect(findExecutable('claude', env, home, 'win32')).toBe(claudeCmd);
+    expect(findExecutable(path.join(bin, 'agy'), env, home, 'win32')).toBe(agyExe);
+    expect(findExecutable('agy', env, home, 'darwin')).toBeUndefined();
   });
 });

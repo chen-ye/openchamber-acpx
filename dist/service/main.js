@@ -9351,22 +9351,66 @@ function defaultSearchDirs(homeDir) {
     "/bin"
   ];
 }
-function findExecutable(command, env = process.env, homeDir = os2.homedir()) {
+function getEnvCaseInsensitive(env, name) {
+  if (name in env)
+    return env[name];
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === target)
+      return value;
+  }
+  return;
+}
+function executableExtensions(env, platform) {
+  if (platform !== "win32")
+    return [];
+  const raw = getEnvCaseInsensitive(env, "PATHEXT") ?? ".COM;.EXE;.BAT;.CMD";
+  const out = [];
+  const seen = new Set;
+  for (const part of raw.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed)
+      continue;
+    const ext = trimmed.startsWith(".") ? trimmed : `.${trimmed}`;
+    const key = ext.toLowerCase();
+    if (seen.has(key))
+      continue;
+    seen.add(key);
+    out.push(ext);
+  }
+  return out;
+}
+function resolveExecutableCandidate(basePath, exts) {
+  if (isExecutableFile(basePath))
+    return basePath;
+  const lower = basePath.toLowerCase();
+  for (const ext of exts) {
+    if (lower.endsWith(ext.toLowerCase()))
+      continue;
+    const candidate = `${basePath}${ext}`;
+    if (isExecutableFile(candidate))
+      return candidate;
+  }
+  return;
+}
+function findExecutable(command, env = process.env, homeDir = os2.homedir(), platform = process.platform) {
   if (!command)
     return;
+  const exts = executableExtensions(env, platform);
   if (command.includes("/") || command.includes("\\") || path2.isAbsolute(command)) {
-    const expanded = expandHome(command, homeDir);
-    return isExecutableFile(expanded) ? expanded : undefined;
+    return resolveExecutableCandidate(expandHome(command, homeDir), exts);
   }
-  const pathDirs = (env.PATH ?? "").split(path2.delimiter).map((dir) => dir.trim()).filter(Boolean);
+  const rawPath = getEnvCaseInsensitive(env, "PATH") ?? "";
+  const delimiter = platform === "win32" ? ";" : path2.delimiter;
+  const pathDirs = rawPath.split(delimiter).map((dir) => dir.trim()).filter(Boolean);
   const seen = new Set;
   for (const dir of [...pathDirs, ...defaultSearchDirs(homeDir)]) {
     if (seen.has(dir))
       continue;
     seen.add(dir);
-    const candidate = path2.join(dir, command);
-    if (isExecutableFile(candidate))
-      return candidate;
+    const found = resolveExecutableCandidate(path2.join(dir, command), exts);
+    if (found)
+      return found;
   }
   return;
 }

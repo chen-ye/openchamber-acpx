@@ -72,7 +72,7 @@ export function createAcpHarnessesPlugin(deps?: {
         tools.add({
           name: 'acp_delegate',
           description:
-            'Delegate a task to an external ACP agent harness (local stdio like claude, gemini, agy, opencode, or remote ws/http endpoints configured in ~/.config/openchamber-acpx/targets.json). Persistent sessions preserve context across turns; use background=true for long independent tasks.',
+            'Delegate a task to an external ACP agent harness (local stdio like claude, gemini, agy, opencode, or remote ws/http endpoints configured in ~/.config/openchamber-acpx/targets.json). Starts a fresh isolated oneshot session in the background by default and wakes this session via synthetic notification when done; pass sessionKey to reuse a persistent session across turns.',
           options: { codemode: false },
           input: {
             type: 'object',
@@ -87,14 +87,18 @@ export function createAcpHarnessesPlugin(deps?: {
                 type: 'string',
                 description: 'Prompt instructions to send to the ACP harness.',
               },
+              description: {
+                type: 'string',
+                description: 'Optional short 3-5 word label for the task, displayed in status and wake notifications.',
+              },
               sessionKey: {
                 type: 'string',
-                description: 'Logical session name within the workspace (defaults to "default").',
+                description: 'Logical persistent session name within the workspace. Omit to run a fresh isolated oneshot session.',
               },
               mode: {
                 type: 'string',
                 enum: ['persistent', 'oneshot'],
-                description: 'Use "persistent" (default) to retain context across calls, or "oneshot" for stateless runs.',
+                description: 'Defaults to "persistent" when sessionKey is passed, or "oneshot" when sessionKey is omitted.',
               },
               cwd: {
                 type: 'string',
@@ -106,7 +110,7 @@ export function createAcpHarnessesPlugin(deps?: {
               },
               effort: {
                 type: 'string',
-                description: 'Optional reasoning effort config value (e.g. "low", "medium", "high").',
+                description: 'Optional reasoning/thinking effort value (maps to the harness config option such as "thought_level" or "reasoning_effort").',
               },
               agentMode: {
                 type: 'string',
@@ -114,7 +118,7 @@ export function createAcpHarnessesPlugin(deps?: {
               },
               background: {
                 type: 'boolean',
-                description: 'Return once the prompt starts and wake this session via synthetic notification when done.',
+                description: 'Defaults to true: return once the prompt starts and wake this session via synthetic notification when done. Pass false to block until completion.',
               },
               timeoutSec: {
                 type: 'number',
@@ -181,7 +185,7 @@ export function createAcpHarnessesPlugin(deps?: {
       }) => {
         const delegateTool = event.tools?.acp_delegate;
         if (!delegateTool) return;
-        delegateTool.description = `${delegateTool.description}${manager.buildDelegateToolContextSuffix()}`;
+        delegateTool.description = manager.applyDelegateToolDescription(delegateTool.description);
       };
 
       await ctx.session.hook('context', injectTargetsContext);

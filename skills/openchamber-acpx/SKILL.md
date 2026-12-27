@@ -14,14 +14,15 @@ Use `acp_delegate` and `acp_session` to run tasks against external Agent Client 
 
 ## Session patterns
 
-1. **Persistent multi-turn sessions (`mode: "persistent"`, default):**
-   - Pass a descriptive `sessionKey` (e.g. `"auth-review"` or `"spec-check"`) to isolate parallel workstreams in the same repo.
+1. **Fresh isolated oneshot (default when `sessionKey` is omitted):**
+   - Each call gets a unique `oneshot-<id>` key, runs in the background by default, wakes the parent session with `<acp-result ...>`, and closes its runtime handle on completion.
+2. **Persistent multi-turn sessions (pass `sessionKey`):**
+   - Pass a descriptive `sessionKey` (e.g. `"auth-review"` or `"spec-check"`) to default `mode` to `"persistent"` and isolate parallel workstreams in the same repo.
    - Follow-up `acp_delegate` calls with the same `(agent, sessionKey, cwd)` automatically reuse/resume the same ACP conversation.
-2. **One-shot runs (`mode: "oneshot"`):**
-   - Use for stateless single-turn checks that should not create reusable history.
-3. **Background delegation (`background: true`):**
+3. **Background vs. foreground (`background: true`, default):**
    - `acp_delegate` waits for the remote prompt handshake (`promptStarted`) so connection/auth errors fail immediately, then returns `{ status: "running", requestId }`.
    - When the turn completes, OpenCode wakes automatically with an `<acp-result ...>` notification—do **not** poll in a loop.
+   - Pass `background: false` only when you explicitly want to block until completion.
    - Only call `acp_session({ action: "events", agent, sessionKey, cursor })` if you need to inspect mid-turn progress on demand, or `acp_session({ action: "cancel", agent, sessionKey })` to stop it.
 
 ## Remote WebSocket & Streamable HTTP targets

@@ -163,7 +163,7 @@ describe('bundled artifacts end-to-end verification', () => {
     try {
       await manager.startControlServer();
       const result = await manager.delegate(
-        { agent: 'e2e-ws', sessionKey: 'e2e', prompt: 'hello-real-acpx' },
+        { agent: 'e2e-ws', sessionKey: 'e2e', prompt: 'hello-real-acpx', background: false },
         {
           sessionID: 'ses_e2e',
           agent: 'orchestrator',
@@ -182,7 +182,7 @@ describe('bundled artifacts end-to-end verification', () => {
       expect(observedClientTerminalCap).toBe(false);
 
       const httpResult = await manager.delegate(
-        { agent: 'e2e-http', sessionKey: 'e2e-http', prompt: 'hello-real-http' },
+        { agent: 'e2e-http', sessionKey: 'e2e-http', prompt: 'hello-real-http', background: false },
         {
           sessionID: 'ses_e2e',
           agent: 'orchestrator',

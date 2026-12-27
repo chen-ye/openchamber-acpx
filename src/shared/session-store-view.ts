@@ -24,6 +24,48 @@ interface RawSessionRecord {
   readonly updated_at?: string;
   readonly lastRequestId?: string;
   readonly messages?: ReadonlyArray<RawSessionMessage>;
+  readonly acpx?: {
+    readonly current_model_id?: string;
+    readonly config_options?: ReadonlyArray<{
+      readonly id?: string;
+      readonly category?: string;
+    }>;
+  };
+}
+
+export interface SavedSessionOptions {
+  readonly currentModelId?: string;
+  readonly configOptions?: ReadonlyArray<{
+    readonly id?: string;
+    readonly category?: string;
+  }>;
+}
+
+export function readSavedAcpxSessionOptions(
+  acpxRecordId: string,
+  options: { readonly sessionsDir?: string; readonly homeDir?: string } = {},
+): SavedSessionOptions | undefined {
+  const homeDir = options.homeDir ?? os.homedir();
+  const dir = options.sessionsDir ?? defaultAcpxSessionsDir(homeDir);
+  if (!existsSync(dir)) return undefined;
+
+  const candidates = [
+    path.join(dir, `${encodeURIComponent(acpxRecordId)}.json`),
+    path.join(dir, `${acpxRecordId}.json`),
+  ];
+  const filePath = candidates.find((candidate) => existsSync(candidate));
+  if (!filePath) return undefined;
+
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as RawSessionRecord;
+    if (!parsed || typeof parsed !== 'object' || !parsed.acpx) return undefined;
+    return {
+      currentModelId: typeof parsed.acpx.current_model_id === 'string' ? parsed.acpx.current_model_id : undefined,
+      configOptions: Array.isArray(parsed.acpx.config_options) ? parsed.acpx.config_options : undefined,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function parseTimestamp(iso: string | undefined): number {
