@@ -189,6 +189,11 @@ export function buildPermissionClaims(input: BuildPermissionClaimsInput): Permis
   const toolCall = request.raw.toolCall;
   const kind = normalizeKind(request.inferredKind ?? toolCall.kind ?? undefined);
   const title = toolCall.title?.trim() || toolCall.toolCallId || 'ACP tool call';
+  const toolName =
+    typeof (toolCall as { readonly name?: unknown }).name === 'string' &&
+    (toolCall as { readonly name?: string }).name?.trim()
+      ? (toolCall as { readonly name: string }).name.trim()
+      : undefined;
 
   const baseMetadata: Record<string, unknown> = {
     source: 'openchamber-acpx',
@@ -198,6 +203,7 @@ export function buildPermissionClaims(input: BuildPermissionClaimsInput): Permis
     acpKind: kind,
     kind,
     title,
+    ...(toolName ? { toolName } : {}),
     toolCallId: toolCall.toolCallId,
     isRemote,
   };

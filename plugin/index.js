@@ -44791,6 +44791,7 @@ function buildPermissionClaims(input) {
   const toolCall = request.raw.toolCall;
   const kind = normalizeKind(request.inferredKind ?? toolCall.kind ?? undefined);
   const title = toolCall.title?.trim() || toolCall.toolCallId || "ACP tool call";
+  const toolName = typeof toolCall.name === "string" && toolCall.name?.trim() ? toolCall.name.trim() : undefined;
   const baseMetadata = {
     source: "openchamber-acpx",
     agent: targetId,
@@ -44799,6 +44800,7 @@ function buildPermissionClaims(input) {
     acpKind: kind,
     kind,
     title,
+    ...toolName ? { toolName } : {},
     toolCallId: toolCall.toolCallId,
     isRemote
   };

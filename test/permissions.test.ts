@@ -6,6 +6,7 @@ import { buildPermissionClaims } from '../src/plugin/permissions.ts';
 function makeReq(overrides: {
   readonly kind?: AcpPermissionRequest['inferredKind'];
   readonly title?: string;
+  readonly name?: string;
   readonly rawInput?: unknown;
   readonly locations?: Array<{ path: string; line?: number | null }>;
 }): AcpPermissionRequest {
@@ -17,6 +18,7 @@ function makeReq(overrides: {
       toolCall: {
         toolCallId: 'tc-1',
         title: overrides.title ?? 'Tool call',
+        ...(overrides.name ? { name: overrides.name } : {}),
         kind: overrides.kind,
         rawInput: overrides.rawInput,
         locations: overrides.locations,
@@ -167,7 +169,7 @@ describe('buildPermissionClaims', () => {
   test('keeps non-IO ACP kinds on distinct granular actions instead of lumping them together', () => {
     for (const kind of ['think', 'switch_mode', 'other'] as const) {
       const claims = buildPermissionClaims({
-        request: makeReq({ kind, title: `Do ${kind}` }),
+        request: makeReq({ kind, name: `custom_${kind}`, title: `Do ${kind}` }),
         targetId: 'agy',
         isRemote: false,
         cwd,
@@ -175,6 +177,7 @@ describe('buildPermissionClaims', () => {
         homeDir,
       });
       expect(claims[0]?.action).toBe(`acp_${kind}`);
+      expect(claims[0]?.metadata.toolName).toBe(`custom_${kind}`);
     }
   });
 });
