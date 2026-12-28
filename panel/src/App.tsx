@@ -86,6 +86,8 @@ export function App({ host, initialDirectory }: { readonly host: HostClient; rea
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
 
   const inFlightRef = useRef(false);
+  const pendingRefreshRef = useRef(false);
+  const latestRefreshRef = useRef<(forceDetail: boolean) => Promise<void>>(async () => {});
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const eventsCursorRef = useRef(0);
   const lastTranscriptSigRef = useRef('');
@@ -203,10 +205,14 @@ export function App({ host, initialDirectory }: { readonly host: HostClient; rea
     [host],
   );
 
-  // In-flight guarded refresh so slow host responses never pile up requests.
+  // In-flight guarded refresh so slow host responses never pile up, while queuing one
+  // follow-up refresh if filters/directory change mid-flight.
   const refresh = useCallback(
     async (forceDetail: boolean) => {
-      if (inFlightRef.current) return;
+      if (inFlightRef.current) {
+        pendingRefreshRef.current = true;
+        return;
+      }
       inFlightRef.current = true;
       setLoading(true);
       try {
@@ -249,16 +255,34 @@ export function App({ host, initialDirectory }: { readonly host: HostClient; rea
       } finally {
         inFlightRef.current = false;
         setLoading(false);
+        if (pendingRefreshRef.current) {
+          pendingRefreshRef.current = false;
+          void latestRefreshRef.current(true);
+        }
       }
     },
     [host, directory, allProjects, includeClosed, includeOneshot, tab, loadTranscript, loadEvents],
   );
+  latestRefreshRef.current = refresh;
 
-  // Adaptive polling: fast (2s) while running/waiting, gentle (8s) when idle, paused when hidden.
+  // Push invalidation from service fs.watch (sessions & live registry dirs).
+  useEffect(() => {
+    const off = host.onServiceEvent((event) => {
+      if (event.topic === 'sessions-changed' && !document.hidden) {
+        void latestRefreshRef.current(false);
+      }
+    });
+    return () => {
+      off();
+    };
+  }, [host]);
+
+  // Adaptive polling: fast (2s) while running/waiting for in-memory deltas/waitingOn;
+  // slow 30s safety-net fallback when idle since fs.watch pushes disk/owner changes immediately.
   useEffect(() => {
     let cancelled = false;
     const hasActive = sessions.some((s) => s.state === 'running' || s.state === 'waiting');
-    const intervalMs = hasActive ? 2000 : 8000;
+    const intervalMs = hasActive ? 2000 : 30000;
 
     const schedule = () => {
       if (cancelled || document.hidden) return;

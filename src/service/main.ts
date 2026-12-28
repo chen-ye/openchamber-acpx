@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, watch, type FSWatcher } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  createServiceHost,
   GUEST_STATUS_CONTROL_LABEL_MAX,
   GUEST_STATUS_VIEW_NOTE_MAX,
   GUEST_STATUS_VIEW_ROWS_MAX,
@@ -13,6 +15,7 @@ import {
 } from '@openchamber/sdk';
 import { guestStatusViewSchema } from '@openchamber/sdk/schemas';
 import {
+  defaultLiveRegistryDir,
   fetchAllLivePluginStatuses,
   fetchPluginEvents,
   sendPluginSessionAction,
@@ -23,6 +26,7 @@ import {
   markSavedAcpxSessionClosed,
   readSavedAcpxSessionMessages,
 } from '../shared/session-store-view.ts';
+import { defaultAcpxSessionsDir } from '../shared/targets.ts';
 import { resolveTargets } from '../shared/targets.ts';
 import type { LivePluginRegistration, LiveSessionSnapshot, SessionMessagesResult } from '../shared/types.ts';
 
@@ -627,6 +631,55 @@ export function createStatusHttpServer(service: AcpStatusService, token: string)
 const isEntrypoint =
   typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href;
 
+function startDirectoryInvalidationWatchers(
+  onChanged: (source: string) => void,
+  debounceMs: number = 200,
+): () => void {
+  const dirs = [
+    { source: 'sessions', dir: defaultAcpxSessionsDir() },
+    { source: 'live', dir: defaultLiveRegistryDir() },
+  ];
+  const watchers: FSWatcher[] = [];
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastSource = 'sessions';
+
+  const schedule = (source: string) => {
+    lastSource = source;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      onChanged(lastSource);
+    }, debounceMs);
+  };
+
+  for (const { source, dir } of dirs) {
+    try {
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      const watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+        if (filename && typeof filename === 'string' && !filename.endsWith('.json')) return;
+        schedule(source);
+      });
+      watcher.on('error', () => {
+        // Ignore transient watcher errors; panel still keeps a slow fallback poll.
+      });
+      watchers.push(watcher);
+    } catch {
+      // Ignore watch setup failures (e.g. restricted FS / inotify limits).
+    }
+  }
+
+  return () => {
+    if (timer) clearTimeout(timer);
+    for (const watcher of watchers) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close errors during shutdown.
+      }
+    }
+  };
+}
+
 if (isEntrypoint) {
   const port = Number(process.env.OPENCHAMBER_SERVICE_PORT);
   const token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
@@ -637,4 +690,12 @@ if (isEntrypoint) {
   const service = new AcpStatusService();
   const server = createStatusHttpServer(service, token);
   server.listen(port, '127.0.0.1');
+
+  const serviceHost = createServiceHost({ env: process.env });
+  if (serviceHost) {
+    const stopWatchers = startDirectoryInvalidationWatchers((source) => {
+      void serviceHost.emit('sessions-changed', { source }).catch(() => {});
+    });
+    server.once('close', stopWatchers);
+  }
 }

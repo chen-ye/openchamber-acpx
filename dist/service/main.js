@@ -1,5 +1,6 @@
 // src/service/main.ts
 import { createHash as createHash2 } from "node:crypto";
+import { existsSync as existsSync4, mkdirSync as mkdirSync2, watch } from "node:fs";
 import http from "node:http";
 import path4 from "node:path";
 import { pathToFileURL } from "node:url";
@@ -349,12 +350,15 @@ var SESSION_EVENTS_IDLE_MS = 10 * 60000;
 var SESSION_EVENT_ERROR_MAX = 2000;
 var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
 // node_modules/@openchamber/sdk/dist/service-host.js
+var SERVICE_HOST_PATH = "/service/call";
+var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
 var SERVICE_PROMPT_MAX = 64000;
 var SERVICE_INSTRUCTIONS_MAX = 4096;
 var SERVICE_EVENT_TOPIC_MAX = 64;
 var SERVICE_STATUS_MESSAGE_MAX = 200;
 var SERVICE_MARK_TEXT_MAX = 200;
 var SERVICE_MARK_URL_MAX = 2048;
+var SERVICE_HOST_TIMEOUT_MS = 30000;
 var SERVICE_SCHEDULE_IDLE_MS = 10 * 60000;
 var SERVICE_SCHEDULE_MAX = 8;
 var SERVICE_SCHEDULE_CRON_MAX = 64;
@@ -365,6 +369,73 @@ var MENTION_TITLE_MAX = 120;
 var MENTION_ID_MAX = 256;
 var MENTION_TEXT_MAX = 16000;
 var SERVICE_ANSWER_MESSAGE_MAX = 2000;
+class ServiceHostError extends Error {
+  code;
+  status;
+  constructor(message, code, status) {
+    super(message);
+    this.name = "ServiceHostError";
+    this.code = code;
+    this.status = status;
+  }
+}
+var createServiceHost = ({ env }) => {
+  const call = async (method, input) => {
+    const base = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV];
+    const token = env.OPENCHAMBER_SERVICE_TOKEN;
+    if (!base || !token)
+      throw new ServiceHostError("This service was not started by OpenChamber.", "HOST_UNAVAILABLE", 0);
+    let response;
+    try {
+      response = await fetch(`${base.replace(/\/+$/, "")}${SERVICE_HOST_PATH}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ method, input }),
+        signal: AbortSignal.timeout(SERVICE_HOST_TIMEOUT_MS)
+      });
+    } catch {
+      throw new ServiceHostError("OpenChamber did not answer.", "HOST_UNAVAILABLE", 0);
+    }
+    const body = await response.json().catch(() => null);
+    if (response.ok && body?.result !== undefined)
+      return body.result;
+    throw new ServiceHostError(body?.error?.message ?? `OpenChamber answered HTTP ${response.status}.`, body?.error?.code ?? "HOST_UNAVAILABLE", response.status);
+  };
+  return {
+    sessions: {
+      start: (input) => call("sessions.start", input),
+      send: (sessionId, prompt) => call("sessions.send", { sessionId, prompt }),
+      retry: (sessionId) => call("sessions.retry", { sessionId }),
+      status: (sessionId) => call("sessions.status", { sessionId }),
+      lastReply: (sessionId) => call("sessions.lastReply", { sessionId }),
+      stop: (sessionId) => call("sessions.stop", { sessionId }),
+      answerPermission: (sessionId, requestId, answer) => call("sessions.answerPermission", { sessionId, requestId, ...answer }),
+      answerForm: (sessionId, formId, values, message) => call("sessions.answerForm", { sessionId, formId, values, ...message === undefined ? {} : { message } })
+    },
+    setInstructions: (directory, text) => call("instructions.set", { directory, text }),
+    emit: (topic, data) => call("panels.emit", { topic, data }),
+    readSettings: () => call("settings.read", {}).then(({ settings }) => settings),
+    readLocale: () => call("locale.read", {}).then(({ locale }) => locale),
+    opencodePlugin: {
+      getOptions: () => call("opencodePlugin.getOptions", {}),
+      setOptions: (options, update) => {
+        const input = { options };
+        if (update?.unset !== undefined)
+          input.unset = update.unset;
+        if (update?.replace !== undefined)
+          input.replace = update.replace;
+        return call("opencodePlugin.setOptions", input);
+      }
+    },
+    needsConfiguration: (message) => call("status.set", { needsConfiguration: message }),
+    setMark: (target, mark) => call("marks.set", { target, mark }),
+    notify: (input) => call("notifications.send", input),
+    providerAccounts: {
+      list: () => call("providerAccounts.list", {}).then(({ providers }) => providers),
+      activate: (input) => call("providerAccounts.activate", input)
+    }
+  };
+};
 // node_modules/@openchamber/sdk/dist/waits.js
 var GUEST_WAITS_MAX = 8;
 var GUEST_WAIT_ID = /^[a-z][a-z0-9-]{0,31}$/;
@@ -11362,6 +11433,46 @@ function createStatusHttpServer(service, token) {
   });
 }
 var isEntrypoint = typeof process.argv[1] === "string" && import.meta.url === pathToFileURL(process.argv[1]).href;
+function startDirectoryInvalidationWatchers(onChanged, debounceMs = 200) {
+  const dirs = [
+    { source: "sessions", dir: defaultAcpxSessionsDir() },
+    { source: "live", dir: defaultLiveRegistryDir() }
+  ];
+  const watchers = [];
+  let timer = null;
+  let lastSource = "sessions";
+  const schedule = (source) => {
+    lastSource = source;
+    if (timer)
+      clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      onChanged(lastSource);
+    }, debounceMs);
+  };
+  for (const { source, dir } of dirs) {
+    try {
+      if (!existsSync4(dir))
+        mkdirSync2(dir, { recursive: true });
+      const watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+        if (filename && typeof filename === "string" && !filename.endsWith(".json"))
+          return;
+        schedule(source);
+      });
+      watcher.on("error", () => {});
+      watchers.push(watcher);
+    } catch {}
+  }
+  return () => {
+    if (timer)
+      clearTimeout(timer);
+    for (const watcher of watchers) {
+      try {
+        watcher.close();
+      } catch {}
+    }
+  };
+}
 if (isEntrypoint) {
   const port = Number(process.env.OPENCHAMBER_SERVICE_PORT);
   const token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? "";
@@ -11373,6 +11484,13 @@ if (isEntrypoint) {
   const service = new AcpStatusService;
   const server = createStatusHttpServer(service, token);
   server.listen(port, "127.0.0.1");
+  const serviceHost = createServiceHost({ env: process.env });
+  if (serviceHost) {
+    const stopWatchers = startDirectoryInvalidationWatchers((source) => {
+      serviceHost.emit("sessions-changed", { source }).catch(() => {});
+    });
+    server.once("close", stopWatchers);
+  }
 }
 export {
   AcpStatusService,
