@@ -1,6 +1,7 @@
 // src/service/main.ts
 import { createHash as createHash2 } from "node:crypto";
 import http from "node:http";
+import path4 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // node_modules/@openchamber/sdk/dist/api-version.js
@@ -76,6 +77,30 @@ var GUEST_SHELL_ID_MAX = 128;
 var GUEST_SHELLS_MAX = 200;
 var GUEST_SHELL_OUTPUT_TAIL_MAX = 65536;
 var GUEST_SHELL_END_STATUSES = ["exited", "timeout", "killed", "stopped", "unknown"];
+// node_modules/@openchamber/sdk/dist/knowledge.js
+var GUEST_KNOWLEDGE_LIST_MAX = 200;
+var GUEST_KNOWLEDGE_ID_MAX = 1024;
+// node_modules/@openchamber/sdk/dist/workflows.js
+var GUEST_WORKFLOW_RUNS_MAX = 100;
+var GUEST_WORKFLOW_AGENTS_MAX = 100;
+var GUEST_WORKFLOW_PHASES_MAX = 100;
+var GUEST_WORKFLOW_ID_MAX = 1024;
+var GUEST_WORKFLOW_NAME_MAX = 64;
+var GUEST_WORKFLOW_DESCRIPTION_MAX = 500;
+var GUEST_WORKFLOW_PHASE_TITLE_MAX = 120;
+var GUEST_WORKFLOW_RUN_STATES = ["awaiting-approval", "running", "waiting", "completed", "failed", "stopped", "declined"];
+var GUEST_WORKFLOW_AGENT_STATES = ["queued", "running", "completed", "failed", "stopped"];
+// node_modules/@openchamber/sdk/dist/inline-widgets.js
+var GUEST_INLINE_WIDGETS_MAX = 8;
+var GUEST_INLINE_WIDGET_ARGS_MAX = 4;
+var GUEST_INLINE_WIDGET_PARTS_MAX = 16;
+var GUEST_INLINE_WIDGET_TEXT_MAX = 120;
+var GUEST_INLINE_WIDGET_LABEL_MAX = 40;
+var GUEST_INLINE_WIDGET_URL_MAX = 2048;
+var GUEST_INLINE_WIDGET_BODY_MAX = 4000;
+var GUEST_INLINE_WIDGET_LINK_VALUES = ["id", "url"];
+var PLACEHOLDER = /\{([a-z][A-Za-z0-9]{0,31})\}/g;
+var inlineWidgetPlaceholders = (value) => Array.from(value.matchAll(PLACEHOLDER), (match) => match[1] ?? "");
 // node_modules/@openchamber/sdk/dist/microphone.js
 var GUEST_MICROPHONE_SAMPLE_RATE_MIN = 8000;
 var GUEST_MICROPHONE_SAMPLE_RATE_MAX = 192000;
@@ -87,6 +112,8 @@ var GUEST_STATUS_CONTROL_ID = /^[a-z][a-z0-9-]{0,39}$/;
 var GUEST_STATUS_CONTROL_LABEL_MAX = 60;
 var GUEST_STATUS_CONTROL_OPTIONS_MAX = 16;
 var GUEST_STATUS_CONTROL_VALUE_MAX = 80;
+// node_modules/@openchamber/sdk/dist/status-summary.js
+var GUEST_STATUS_SUMMARY_MAX = 60;
 // node_modules/@openchamber/sdk/dist/status-view.js
 var GUEST_STATUS_SOURCE_INTERVAL_MIN = 1000;
 var GUEST_STATUS_SOURCE_INTERVAL_MAX = 60000;
@@ -102,7 +129,64 @@ var GUEST_STATUS_VIEW_ICON = /^[a-z0-9][a-z0-9-]{0,39}$/;
 // node_modules/@openchamber/sdk/dist/host-version.js
 var OPENCHAMBER_ENGINE_PATTERN = /^(>=)?\d+\.\d+\.\d+$/;
 // node_modules/@openchamber/sdk/dist/capabilities.js
-var DECLARED_GUEST_CAPABILITIES = ["prompt", "sessions", "files", "model", "shells", "microphone"];
+var DECLARED_GUEST_CAPABILITIES = ["prompt", "sessions", "files", "model", "shells", "knowledge", "workflows", "microphone", "notify"];
+// node_modules/@openchamber/sdk/dist/external-addresses.js
+var GUEST_URL_SCHEMES_MAX = 8;
+var URL_SCHEME = /^[a-z][a-z0-9+.-]{1,31}$/;
+var RESERVED_URL_SCHEMES = [
+  "http",
+  "https",
+  "mailto",
+  "tel",
+  "sms",
+  "callto",
+  "cid",
+  "xmpp",
+  "irc",
+  "news",
+  "nntp",
+  "feed",
+  "webcal",
+  "javascript",
+  "data",
+  "vbscript",
+  "blob",
+  "filesystem",
+  "about",
+  "chrome",
+  "chrome-extension",
+  "devtools",
+  "moz-extension",
+  "ms-browser-extension",
+  "file",
+  "ws",
+  "wss",
+  "ftp",
+  "ftps",
+  "intent",
+  "ms-msdt",
+  "search-ms",
+  "search",
+  "shell",
+  "openchamber",
+  "openchamber-ui",
+  "capacitor"
+];
+var isAppUrlScheme = (scheme) => URL_SCHEME.test(scheme) && !RESERVED_URL_SCHEMES.includes(scheme);
+var APPROVABLE_HOSTNAME = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
+var isApprovableOrigin = (value) => {
+  if (!isHttpsOrigin(value))
+    return false;
+  return APPROVABLE_HOSTNAME.test(new URL(value).hostname);
+};
+var isHttpsOrigin = (value) => {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "" && parsed.pathname === "/" && parsed.search === "" && parsed.hash === "" && value === parsed.origin;
+  } catch {
+    return false;
+  }
+};
 
 // node_modules/@openchamber/sdk/dist/manifest.js
 var PANEL_ID = /^[a-z][a-z0-9-]*$/;
@@ -230,9 +314,18 @@ var isSafeAssetPath = (value) => {
   return /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(value);
 };
 var isGuestPackageSvgIcon = (value) => isSafeAssetPath(value) && value.toLowerCase().endsWith(".svg");
+var isGuestIcon = (value) => PANEL_ID.test(value) || isGuestPackageSvgIcon(value);
 var isGuestProviderLogoPath = (value) => isSafeAssetPath(value) && /\.(?:svg|png)$/i.test(value);
 // node_modules/@openchamber/sdk/dist/links.js
 var WILDCARD_PREFIX = "https://*.";
+var isHttpsUrl = (value) => {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "";
+  } catch {
+    return false;
+  }
+};
 var isBuildableLinkTemplate = (template) => isTrackerUrlTemplate(template) && !template.includes("{segment}") && !template.includes("{segments+}");
 var isWildcardLinkOrigin = (origin) => origin.startsWith(WILDCARD_PREFIX);
 var linkOriginValidator = (isExactOrigin) => (value) => {
@@ -287,6 +380,16 @@ var WAIT_STATE_MAX = 4096;
 var WAIT_SUMMARY_MAX = 2000;
 var WAIT_LABEL_MAX = 80;
 var WAIT_ERROR_MAX = 2000;
+// node_modules/@openchamber/sdk/dist/icon-packs.js
+var GUEST_ICON_PACKS_MAX = 8;
+var GUEST_ICON_PACK_ICONS_MAX = 256;
+var ICON_PACK_KEY = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+var parseGuestIconRef = (value) => {
+  const [extensionId, packId, iconId, extra] = value.split(":", 4);
+  if (!extensionId || !packId || !iconId || extra !== undefined)
+    return null;
+  return PANEL_ID.test(extensionId) && ICON_PACK_KEY.test(packId) && ICON_PACK_KEY.test(iconId) ? { extensionId, packId, iconId } : null;
+};
 // node_modules/@openchamber/sdk/dist/file-editor.js
 var GUEST_FILE_EDITORS_MAX = 8;
 var GUEST_FILE_EDITOR_TITLE_MAX = 60;
@@ -296,6 +399,30 @@ var GUEST_FILE_EDITOR_CONTENT_MAX = 20000000;
 var GUEST_FILE_EDITOR_VERSION_MAX = 256;
 var isFileEditorPattern = (value) => value.length > 0 && value.length <= GUEST_FILE_EDITOR_PATTERN_MAX && !/[/\\\0]/.test(value) && /[^*?]/.test(value);
 var patternExpressions = new Map;
+// node_modules/@openchamber/sdk/dist/model-picker.js
+var GUEST_MODEL_PROVIDER_ID_MAX = 128;
+var GUEST_MODEL_ID_MAX = 256;
+
+// node_modules/@openchamber/sdk/dist/notify.js
+var GUEST_NOTIFY_TITLE_MAX = 120;
+var GUEST_NOTIFY_BODY_MAX = 500;
+var GUEST_NOTIFY_TAG_MAX = 128;
+
+// node_modules/@openchamber/sdk/dist/opencode-plugin.js
+var GUEST_OPENCODE_PLUGIN_OPTIONS_MAX = 32;
+var GUEST_OPENCODE_PLUGIN_OPTION_ID = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+var GUEST_OPENCODE_PLUGIN_OPTION_LABEL_MAX = 64;
+var GUEST_OPENCODE_PLUGIN_OPTION_DESCRIPTION_MAX = 240;
+var GUEST_OPENCODE_PLUGIN_OPTION_PLACEHOLDER_MAX = 128;
+var GUEST_OPENCODE_PLUGIN_OPTION_CHOICES_MAX = 32;
+var GUEST_OPENCODE_PLUGIN_OPTION_CHOICE_VALUE_MAX = 128;
+var GUEST_OPENCODE_PLUGIN_OPTION_TYPES = ["string", "number", "boolean", "select"];
+var GUEST_OPENCODE_PLUGIN_OPTIONS_BYTES_MAX = 65536;
+var GUEST_OPENCODE_PLUGIN_OPTION_SUBSTITUTION = /\{(?:file|env):/;
+var RESERVED_OPTION_KEYS = new Set(["prototype", "constructor"]);
+var isStringPrimitive = (value) => value !== null && value !== undefined && Object(value) !== value && String(value) === value;
+var isSafePluginOptionKey = (key) => isStringPrimitive(key) && GUEST_OPENCODE_PLUGIN_OPTION_ID.test(key) && !RESERVED_OPTION_KEYS.has(key);
+
 // node_modules/@openchamber/sdk/dist/popover.js
 var GUEST_POPOVER_ID = /^[A-Za-z0-9_-]{1,80}$/;
 var GUEST_POPOVER_COORDINATE_MAX = 1e5;
@@ -312,6 +439,9 @@ var GUEST_POPOVER_CLOSE_REASONS = ["escape", "outside", "anchor", "owner", "clos
 var PROJECT_KNOWLEDGE_TABS = ["notes", "todos", "plans"];
 var GUEST_COMMIT_SHA = /^[0-9a-f]{7,64}$/i;
 var GUEST_WALKTHROUGH_BASE_MAX = 255;
+
+// node_modules/@openchamber/sdk/dist/page-dirty.js
+var GUEST_PAGE_DIRTY_REASON_MAX = 200;
 
 // node_modules/@openchamber/sdk/dist/contract.js
 var START_SESSION_SENT = ["sent", "no-model", "skipped", "failed"];
@@ -351,6 +481,10 @@ var GUEST_ITEM_SESSION_MAX = 2000000;
 var GUEST_BADGE_MAX = 999;
 var GUEST_FRAME_HEIGHT_MAX = 1e4;
 var GUEST_RESOLVE_ERROR_MAX = 500;
+var GUEST_TRACKER_ID_MAX = 1024;
+var GUEST_TRACKER_QUERY_MAX = 512;
+var GUEST_TRACKER_CURSOR_MAX = 2048;
+var GUEST_TRACKER_STATE_MAX = 32;
 var HOST_REQUEST_ERROR_CODES = [
   "HOST_UNAVAILABLE",
   "HOST_TIMEOUT",
@@ -372,6 +506,7 @@ var HOST_REQUEST_ERROR_CODES = [
   "DENIED",
   "NO_MODEL",
   "MODEL_FAILED",
+  "TOO_MANY_NOTIFICATIONS",
   "UNSUPPORTED"
 ];
 var SERVICE_STATUS_VALUES = ["stopped", "starting", "ready", "failed"];
@@ -396,11 +531,14 @@ var fileStatKindSet = new Set(GUEST_FILE_STAT_KINDS);
 var HOST_PUSH_TYPES = new Set([
   "workspace",
   "shells",
+  "knowledge",
+  "workflow-runs",
   "ready",
   "directory",
   "session",
   "connection",
   "settings",
+  "opencode-plugin-options",
   "session-lifecycle",
   "item",
   "resolve",
@@ -415,6 +553,16 @@ var HOST_PUSH_TYPES = new Set([
   "microphone-audio",
   "microphone-ended"
 ]);
+
+// node_modules/@openchamber/sdk/dist/service-bytes.js
+var GUEST_SERVICE_BYTES_MAX = 67108864;
+// node_modules/@openchamber/sdk/dist/tracker-provider-items.js
+var TRACKER_PROVIDER_LIST_MAX = 100;
+var TRACKER_PROVIDER_FIELDS_MAX = 20;
+var TRACKER_PROVIDER_FIELD_LABEL_MAX = 128;
+var TRACKER_PROVIDER_FIELD_VALUE_MAX = 1024;
+// node_modules/@openchamber/sdk/dist/open-items.js
+var GUEST_ITEM_TOOL_MAX = 2048;
 // node_modules/@openchamber/sdk/dist/service-providers.js
 var BROWSER_CONTROL_ACTIONS = [
   "browser.open",
@@ -468,18 +616,20 @@ var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 60000;
 var TRACKER_PROVIDER_METHODS = [
   "auth.probe",
   "auth.verify",
+  "auth.status",
   "items.list",
   "items.get",
   "items.updateState",
   "items.liveSummaries",
   "states.list",
   "containers.list",
+  "filters.list",
   "comments.create"
 ];
 var TRACKER_PROVIDER_IDLE_MS = 10 * 60000;
-var TRACKER_PROVIDER_LIST_MAX = 100;
 var TRACKER_PROVIDER_LIVE_SUMMARIES_MAX = 50;
 var TRACKER_PROVIDER_CONTAINERS_MAX = 500;
+var TRACKER_PROVIDER_SAVED_FILTERS_MAX = 100;
 var QUOTA_PROVIDER_METHODS = ["usage.read"];
 var QUOTA_PROVIDER_ERROR_MESSAGE_MAX = 2000;
 var QUOTA_PROVIDER_IDLE_MS = 10 * 60000;
@@ -487,6 +637,8 @@ var QUOTA_PROVIDER_WINDOWS_MAX = 32;
 var QUOTA_PROVIDER_MODELS_MAX = 64;
 var QUOTA_PROVIDER_NAME_MAX = 128;
 var QUOTA_PROVIDER_LABEL_MAX = 128;
+// node_modules/@openchamber/sdk/dist/tracker-provider-health.js
+var TRACKER_PROVIDER_HEALTH_REASON_MAX = 256;
 // node_modules/@openchamber/sdk/dist/service-surface.js
 var SURFACE_FRAME_MIMES = ["image/jpeg", "image/png"];
 var SURFACE_INPUT_BATCH_MAX = 256;
@@ -725,7 +877,7 @@ var NUMBER_FORMAT_RANGES = /* @__PURE__ */ (() => ({
   safeint: [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
   int32: [-2147483648, 2147483647],
   uint32: [0, 4294967295],
-  float32: [-340282346638528860000000000000000000000, 340282346638528860000000000000000000000],
+  float32: [-3.4028234663852886e38, 3.4028234663852886e38],
   float64: [-Number.MAX_VALUE, Number.MAX_VALUE]
 }))();
 var BIGINT_FORMAT_RANGES = {
@@ -975,6 +1127,7 @@ function own(inst, key, value, enumerable = true) {
 function hide(inst, key, value) {
   return own(inst, key, value, false);
 }
+// @__NO_SIDE_EFFECTS__
 function derived(computes, table) {
   for (const key in computes) {
     const compute = computes[key];
@@ -1099,6 +1252,7 @@ function newError(Definition) {
   }
   return new Definition;
 }
+// @__NO_SIDE_EFFECTS__
 function $constructor(name, initializer, proto, params) {
   const zodProto = {};
   function Internals(def) {
@@ -4028,9 +4182,11 @@ function snapshotChecks(def) {
     def.checks = [...def.checks];
   return def;
 }
+// @__NO_SIDE_EFFECTS__
 function _string(Class, params) {
   return new Class(snapshotChecks({ type: "string", ...normalizeParams(params) }));
 }
+// @__NO_SIDE_EFFECTS__
 function _email(Class, params) {
   return new Class({
     type: "string",
@@ -4040,6 +4196,7 @@ function _email(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _guid(Class, params) {
   return new Class({
     type: "string",
@@ -4049,6 +4206,7 @@ function _guid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _uuid(Class, params) {
   return new Class({
     type: "string",
@@ -4058,6 +4216,7 @@ function _uuid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _uuidv4(Class, params) {
   return new Class({
     type: "string",
@@ -4068,6 +4227,7 @@ function _uuidv4(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _uuidv6(Class, params) {
   return new Class({
     type: "string",
@@ -4078,6 +4238,7 @@ function _uuidv6(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _uuidv7(Class, params) {
   return new Class({
     type: "string",
@@ -4088,6 +4249,7 @@ function _uuidv7(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _url(Class, params) {
   return new Class({
     type: "string",
@@ -4097,6 +4259,7 @@ function _url(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _emoji2(Class, params) {
   return new Class({
     type: "string",
@@ -4106,6 +4269,7 @@ function _emoji2(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _nanoid(Class, params) {
   return new Class({
     type: "string",
@@ -4115,6 +4279,7 @@ function _nanoid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _cuid(Class, params) {
   return new Class({
     type: "string",
@@ -4124,6 +4289,7 @@ function _cuid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _cuid2(Class, params) {
   return new Class({
     type: "string",
@@ -4133,6 +4299,7 @@ function _cuid2(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _ulid(Class, params) {
   return new Class({
     type: "string",
@@ -4142,6 +4309,7 @@ function _ulid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _xid(Class, params) {
   return new Class({
     type: "string",
@@ -4151,6 +4319,7 @@ function _xid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _ksuid(Class, params) {
   return new Class({
     type: "string",
@@ -4160,6 +4329,7 @@ function _ksuid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _ipv4(Class, params) {
   return new Class({
     type: "string",
@@ -4169,6 +4339,7 @@ function _ipv4(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _ipv6(Class, params) {
   return new Class({
     type: "string",
@@ -4178,6 +4349,7 @@ function _ipv6(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _cidrv4(Class, params) {
   return new Class({
     type: "string",
@@ -4187,6 +4359,7 @@ function _cidrv4(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _cidrv6(Class, params) {
   return new Class({
     type: "string",
@@ -4196,6 +4369,7 @@ function _cidrv6(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _base64(Class, params) {
   return new Class({
     type: "string",
@@ -4205,6 +4379,7 @@ function _base64(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _base64url(Class, params) {
   return new Class({
     type: "string",
@@ -4214,6 +4389,7 @@ function _base64url(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _e164(Class, params) {
   return new Class({
     type: "string",
@@ -4223,6 +4399,7 @@ function _e164(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _jwt(Class, params) {
   return new Class({
     type: "string",
@@ -4232,6 +4409,7 @@ function _jwt(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _isoDateTime(Class, params) {
   return new Class({
     type: "string",
@@ -4243,6 +4421,7 @@ function _isoDateTime(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _isoDate(Class, params) {
   return new Class({
     type: "string",
@@ -4251,6 +4430,7 @@ function _isoDate(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _isoTime(Class, params) {
   return new Class({
     type: "string",
@@ -4260,6 +4440,7 @@ function _isoTime(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _isoDuration(Class, params) {
   return new Class({
     type: "string",
@@ -4268,9 +4449,11 @@ function _isoDuration(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _number(Class, params) {
   return new Class(snapshotChecks({ type: "number", checks: [], ...normalizeParams(params) }));
 }
+// @__NO_SIDE_EFFECTS__
 function _int(Class, params) {
   return new Class({
     type: "number",
@@ -4280,29 +4463,34 @@ function _int(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _boolean(Class, params) {
   return new Class({
     type: "boolean",
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _null2(Class, params) {
   return new Class({
     type: "null",
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _unknown(Class) {
   return new Class({
     type: "unknown"
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _never(Class, params) {
   return new Class({
     type: "never",
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _lt(value, params) {
   return new $ZodCheckLessThan({
     check: "less_than",
@@ -4311,6 +4499,7 @@ function _lt(value, params) {
     inclusive: false
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _lte(value, params) {
   return new $ZodCheckLessThan({
     check: "less_than",
@@ -4319,6 +4508,7 @@ function _lte(value, params) {
     inclusive: true
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _gt(value, params) {
   return new $ZodCheckGreaterThan({
     check: "greater_than",
@@ -4327,6 +4517,7 @@ function _gt(value, params) {
     inclusive: false
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _gte(value, params) {
   return new $ZodCheckGreaterThan({
     check: "greater_than",
@@ -4335,6 +4526,7 @@ function _gte(value, params) {
     inclusive: true
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _multipleOf(value, params) {
   return new $ZodCheckMultipleOf({
     check: "multiple_of",
@@ -4342,6 +4534,7 @@ function _multipleOf(value, params) {
     value
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _maxLength(maximum, params) {
   const ch = new $ZodCheckMaxLength({
     check: "max_length",
@@ -4350,6 +4543,7 @@ function _maxLength(maximum, params) {
   });
   return ch;
 }
+// @__NO_SIDE_EFFECTS__
 function _minLength(minimum, params) {
   return new $ZodCheckMinLength({
     check: "min_length",
@@ -4357,6 +4551,7 @@ function _minLength(minimum, params) {
     minimum
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _length(length, params) {
   return new $ZodCheckLengthEquals({
     check: "length_equals",
@@ -4364,6 +4559,7 @@ function _length(length, params) {
     length
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _regex(pattern, params) {
   return new $ZodCheckRegex({
     check: "string_format",
@@ -4372,6 +4568,7 @@ function _regex(pattern, params) {
     pattern
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _lowercase(params) {
   return new $ZodCheckLowerCase({
     check: "string_format",
@@ -4379,6 +4576,7 @@ function _lowercase(params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _uppercase(params) {
   return new $ZodCheckUpperCase({
     check: "string_format",
@@ -4386,6 +4584,7 @@ function _uppercase(params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _includes(includes, params) {
   return new $ZodCheckIncludes({
     check: "string_format",
@@ -4394,6 +4593,7 @@ function _includes(includes, params) {
     includes
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _startsWith(prefix, params) {
   return new $ZodCheckStartsWith({
     check: "string_format",
@@ -4402,6 +4602,7 @@ function _startsWith(prefix, params) {
     prefix
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _endsWith(suffix, params) {
   return new $ZodCheckEndsWith({
     check: "string_format",
@@ -4410,6 +4611,7 @@ function _endsWith(suffix, params) {
     suffix
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _properties(shape, params) {
   return new $ZodCheckProperties({
     check: "properties",
@@ -4417,27 +4619,34 @@ function _properties(shape, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _overwrite(tx) {
   return new $ZodCheckOverwrite({
     check: "overwrite",
     tx
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _normalize(form) {
   return _overwrite((input) => input.normalize(form));
 }
+// @__NO_SIDE_EFFECTS__
 function _trim() {
   return _overwrite((input) => input.trim());
 }
+// @__NO_SIDE_EFFECTS__
 function _toLowerCase() {
   return _overwrite((input) => input.toLowerCase());
 }
+// @__NO_SIDE_EFFECTS__
 function _toUpperCase() {
   return _overwrite((input) => input.toUpperCase());
 }
+// @__NO_SIDE_EFFECTS__
 function _slugify() {
   return _overwrite((input) => slugify(input));
 }
+// @__NO_SIDE_EFFECTS__
 function _array(Class, element, params) {
   return new Class({
     type: "array",
@@ -4445,6 +4654,7 @@ function _array(Class, element, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _custom(Class, fn, _params) {
   const norm = normalizeParams(_params);
   norm.abort ?? (norm.abort = true);
@@ -4456,6 +4666,7 @@ function _custom(Class, fn, _params) {
   });
   return schema;
 }
+// @__NO_SIDE_EFFECTS__
 function _refine(Class, fn, _params) {
   const schema = new Class({
     type: "custom",
@@ -4465,6 +4676,7 @@ function _refine(Class, fn, _params) {
   });
   return schema;
 }
+// @__NO_SIDE_EFFECTS__
 function _superRefine(fn, params) {
   const ch = _check((payload) => {
     payload.addIssue = (issue2) => {
@@ -4486,6 +4698,7 @@ function _superRefine(fn, params) {
   }, params);
   return ch;
 }
+// @__NO_SIDE_EFFECTS__
 function _check(fn, params) {
   const ch = new $ZodCheck({
     check: "custom",
@@ -5351,7 +5564,7 @@ var intersectionProcessor = (schema, ctx, json, params) => {
     ...params,
     path: [...params.path, "allOf", 1]
   });
-  const isSimpleIntersection = (val) => ("allOf" in val) && Object.keys(val).length === 1;
+  const isSimpleIntersection = (val) => "allOf" in val && Object.keys(val).length === 1;
   const allOf = [
     ...isSimpleIntersection(a) ? a.allOf : [a],
     ...isSimpleIntersection(b) ? b.allOf : [b]
@@ -5482,7 +5695,7 @@ var nonoptionalProcessor = (schema, ctx, _json, params) => {
   const seen = ctx.seen.get(schema);
   seen.ref = def.innerType;
 };
-var UNREPRESENTABLE_DEFAULT = Symbol();
+var UNREPRESENTABLE_DEFAULT = /* @__PURE__ */ Symbol();
 function serializeDefaultValue(value, schema, ctx, json, params) {
   let unrepresentable = false;
   const serialized = JSON.stringify(value, (_, val) => {
@@ -6602,6 +6815,65 @@ function json(params) {
   });
   return jsonSchema;
 }
+// node_modules/@openchamber/sdk/dist/block-contribution-schema.js
+var guestBlockArgNamesSchema = array(string2().trim().regex(GUEST_BLOCK_ARG_NAME)).max(GUEST_BLOCK_ARGS_MAX).refine((args) => new Set(args).size === args.length, { message: "argument names must be unique" });
+var blockSchema = object({
+  name: string2().trim().regex(GUEST_BLOCK_NAME),
+  description: string2().trim().min(1).max(GUEST_BLOCK_DESCRIPTION_MAX),
+  args: guestBlockArgNamesSchema,
+  jsonArgs: guestBlockArgNamesSchema.optional(),
+  entry: string2().trim().refine((value) => isSafeAssetPath(value) && value.toLowerCase().endsWith(".html")),
+  height: number2().int().min(24).max(GUEST_BLOCK_HEIGHT_MAX).optional(),
+  answers: boolean2().optional()
+}).strict().refine((block) => block.jsonArgs?.every((arg) => block.args.includes(arg)) ?? true, {
+  path: ["jsonArgs"],
+  message: "JSON argument names must appear in args"
+});
+var blocksSchema = array(blockSchema).min(1).max(GUEST_BLOCKS_MAX).refine((blocks) => new Set(blocks.map((block) => block.name)).size === blocks.length, { message: "block names must be unique" });
+
+// node_modules/@openchamber/sdk/dist/settings-schemas.js
+var integrationSettingSchema = object({
+  id: string2().trim().regex(PANEL_ID),
+  label: string2().trim().min(1),
+  secret: literal(true).optional()
+});
+var settingLabel = string2().trim().min(1).max(120);
+var settingBase = {
+  id: string2().regex(PANEL_ID).max(64).refine((id) => id !== "constructor" && id !== "prototype"),
+  label: settingLabel,
+  description: string2().trim().min(1).max(500).optional()
+};
+var settingField = discriminatedUnion("type", [
+  object({ ...settingBase, type: literal("text"), secret: literal(true).optional(), default: string2().max(GUEST_SETTING_VALUE_MAX).optional() }).strict(),
+  object({ ...settingBase, type: literal("boolean"), default: boolean2().optional() }).strict(),
+  object({
+    ...settingBase,
+    type: literal("select"),
+    options: array(object({ value: settingLabel, label: settingLabel }).strict()).min(1).max(50),
+    default: settingLabel.optional()
+  }).strict()
+]).refine((field) => {
+  if (field.type === "text")
+    return !field.secret || field.default === undefined;
+  if (field.type !== "select")
+    return true;
+  const values = new Set(field.options.map((option) => option.value));
+  return values.size === field.options.length && (field.default === undefined || values.has(field.default));
+}, { message: "Secrets cannot have defaults. Select values must be unique and include the default." });
+var guestSettingsSectionsSchema = array(object({
+  title: settingLabel,
+  fields: array(settingField).min(1).max(32)
+}).strict()).min(1).max(8).refine((sections) => {
+  const ids = sections.flatMap((section) => section.fields.map((field) => field.id));
+  return ids.length <= 64 && ids.length === new Set(ids).size;
+}, { message: "Declare at most 64 fields with unique ids across sections." });
+var checkSettingIds = (contributes, ctx) => {
+  const integrationIds = new Set(contributes.integration?.settings?.map((field) => field.id));
+  if (contributes.settings?.some((section) => section.fields.some((field) => integrationIds.has(field.id)))) {
+    ctx.addIssue({ code: "custom", path: ["settings"], message: "Field ids must differ from integration.settings ids." });
+  }
+};
+
 // node_modules/@openchamber/sdk/dist/source-control-capabilities.js
 var sourceControlCapabilitiesSchema = object({
   projects: boolean2().default(false),
@@ -6644,6 +6916,158 @@ var packageEnvelopeSchema = union([
 ]);
 var manifestEngineSchema = object({ engines: object({ openchamber: string2() }) });
 
+// node_modules/@openchamber/sdk/dist/icon-schemas.js
+var guestProviderLogosSchema = record(string2().refine(isOpenCodeProviderId), string2().trim().refine(isGuestProviderLogoPath)).refine((logos) => {
+  const count = Object.keys(logos).length;
+  return count >= 1 && count <= GUEST_PROVIDER_LOGOS_MAX;
+});
+var uniqueNames = (names) => new Set(names).size === names.length;
+var iconPackPath = string2().max(500).refine((path) => isSafeAssetPath(path) && path.split("/").length <= 17 && !path.includes("/."), "Expected a package file with at most 16 directories and no hidden names");
+var iconKey = string2().regex(ICON_PACK_KEY);
+var iconImages = unknown().refine((value) => !value || !Object.hasOwn(value, "__proto__"), "Invalid icon key").pipe(record(iconKey, iconPackPath.regex(/\.png$/i))).refine((images) => Object.keys(images).length <= GUEST_ICON_PACK_ICONS_MAX, "Too many images");
+var guestIconPackSchema = object({
+  id: iconKey,
+  name: string2().trim().min(1).max(128),
+  tint: boolean2().optional(),
+  icons: iconImages.refine((images) => Object.keys(images).length > 0, "Declare at least one icon"),
+  details: iconImages.optional()
+}).superRefine((pack, ctx) => {
+  for (const key of Object.keys(pack.details ?? {})) {
+    if (!Object.hasOwn(pack.icons, key))
+      ctx.addIssue({ code: "custom", path: ["details", key], message: "Unknown icon" });
+  }
+});
+var guestIconPacksSchema = array(guestIconPackSchema).min(1).max(GUEST_ICON_PACKS_MAX).refine((packs) => uniqueNames(packs.map((pack) => pack.id)), "Duplicate icon pack id");
+
+// node_modules/@openchamber/sdk/dist/inline-widget-schemas.js
+var IPV4_HOSTNAME = /^\d+(?:\.\d+){3}$/;
+var isLinkOrigin = linkOriginValidator((value) => isApprovableOrigin(value) && !IPV4_HOSTNAME.test(new URL(value).hostname));
+var linkUrlsSchema = object({
+  origin: string2().trim().refine(isLinkOrigin, { message: "must be a public https origin with no path, like https://tasks.example.com, or https://*.example.com for its subdomains" }),
+  identifier: _enum(TRACKER_IDENTIFIER_KINDS),
+  item: array(string2().trim().min(1)).min(1).max(TRACKER_URL_TEMPLATES_MAX).refine((templates) => new Set(templates).size === templates.length, { message: "link templates must be unique" })
+}).strict();
+var checkLinkTemplates = (urls, ctx, path = ["urls"]) => {
+  urls?.item.forEach((template, index) => {
+    if (isTrackerUrlTemplate(template))
+      return;
+    ctx.addIssue({
+      code: "custom",
+      path: [...path, "item", index],
+      message: `templates start with "/" and use literal segments and ${TRACKER_URL_TOKENS.join(", ")}, with {id} once, in the path or as "?name={id}".`
+    });
+  });
+};
+var ICON_NAME_MAX = 64;
+var isWidgetIcon = (value) => value.length <= ICON_NAME_MAX && PANEL_ID.test(value) || parseGuestIconRef(value) !== null;
+var isWidgetUrl = (value) => {
+  if (!URL.canParse(value))
+    return false;
+  const url = new URL(value);
+  return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password;
+};
+var isTemplateUrl = (value) => isWidgetUrl(value.replace(/\{[a-z][A-Za-z0-9]{0,31}\}/g, "https://placeholder.invalid"));
+var tone = _enum(GUEST_TONES);
+var icon = string2().refine(isWidgetIcon, { message: 'must be a Remixicon name or an icon pack reference "extension:pack:icon"' });
+var shortText = (max) => string2().min(1).max(max);
+var bodySchema = json().refine((body) => JSON.stringify(body).length <= GUEST_INLINE_WIDGET_BODY_MAX, { message: `must be JSON of at most ${GUEST_INLINE_WIDGET_BODY_MAX} characters` });
+var specSchema = (isUrl) => {
+  const action = union([
+    object({ service: object({ path: string2().refine(isGuestRequestPath, { message: 'must be a service path starting with "/"' }), body: bodySchema.optional() }).strict() }).strict(),
+    object({ block: object({ name: string2().regex(GUEST_BLOCK_NAME), args: record(string2().regex(GUEST_BLOCK_ARG_NAME), string2().max(GUEST_INLINE_WIDGET_URL_MAX)).optional() }).strict() }).strict(),
+    object({ url: string2().max(GUEST_INLINE_WIDGET_URL_MAX).refine(isUrl, { message: "must be an http or https URL without credentials" }) }).strict()
+  ]);
+  const part = union([
+    object({ icon }).strict(),
+    object({ text: shortText(GUEST_INLINE_WIDGET_TEXT_MAX), tone: tone.optional(), mono: boolean2().optional() }).strict(),
+    object({ badge: shortText(GUEST_INLINE_WIDGET_LABEL_MAX), tone }).strict(),
+    object({
+      button: object({ icon: icon.optional(), label: shortText(GUEST_INLINE_WIDGET_LABEL_MAX).optional(), title: shortText(GUEST_INLINE_WIDGET_TEXT_MAX), action }).strict().refine((button) => button.icon !== undefined || button.label !== undefined, { message: "a button shows an icon, a label or both" })
+    }).strict(),
+    object({
+      progress: object({ value: number2().finite().min(0), max: number2().finite().positive() }).strict()
+    }).strict()
+  ]);
+  return object({
+    tone: tone.optional(),
+    parts: array(part).min(1).max(GUEST_INLINE_WIDGET_PARTS_MAX),
+    action: action.optional()
+  }).strict();
+};
+var guestInlineWidgetSchema = specSchema(isWidgetUrl);
+var guestInlineWidgetTemplateSchema = specSchema(isTemplateUrl);
+var templateStrings = (widget) => {
+  const ofAction = (action) => {
+    if (!action)
+      return [];
+    if ("url" in action)
+      return [action.url];
+    if ("block" in action)
+      return Object.values(action.block.args ?? {});
+    return action.service.body === undefined ? [] : [JSON.stringify(action.service.body)];
+  };
+  return [
+    ...widget.parts.flatMap((part) => {
+      if ("text" in part)
+        return [part.text];
+      if ("badge" in part)
+        return [part.badge];
+      if ("button" in part)
+        return [part.button.label ?? "", part.button.title, ...ofAction(part.button.action)];
+      return [];
+    }),
+    ...ofAction(widget.action)
+  ];
+};
+var inlineWidgetActions = (widget) => widget ? [
+  ...widget.parts.flatMap((part) => "button" in part ? [part.button.action] : []),
+  ...widget.action ? [widget.action] : []
+] : [];
+var inlineWidgetsCallService = (widgets) => widgets?.some((widget) => widget.content !== undefined || inlineWidgetActions(widget.widget).some((action) => "service" in action)) ?? false;
+var linkValues = new Set(GUEST_INLINE_WIDGET_LINK_VALUES);
+var guestInlineWidgetContributionSchema = object({
+  name: string2().trim().regex(GUEST_BLOCK_NAME),
+  description: string2().trim().min(1).max(GUEST_BLOCK_DESCRIPTION_MAX),
+  args: array(string2().trim().regex(GUEST_BLOCK_ARG_NAME)).max(GUEST_INLINE_WIDGET_ARGS_MAX).refine((args) => new Set(args).size === args.length, { message: "argument names must be unique" }),
+  triggers: object({ urls: linkUrlsSchema }).strict(),
+  widget: guestInlineWidgetTemplateSchema.optional(),
+  content: object({ path: string2().refine(isGuestRequestPath, { message: 'must be a service path starting with "/"' }) }).strict().optional()
+}).strict().superRefine((widget, ctx) => {
+  const { urls } = widget.triggers;
+  checkLinkTemplates(urls, ctx, ["triggers", "urls"]);
+  if (widget.args.length === 0 || widget.args.some((arg) => !linkValues.has(arg))) {
+    ctx.addIssue({ code: "custom", path: ["args"], message: 'a widget takes the link in an arg named "url", its identifier in one named "id", or both, and no other args.' });
+  }
+  if (!widget.widget && !widget.content) {
+    ctx.addIssue({ code: "custom", path: [], message: "declare widget, content or both" });
+  }
+  if (widget.widget) {
+    const unknown = templateStrings(widget.widget).flatMap(inlineWidgetPlaceholders).find((name) => !linkValues.has(name));
+    if (unknown !== undefined)
+      ctx.addIssue({ code: "custom", path: ["widget"], message: `"{${unknown}}" names no arg; use ${[...linkValues].map((name) => `{${name}}`).join(", ")}.` });
+  }
+});
+var guestInlineWidgetsSchema = array(guestInlineWidgetContributionSchema).min(1).max(GUEST_INLINE_WIDGETS_MAX).refine((widgets) => new Set(widgets.map((widget) => widget.name)).size === widgets.length, { message: "widget names must be unique" });
+var inlineWidgetIssue = (contributes) => {
+  for (const [index, widget] of (contributes.inlineWidgets ?? []).entries()) {
+    if (widget.content && !contributes.service)
+      return { path: ["inlineWidgets", index, "content"], message: "needs contributes.service, which answers it." };
+    for (const action of inlineWidgetActions(widget.widget)) {
+      if ("service" in action && !contributes.service)
+        return { path: ["inlineWidgets", index, "widget"], message: "a service action needs contributes.service." };
+      if (!("block" in action))
+        continue;
+      const block = contributes.blocks?.find((candidate) => candidate.name === action.block.name);
+      if (!block)
+        return { path: ["inlineWidgets", index, "widget"], message: `"${action.block.name}" names no block in contributes.blocks; declare it there.` };
+      const extra = Object.keys(action.block.args ?? {}).find((arg) => !block.args.includes(arg));
+      if (extra !== undefined)
+        return { path: ["inlineWidgets", index, "widget"], message: `"${extra}" is not one of ${block.name}'s args: ${block.args.join(", ") || "it has none"}.` };
+    }
+  }
+  return null;
+};
+
 // node_modules/@openchamber/sdk/dist/tracker-capabilities.js
 var trackerCapabilitiesSchema = object({
   multipleAccounts: boolean2().default(false),
@@ -6652,9 +7076,10 @@ var trackerCapabilitiesSchema = object({
   labels: boolean2().default(false),
   priority: boolean2().default(false),
   fields: boolean2().default(false),
-  filters: object({ people: boolean2().default(false), priority: boolean2().default(false) }).strict().default({ people: false, priority: false }),
+  filters: object({ people: boolean2().default(false), priority: boolean2().default(false), saved: boolean2().default(false) }).strict().default({ people: false, priority: false, saved: false }),
   projectMapping: boolean2().default(false),
-  sessionComments: boolean2().default(false)
+  sessionComments: boolean2().default(false),
+  comments: boolean2().default(false)
 }).strict();
 
 // node_modules/@openchamber/sdk/dist/source-control-urls.js
@@ -6665,30 +7090,238 @@ var sourceControlUrlsSchema = object({
   resolve: string2().max(256).refine(isGuestRequestPath).optional()
 }).strict();
 
+// node_modules/@openchamber/sdk/dist/tool-presentation-schemas.js
+var cardPlaceholders = (template) => [...template.matchAll(guestToolPlaceholderPattern(GUEST_TOOL_CARD_TEMPLATE_ROOTS))].map((match) => ({ text: match[0], root: match[1] ?? "", path: (match[2] ?? "").slice(1) }));
+var cardTemplateSchema = string2().trim().min(1).max(GUEST_TOOL_TEMPLATE_MAX).superRefine((template, ctx) => {
+  const placeholders = cardPlaceholders(template);
+  const foreign = placeholders.find((placeholder) => placeholder.root !== "output");
+  if (foreign) {
+    ctx.addIssue({ code: "custom", message: `a card reads the tool's output only: write {output.path} where it says ${foreign.text}.` });
+    return;
+  }
+  if (placeholders.length === 0)
+    ctx.addIssue({ code: "custom", message: "needs at least one {output.path} placeholder." });
+});
+var cardLinkUrlSchema = string2().trim().min(1).max(GUEST_TOOL_TEMPLATE_MAX).superRefine((template, ctx) => {
+  const placeholders = cardPlaceholders(template);
+  const foreign = placeholders.find((placeholder) => placeholder.root === "input" || placeholder.root === "metadata");
+  if (foreign) {
+    ctx.addIssue({ code: "custom", message: `a card link reads {output.path} and {settings.<id>} only, and it says ${foreign.text}.` });
+    return;
+  }
+  const setting = placeholders.find((placeholder) => placeholder.root === "settings" && !PANEL_ID.test(placeholder.path));
+  if (setting) {
+    ctx.addIssue({ code: "custom", message: `${setting.text} must name one contributes.integration.settings field, like {settings.site}.` });
+    return;
+  }
+  if (!placeholders.some((placeholder) => placeholder.root === "output")) {
+    ctx.addIssue({ code: "custom", message: "needs at least one {output.path} placeholder." });
+    return;
+  }
+  if (placeholders.length === 1 && placeholders[0]?.text === template)
+    return;
+  if (!isHttpsUrl(template.replace(guestToolPlaceholderPattern(GUEST_TOOL_CARD_TEMPLATE_ROOTS), "x"))) {
+    ctx.addIssue({ code: "custom", message: "an address written around placeholders starts with https://, has no user name or password, and takes no placeholder as its port." });
+    return;
+  }
+  const host = template.slice("https://".length).split(/[/?#\\]/, 1)[0] ?? "";
+  const joined = [...host.matchAll(guestToolPlaceholderPattern(GUEST_TOOL_CARD_TEMPLATE_ROOTS))].find((match) => (host[match.index - 1] ?? ".") !== "." || (host[match.index + match[0].length] ?? ".") !== ".");
+  if (joined) {
+    ctx.addIssue({ code: "custom", message: `in the host ${joined[0]} stands between dots or at either end, like https://{settings.site}/… or https://{output.team}.tracker.example/…; start the path with / before a placeholder.` });
+  }
+});
+var guestToolCardSchema = object({
+  label: cardTemplateSchema.optional(),
+  title: cardTemplateSchema.optional(),
+  status: object({
+    value: cardTemplateSchema,
+    tones: record(string2().min(1).max(GUEST_TOOL_CARD_TONE_KEY_MAX), _enum(GUEST_TONES)).refine((tones) => Object.keys(tones).length <= GUEST_TOOL_CARD_TONES_MAX).optional()
+  }).strict().optional(),
+  fields: array(object({
+    label: string2().trim().min(1).max(GUEST_TOOL_NAME_MAX),
+    value: cardTemplateSchema
+  }).strict()).min(1).max(GUEST_TOOL_CARD_FIELDS_MAX).optional(),
+  link: object({
+    label: string2().trim().min(1).max(GUEST_TOOL_NAME_MAX),
+    url: cardLinkUrlSchema
+  }).strict().optional(),
+  open: object({
+    label: string2().trim().min(1).max(GUEST_TOOL_NAME_MAX),
+    item: cardTemplateSchema
+  }).strict().optional()
+}).strict().refine((card) => card.label !== undefined || card.title !== undefined || card.status !== undefined || card.fields !== undefined, { message: "needs label, title, status or fields; a link or an open control alone is not a card." });
+var guestToolInputCodeSchema = strictObject({
+  field: string2().min(1).max(128).refine((field) => field.trim().length > 0, "field must not be blank").refine((field) => field !== "__proto__", "the field name __proto__ is reserved"),
+  language: string2().trim().min(1).max(GUEST_TOOL_LANGUAGE_MAX)
+});
+var toolMatch = string2().trim().min(1).max(GUEST_TOOL_MATCH_MAX).regex(GUEST_TOOL_MATCH);
+var accentField = string2().max(GUEST_TOOL_TEMPLATE_MAX).regex(/^input(?:\.[A-Za-z0-9_-]+)+$/);
+var toolAccent = union([
+  strictObject({ match: toolMatch, agent: accentField }),
+  strictObject({
+    match: toolMatch,
+    value: accentField,
+    tones: record(string2().min(1).max(GUEST_TOOL_CARD_TONE_KEY_MAX), _enum(GUEST_TONES)).refine((tones) => {
+      const size = Object.keys(tones).length;
+      return size > 0 && size <= GUEST_TOOL_CARD_TONES_MAX;
+    })
+  })
+]);
+var guestToolAccentsSchema = array(toolAccent).min(1).max(GUEST_TOOLS_MAX);
+var toolAccentIssue = `declare 1 to ${GUEST_TOOLS_MAX} tool accents. Each needs a tool match and either an agent path like "input.agent" or a value path like "input.status" with 1 to ${GUEST_TOOL_CARD_TONES_MAX} tones (${GUEST_TONES.join(", ")}).`;
+var toolSchema = object({
+  match: toolMatch,
+  name: string2().trim().min(1).max(GUEST_TOOL_NAME_MAX).optional(),
+  icon: string2().trim().refine(isGuestIcon).optional(),
+  title: string2().trim().min(1).max(GUEST_TOOL_TEMPLATE_MAX).optional(),
+  subtitle: string2().trim().min(1).max(GUEST_TOOL_TEMPLATE_MAX).optional(),
+  inputCode: guestToolInputCodeSchema.optional(),
+  hideInputPreview: boolean2().optional(),
+  output: _enum(GUEST_TOOL_OUTPUTS).optional(),
+  language: string2().trim().min(1).max(GUEST_TOOL_LANGUAGE_MAX).optional(),
+  columns: array(string2().trim().min(1).max(GUEST_TOOL_COLUMN_MAX)).min(1).max(GUEST_TOOL_COLUMNS_MAX).optional(),
+  card: guestToolCardSchema.optional()
+}).refine((value) => value.output === "code" || value.language === undefined, { path: ["language"] }).refine((value) => value.output === "table" === (value.columns !== undefined), { path: ["columns"] }).refine((value) => value.output === "card" === (value.card !== undefined), { path: ["card"], message: 'card and output "card" come together: declare both or neither.' });
+var guestToolsSchema = array(toolSchema).min(1).max(GUEST_TOOLS_MAX);
+var toolRuleSummary = `contributes.tools lists up to 16 entries with a match of 1 to 128 characters ([A-Za-z0-9_.:-], "*" only at the end), optional name (1 to 40), icon (Remixicon name or package .svg path), title and subtitle templates (1 to 200), output "auto" | "text" | "json" | "markdown" | "code" | "table" | "card", language (code only), columns (table only, 1 to 16), and card (card only): { label?, title?, status?: { value, tones?: up to ${GUEST_TOOL_CARD_TONES_MAX} of "status text": ${GUEST_TONES.map((tone) => `"${tone}"`).join(" | ")} }, fields?: 1 to ${GUEST_TOOL_CARD_FIELDS_MAX} of { label, value }, link?: { label, url }, open?: { label, item } } with no other keys, where label, title, status.value, fields[].value, link.url and open.item are templates (1 to 200) and the other labels are text (1 to 40).`;
+var toolRuleIssues = (contributes) => {
+  const issues = [];
+  const settingFields = new Map((contributes.integration?.settings ?? []).map((field) => [field.id, field]));
+  contributes.tools?.forEach((tool, index) => {
+    for (const id of guestToolLinkSettingIds([tool])) {
+      const field = settingFields.get(id);
+      if (field && !field.secret)
+        continue;
+      issues.push({
+        path: ["tools", index, "card", "link", "url"],
+        message: field ? `{settings.${id}} names a secret field, and a link reads only a field without "secret".` : `{settings.${id}} names no contributes.integration.settings field.`
+      });
+    }
+    if (tool.card?.open && !hasGuestPage(contributes)) {
+      issues.push({ path: ["tools", index, "card", "open"], message: "opens panel.entry with the item the card shows; declare panel.entry." });
+    }
+  });
+  return issues;
+};
+
+// node_modules/@openchamber/sdk/dist/opencode-plugin-schemas.js
+var isStringDefault = (value) => String(value) === value;
+var isNumberDefault = (value) => Number.isFinite(value);
+var isBooleanDefault = (value) => value === true || value === false;
+var SUBSTITUTION_MESSAGE = "cannot contain {file:…} or {env:…}, which OpenCode replaces when it loads the config.";
+var isLiteralOptionText = (value) => !GUEST_OPENCODE_PLUGIN_OPTION_SUBSTITUTION.test(value);
+var optionChoiceSchema = object({
+  value: string2().trim().min(1).max(GUEST_OPENCODE_PLUGIN_OPTION_CHOICE_VALUE_MAX).refine(isLiteralOptionText, { message: `choice value ${SUBSTITUTION_MESSAGE}` }),
+  label: string2().trim().min(1).max(GUEST_OPENCODE_PLUGIN_OPTION_LABEL_MAX)
+}).strict();
+var openCodePluginOptionFieldSchema = object({
+  id: string2().trim().regex(GUEST_OPENCODE_PLUGIN_OPTION_ID).refine(isSafePluginOptionKey, {
+    message: "option id is reserved."
+  }),
+  label: string2().trim().min(1).max(GUEST_OPENCODE_PLUGIN_OPTION_LABEL_MAX),
+  type: _enum(GUEST_OPENCODE_PLUGIN_OPTION_TYPES),
+  description: string2().trim().min(1).max(GUEST_OPENCODE_PLUGIN_OPTION_DESCRIPTION_MAX).optional(),
+  placeholder: string2().trim().min(1).max(GUEST_OPENCODE_PLUGIN_OPTION_PLACEHOLDER_MAX).optional(),
+  default: union([string2().max(4096), number2().finite(), boolean2()]).optional(),
+  secret: literal(true).optional(),
+  min: number2().finite().optional(),
+  max: number2().finite().optional(),
+  step: number2().finite().positive().optional(),
+  choices: array(optionChoiceSchema).min(1).max(GUEST_OPENCODE_PLUGIN_OPTION_CHOICES_MAX).optional()
+}).strict().superRefine((field, ctx) => {
+  if (field.secret === true) {
+    if (field.type !== "string") {
+      ctx.addIssue({ code: "custom", path: ["secret"], message: "secret is only allowed on string options." });
+    }
+    if (field.default !== undefined) {
+      ctx.addIssue({ code: "custom", path: ["default"], message: "secret options cannot declare a default value." });
+    }
+  }
+  if (field.placeholder !== undefined && field.type !== "string" && field.type !== "number") {
+    ctx.addIssue({ code: "custom", path: ["placeholder"], message: "placeholder is only allowed on string and number options." });
+  }
+  if (field.type !== "number") {
+    if (field.min !== undefined)
+      ctx.addIssue({ code: "custom", path: ["min"], message: "min is only allowed on number options." });
+    if (field.max !== undefined)
+      ctx.addIssue({ code: "custom", path: ["max"], message: "max is only allowed on number options." });
+    if (field.step !== undefined)
+      ctx.addIssue({ code: "custom", path: ["step"], message: "step is only allowed on number options." });
+  } else if (field.min !== undefined && field.max !== undefined && field.min > field.max) {
+    ctx.addIssue({ code: "custom", path: ["min"], message: "min cannot be greater than max." });
+  }
+  if (field.type === "select") {
+    if (!field.choices || field.choices.length === 0) {
+      ctx.addIssue({ code: "custom", path: ["choices"], message: "select options need at least one choice." });
+    } else if (new Set(field.choices.map((choice) => choice.value)).size !== field.choices.length) {
+      ctx.addIssue({ code: "custom", path: ["choices"], message: "select choice values must be unique." });
+    }
+  } else if (field.choices !== undefined) {
+    ctx.addIssue({ code: "custom", path: ["choices"], message: "choices is only allowed on select options." });
+  }
+  if (field.default !== undefined) {
+    if (field.type === "string" && !isStringDefault(field.default)) {
+      ctx.addIssue({ code: "custom", path: ["default"], message: "default must be a string for string options." });
+    } else if (isStringDefault(field.default) && !isLiteralOptionText(field.default)) {
+      ctx.addIssue({ code: "custom", path: ["default"], message: `default ${SUBSTITUTION_MESSAGE}` });
+    }
+    if (field.type === "boolean" && !isBooleanDefault(field.default)) {
+      ctx.addIssue({ code: "custom", path: ["default"], message: "default must be a boolean for boolean options." });
+    }
+    if (field.type === "number") {
+      if (!isNumberDefault(field.default)) {
+        ctx.addIssue({ code: "custom", path: ["default"], message: "default must be a number for number options." });
+      } else {
+        if (field.min !== undefined && field.default < field.min) {
+          ctx.addIssue({ code: "custom", path: ["default"], message: "default cannot be less than min." });
+        }
+        if (field.max !== undefined && field.default > field.max) {
+          ctx.addIssue({ code: "custom", path: ["default"], message: "default cannot be greater than max." });
+        }
+      }
+    }
+    if (field.type === "select") {
+      if (!isStringDefault(field.default) || !field.choices?.some((choice) => choice.value === field.default)) {
+        ctx.addIssue({ code: "custom", path: ["default"], message: "default must match one of the select choices." });
+      }
+    }
+  }
+});
+var openCodePluginContributionObjectSchema = object({
+  entry: string2().trim().refine(isSafeAssetPath, {
+    message: "entry must be a relative folder path inside the package."
+  }),
+  options: array(openCodePluginOptionFieldSchema).max(GUEST_OPENCODE_PLUGIN_OPTIONS_MAX).refine((fields) => new Set(fields.map((field) => field.id)).size === fields.length, {
+    message: "option ids must be unique."
+  }).optional()
+}).strict();
+var openCodePluginContributionSchema = union([
+  string2().trim().refine(isSafeAssetPath),
+  openCodePluginContributionObjectSchema
+]);
+var openCodePluginOptionsObjectSchema = record(string2().refine(isSafePluginOptionKey, { message: "option key is invalid." }), union([string2(), number2().finite(), boolean2()])).refine((options) => Object.keys(options).length <= GUEST_OPENCODE_PLUGIN_OPTIONS_MAX, {
+  message: `Plugin options hold at most ${GUEST_OPENCODE_PLUGIN_OPTIONS_MAX} fields.`
+}).refine((options) => new TextEncoder().encode(JSON.stringify(options)).byteLength <= GUEST_OPENCODE_PLUGIN_OPTIONS_BYTES_MAX, {
+  message: "Plugin options exceed 64 KiB."
+});
+var openCodePluginOptionsSetPayloadSchema = object({
+  options: openCodePluginOptionsObjectSchema.optional(),
+  unset: array(string2().refine(isSafePluginOptionKey, { message: "option key is invalid." })).max(GUEST_OPENCODE_PLUGIN_OPTIONS_MAX).optional(),
+  replace: boolean2().optional()
+}).strict();
+var openCodePluginOptionsSnapshotSchema = object({
+  options: openCodePluginOptionsObjectSchema,
+  secretsSet: array(string2().refine(isSafePluginOptionKey)).max(GUEST_OPENCODE_PLUGIN_OPTIONS_MAX),
+  applied: boolean2().optional()
+}).strict();
+var openCodePluginOptionsResultSchema = object({
+  kind: literal("opencode-plugin-options"),
+  options: openCodePluginOptionsObjectSchema,
+  secretsSet: array(string2().refine(isSafePluginOptionKey)).max(GUEST_OPENCODE_PLUGIN_OPTIONS_MAX),
+  applied: boolean2().optional()
+}).strict();
+
 // node_modules/@openchamber/sdk/dist/parse.js
-var isPanelIcon = (value) => PANEL_ID.test(value) || isGuestPackageSvgIcon(value);
-var isHttpsUrl = (value) => {
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "";
-  } catch {
-    return false;
-  }
-};
-var APPROVABLE_HOSTNAME = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
-var isApprovableOrigin = (value) => {
-  if (!isHttpsOrigin(value))
-    return false;
-  return APPROVABLE_HOSTNAME.test(new URL(value).hostname);
-};
-var isHttpsOrigin = (value) => {
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" && parsed.username === "" && parsed.password === "" && parsed.pathname === "/" && parsed.search === "" && parsed.hash === "" && value === parsed.origin;
-  } catch {
-    return false;
-  }
-};
 var isSafeApiPath = (value) => {
   if (!value.startsWith("/") || value.includes("\x00") || value.includes("\\") || value.includes("://")) {
     return false;
@@ -6706,33 +7339,26 @@ var attachSchema2 = union([boolean2(), attachModeSchema, attachObjectSchema]);
 var panelSchema = object({
   id: string2().trim().regex(PANEL_ID),
   name: string2().trim().min(1),
-  icon: string2().trim().refine(isPanelIcon),
+  icon: string2().trim().refine(isGuestIcon),
   entry: string2().trim().refine(isSafeAssetPath).optional(),
   dock: _enum(GUEST_SURFACE_DOCKS).optional(),
   size: number2().int().min(GUEST_SURFACE_DOCK_SIZE_MIN).max(GUEST_SURFACE_DOCK_SIZE_MAX).optional(),
   mobile: literal(true).optional()
 });
-var integrationSettingSchema = object({
-  id: string2().trim().regex(PANEL_ID),
-  label: string2().trim().min(1),
-  secret: literal(true).optional()
-});
+var integrationAccountSchema = object({
+  path: string2().trim().refine(isSafeApiPath),
+  name: string2().trim().regex(ACCOUNT_NAME)
+}).optional();
 var integrationOauthSchema = object({
   authorizeUrl: string2().trim().refine(isHttpsUrl),
   tokenUrl: string2().trim().refine(isHttpsUrl),
   apiOrigin: string2().trim().refine(isHttpsOrigin),
   scopes: array(string2().trim().min(1)).optional(),
-  account: object({
-    path: string2().trim().refine(isSafeApiPath),
-    name: string2().trim().regex(ACCOUNT_NAME)
-  }).optional()
+  account: integrationAccountSchema
 });
 var integrationTokenSchema = object({
   apiOrigin: string2().trim().refine(isHttpsOrigin),
-  account: object({
-    path: string2().trim().refine(isSafeApiPath),
-    name: string2().trim().regex(ACCOUNT_NAME)
-  }).optional(),
+  account: integrationAccountSchema,
   scheme: _enum(["raw", "bearer", "basic"]).optional(),
   usernameLabel: string2().trim().min(1).max(64).optional()
 });
@@ -6838,6 +7464,7 @@ var sourceControlServiceLoginSchema = object({
   kind: literal("service"),
   hint: string2().min(1).max(2000)
 });
+var manifestServiceLoginSchema = sourceControlServiceLoginSchema.extend({ hint: string2().trim().pipe(sourceControlServiceLoginSchema.shape.hint) }).strict();
 var sourceControlSchema = object({
   wire: literal(1),
   label: literalSchema,
@@ -6855,9 +7482,7 @@ var sourceControlSchema = object({
     placeholder: string2().trim().max(256)
   }).strict().refine((instances) => instances.custom || instances.defaultInstances.length > 0, { message: "without custom instances, defaultInstances names at least one" }),
   capabilities: sourceControlCapabilitiesSchema,
-  login: sourceControlServiceLoginSchema.extend({
-    hint: string2().trim().pipe(sourceControlServiceLoginSchema.shape.hint)
-  }).strict().optional(),
+  login: manifestServiceLoginSchema.optional(),
   token: object({
     header: _enum(["authorization", "private-token"]),
     scheme: _enum(["bearer", "token", "basic", "none"]),
@@ -6972,8 +7597,9 @@ var trackerSchema = object({
       authorizeUrl: trackerOauthEndpointSchema,
       tokenUrl: trackerOauthEndpointSchema,
       scopes: array(string2().trim().min(1).max(64)).max(32).optional()
-    }).strict().optional()
-  }).strict().refine((auth) => auth.token !== undefined || auth.oauth !== undefined, { message: "declare token, oauth or both" }),
+    }).strict().optional(),
+    login: manifestServiceLoginSchema.optional()
+  }).strict().refine((auth) => auth.token !== undefined || auth.oauth !== undefined || auth.login !== undefined, { message: "declare token, oauth, login or a combination" }),
   capabilities: trackerCapabilitiesSchema,
   stateFilters: array(string2().trim().regex(TRACKER_STATE_FILTER)).min(TRACKER_BASE_STATE_FILTERS.length).max(TRACKER_STATE_FILTERS_MAX).refine((filters) => new Set(filters).size === filters.length, { message: "state filters must be unique" }).refine((filters) => TRACKER_BASE_STATE_FILTERS.every((filter, index) => filters[index] === filter), {
     message: `state filters start with ${TRACKER_BASE_STATE_FILTERS.map((filter) => `"${filter}"`).join(", ")}`
@@ -6999,7 +7625,7 @@ var quotaSchema = object({
 var actionSchema = object({
   id: string2().trim().regex(PANEL_ID).max(64),
   label: string2().trim().min(1).max(GUEST_ACTION_LABEL_MAX),
-  icon: string2().trim().refine(isPanelIcon).optional(),
+  icon: string2().trim().refine(isGuestIcon).optional(),
   where: _enum(["message", "session", "selection", "file", "diff"]),
   mode: _enum(["open", "background"]).optional(),
   roles: array(_enum(["user", "assistant"])).min(1).max(2).optional(),
@@ -7012,77 +7638,6 @@ var commandSchema = object({
   description: string2().trim().min(1).max(GUEST_COMMAND_DESCRIPTION_MAX).optional()
 });
 var commandsSchema = array(commandSchema).min(1).max(GUEST_COMMANDS_MAX).refine((commands) => uniqueBy(commands, (command) => command.name), { message: "command names must be unique" });
-var cardPlaceholders = (template) => [...template.matchAll(guestToolPlaceholderPattern(GUEST_TOOL_CARD_TEMPLATE_ROOTS))].map((match) => ({ text: match[0], root: match[1] ?? "", path: (match[2] ?? "").slice(1) }));
-var cardTemplateSchema = string2().trim().min(1).max(GUEST_TOOL_TEMPLATE_MAX).superRefine((template, ctx) => {
-  const placeholders = cardPlaceholders(template);
-  const foreign = placeholders.find((placeholder) => placeholder.root !== "output");
-  if (foreign) {
-    ctx.addIssue({ code: "custom", message: `a card reads the tool's output only: write {output.path} where it says ${foreign.text}.` });
-    return;
-  }
-  if (placeholders.length === 0)
-    ctx.addIssue({ code: "custom", message: "needs at least one {output.path} placeholder." });
-});
-var cardLinkUrlSchema = string2().trim().min(1).max(GUEST_TOOL_TEMPLATE_MAX).superRefine((template, ctx) => {
-  const placeholders = cardPlaceholders(template);
-  const foreign = placeholders.find((placeholder) => placeholder.root === "input" || placeholder.root === "metadata");
-  if (foreign) {
-    ctx.addIssue({ code: "custom", message: `a card link reads {output.path} and {settings.<id>} only, and it says ${foreign.text}.` });
-    return;
-  }
-  const setting = placeholders.find((placeholder) => placeholder.root === "settings" && !PANEL_ID.test(placeholder.path));
-  if (setting) {
-    ctx.addIssue({ code: "custom", message: `${setting.text} must name one contributes.integration.settings field, like {settings.site}.` });
-    return;
-  }
-  if (!placeholders.some((placeholder) => placeholder.root === "output")) {
-    ctx.addIssue({ code: "custom", message: "needs at least one {output.path} placeholder." });
-    return;
-  }
-  if (placeholders.length === 1 && placeholders[0]?.text === template)
-    return;
-  if (!isHttpsUrl(template.replace(guestToolPlaceholderPattern(GUEST_TOOL_CARD_TEMPLATE_ROOTS), "x"))) {
-    ctx.addIssue({ code: "custom", message: "an address written around placeholders starts with https://, has no user name or password, and takes no placeholder as its port." });
-    return;
-  }
-  const host = template.slice("https://".length).split(/[/?#\\]/, 1)[0] ?? "";
-  const joined = [...host.matchAll(guestToolPlaceholderPattern(GUEST_TOOL_CARD_TEMPLATE_ROOTS))].find((match) => (host[match.index - 1] ?? ".") !== "." || (host[match.index + match[0].length] ?? ".") !== ".");
-  if (joined) {
-    ctx.addIssue({ code: "custom", message: `in the host ${joined[0]} stands between dots or at either end, like https://{settings.site}/… or https://{output.team}.tracker.example/…; start the path with / before a placeholder.` });
-  }
-});
-var guestToolCardSchema = object({
-  label: cardTemplateSchema.optional(),
-  title: cardTemplateSchema.optional(),
-  status: object({
-    value: cardTemplateSchema,
-    tones: record(string2().min(1).max(GUEST_TOOL_CARD_TONE_KEY_MAX), _enum(GUEST_TONES)).refine((tones) => Object.keys(tones).length <= GUEST_TOOL_CARD_TONES_MAX).optional()
-  }).strict().optional(),
-  fields: array(object({
-    label: string2().trim().min(1).max(GUEST_TOOL_NAME_MAX),
-    value: cardTemplateSchema
-  }).strict()).min(1).max(GUEST_TOOL_CARD_FIELDS_MAX).optional(),
-  link: object({
-    label: string2().trim().min(1).max(GUEST_TOOL_NAME_MAX),
-    url: cardLinkUrlSchema
-  }).strict().optional()
-}).strict().refine((card) => card.label !== undefined || card.title !== undefined || card.status !== undefined || card.fields !== undefined, { message: "needs label, title, status or fields; a link alone is not a card." });
-var toolSchema = object({
-  match: string2().trim().min(1).max(GUEST_TOOL_MATCH_MAX).regex(GUEST_TOOL_MATCH),
-  name: string2().trim().min(1).max(GUEST_TOOL_NAME_MAX).optional(),
-  icon: string2().trim().refine(isPanelIcon).optional(),
-  title: string2().trim().min(1).max(GUEST_TOOL_TEMPLATE_MAX).optional(),
-  subtitle: string2().trim().min(1).max(GUEST_TOOL_TEMPLATE_MAX).optional(),
-  output: _enum(GUEST_TOOL_OUTPUTS).optional(),
-  language: string2().trim().min(1).max(GUEST_TOOL_LANGUAGE_MAX).optional(),
-  columns: array(string2().trim().min(1).max(GUEST_TOOL_COLUMN_MAX)).min(1).max(GUEST_TOOL_COLUMNS_MAX).optional(),
-  card: guestToolCardSchema.optional()
-}).refine((value) => value.output === "code" || value.language === undefined, { path: ["language"] }).refine((value) => value.output === "table" === (value.columns !== undefined), { path: ["columns"] }).refine((value) => value.output === "card" === (value.card !== undefined), { path: ["card"], message: 'card and output "card" come together: declare both or neither.' });
-var toolsSchema = array(toolSchema).min(1).max(GUEST_TOOLS_MAX);
-var providerLogosSchema = record(string2().refine(isOpenCodeProviderId), string2().trim().refine(isGuestProviderLogoPath)).refine((logos) => {
-  const count = Object.keys(logos).length;
-  return count >= 1 && count <= GUEST_PROVIDER_LOGOS_MAX;
-});
 var fileEditorSchema = object({
   id: string2().trim().regex(PANEL_ID),
   title: string2().trim().min(1).max(GUEST_FILE_EDITOR_TITLE_MAX),
@@ -7091,40 +7646,18 @@ var fileEditorSchema = object({
   content: _enum(["text", "binary"]).optional()
 });
 var fileEditorsSchema = array(fileEditorSchema).min(1).max(GUEST_FILE_EDITORS_MAX).refine((editors) => uniqueBy(editors, (editor) => editor.id), { message: "file editor ids must be unique" });
-var blockSchema = object({
-  name: string2().trim().regex(GUEST_BLOCK_NAME),
-  description: string2().trim().min(1).max(GUEST_BLOCK_DESCRIPTION_MAX),
-  args: array(string2().trim().regex(GUEST_BLOCK_ARG_NAME)).max(GUEST_BLOCK_ARGS_MAX).refine((args) => new Set(args).size === args.length, { message: "argument names must be unique" }),
-  entry: string2().trim().refine((value) => isSafeAssetPath(value) && value.toLowerCase().endsWith(".html")),
-  height: number2().int().min(24).max(GUEST_BLOCK_HEIGHT_MAX).optional(),
-  answers: boolean2().optional()
-}).strict();
-var IPV4_HOSTNAME = /^\d+(?:\.\d+){3}$/;
-var isLinkOrigin = linkOriginValidator((value) => isApprovableOrigin(value) && !IPV4_HOSTNAME.test(new URL(value).hostname));
-var linksSchema = object({
+var guestLinksSchema = object({
   action: _enum(GUEST_LINK_ACTIONS),
   identifier: object({
     keys: array(string2().trim().regex(GUEST_LINK_KEY)).min(1).max(GUEST_LINK_KEYS_MAX).refine((keys) => new Set(keys).size === keys.length, { message: "keys must be unique" })
   }).strict().optional(),
-  urls: object({
-    origin: string2().trim().refine(isLinkOrigin, { message: "must be a public https origin with no path, like https://tasks.example.com, or https://*.example.com for its subdomains" }),
-    identifier: _enum(TRACKER_IDENTIFIER_KINDS),
-    item: array(string2().trim().min(1)).min(1).max(TRACKER_URL_TEMPLATES_MAX).refine((templates) => new Set(templates).size === templates.length, { message: "link templates must be unique" })
-  }).strict().optional()
+  urls: linkUrlsSchema.optional()
 }).strict().superRefine((value, ctx) => {
   if (!value.identifier && !value.urls) {
     ctx.addIssue({ code: "custom", path: [], message: "declare identifier, urls or both" });
     return;
   }
-  value.urls?.item.forEach((template, index) => {
-    if (isTrackerUrlTemplate(template))
-      return;
-    ctx.addIssue({
-      code: "custom",
-      path: ["urls", "item", index],
-      message: `templates start with "/" and use literal segments and ${TRACKER_URL_TOKENS.join(", ")}, with {id} once, in the path or as "?name={id}".`
-    });
-  });
+  checkLinkTemplates(value.urls, ctx);
   if (value.action === "attach" && !value.urls?.item.some(isBuildableLinkTemplate)) {
     ctx.addIssue({
       code: "custom",
@@ -7141,7 +7674,6 @@ var linksSchema = object({
     });
   }
 });
-var blocksSchema = array(blockSchema).min(1).max(GUEST_BLOCKS_MAX).refine((blocks) => uniqueBy(blocks, (block) => block.name), { message: "block names must be unique" });
 var waitSchema = object({
   id: string2().regex(GUEST_WAIT_ID),
   title: string2().trim().min(1).max(GUEST_WAIT_TITLE_MAX),
@@ -7151,7 +7683,8 @@ var waitSchema = object({
     description: string2().trim().min(1).max(GUEST_WAIT_PARAM_DESCRIPTION_MAX).optional(),
     required: literal(true).optional()
   }).strict()).refine((params) => Object.keys(params).length <= GUEST_WAIT_PARAMS_MAX, { message: `at most ${GUEST_WAIT_PARAMS_MAX} params` }).optional(),
-  interval: number2().int().min(WAIT_CHECK_INTERVAL_MIN).max(WAIT_CHECK_INTERVAL_MAX).optional()
+  interval: number2().int().min(WAIT_CHECK_INTERVAL_MIN).max(WAIT_CHECK_INTERVAL_MAX).optional(),
+  stop: literal(true).optional()
 }).strict();
 var waitsSchema = array(waitSchema).min(1).max(GUEST_WAITS_MAX).refine((waits) => uniqueBy(waits, (wait) => wait.id), { message: "wait ids must be unique" });
 var contributesSchema = object({
@@ -7176,15 +7709,19 @@ var contributesSchema = object({
     defaultExpanded: boolean2().optional(),
     requiresProject: boolean2().optional()
   }).refine((section) => section.entry !== undefined || section.source !== undefined)]).optional(),
-  capabilities: array(_enum(DECLARED_GUEST_CAPABILITIES)).max(8).optional(),
+  capabilities: array(_enum(DECLARED_GUEST_CAPABILITIES)).max(DECLARED_GUEST_CAPABILITIES.length).optional(),
   integration: integrationSchema.optional(),
+  settings: guestSettingsSectionsSchema.optional(),
   service: serviceSchema.optional(),
   filesystem: array(string2().max(GUEST_FILESYSTEM_PATTERN_MAX).refine(isGuestFilesystemPattern)).min(1).max(GUEST_FILESYSTEM_PATTERNS_MAX).optional(),
   origins: array(string2().trim().refine(isApprovableOrigin)).min(1).max(GUEST_ORIGINS_MAX).refine((origins) => new Set(origins).size === origins.length, { message: "origins must be unique" }).optional(),
+  urlSchemes: array(string2().refine(isAppUrlScheme)).min(1).max(GUEST_URL_SCHEMES_MAX).refine((schemes) => new Set(schemes).size === schemes.length, { message: "URL schemes must be unique" }).optional(),
   actions: actionsSchema.optional(),
   commands: commandsSchema.optional(),
-  tools: toolsSchema.optional(),
-  providerLogos: providerLogosSchema.optional(),
+  tools: guestToolsSchema.optional(),
+  toolAccents: guestToolAccentsSchema.optional(),
+  providerLogos: guestProviderLogosSchema.optional(),
+  iconPacks: array(iconPackPath.regex(/\.json$/i)).min(1).max(GUEST_ICON_PACKS_MAX).refine((paths) => new Set(paths).size === paths.length, "Icon pack paths must be unique").optional(),
   fileEditors: fileEditorsSchema.optional(),
   sourceControl: sourceControlSchema.optional(),
   sessionEvents: object({
@@ -7200,10 +7737,11 @@ var contributesSchema = object({
   marks: literal(true).optional(),
   providerAccounts: literal(true).optional(),
   skills: string2().trim().refine(isSafeAssetPath).optional(),
-  opencodePlugin: string2().trim().refine(isSafeAssetPath).optional(),
+  opencodePlugin: openCodePluginContributionSchema.optional(),
   mentions: object({ label: string2().trim().min(1).max(GUEST_MENTIONS_LABEL_MAX) }).strict().optional(),
   blocks: blocksSchema.optional(),
-  links: linksSchema.optional()
+  links: guestLinksSchema.optional(),
+  inlineWidgets: guestInlineWidgetsSchema.optional()
 });
 var hasStatusSource = (contributes) => Boolean(contributes.statusSection && contributes.statusSection !== true && contributes.statusSection.source);
 var hasStatusFrame = (contributes) => contributes.statusSection === true || Boolean(contributes.statusSection?.entry);
@@ -7218,12 +7756,14 @@ var runtimeContributions = (contributes) => {
     declared.push("capabilities");
   if (contributes.integration !== undefined)
     declared.push("integration");
-  if (contributes.service !== undefined && !contributes.service.provides?.length && !contributes.service.surface && !contributes.service.keepRunning && !contributes.service.schedule && !hasStatusSource(contributes) && contributes.sessionEvents === undefined && contributes.mentions === undefined && contributes.waits === undefined)
+  if (contributes.service !== undefined && !contributes.service.provides?.length && !contributes.service.surface && !contributes.service.keepRunning && !contributes.service.schedule && !hasStatusSource(contributes) && contributes.sessionEvents === undefined && contributes.mentions === undefined && contributes.waits === undefined && !inlineWidgetsCallService(contributes.inlineWidgets))
     declared.push("service");
   if (contributes.filesystem !== undefined)
     declared.push("filesystem");
   if (contributes.origins !== undefined)
     declared.push("origins");
+  if (contributes.urlSchemes !== undefined)
+    declared.push("urlSchemes");
   if (contributes.actions !== undefined)
     declared.push("actions");
   if (contributes.commands !== undefined)
@@ -7236,19 +7776,9 @@ var openChamberManifestSchema = object({
     openchamber: string2().trim().regex(OPENCHAMBER_ENGINE_PATTERN)
   }).strict().optional(),
   contributes: contributesSchema.superRefine((contributes, ctx) => {
-    const settingFields = new Map((contributes.integration?.settings ?? []).map((field) => [field.id, field]));
-    contributes.tools?.forEach((tool, index) => {
-      for (const id of guestToolLinkSettingIds([tool])) {
-        const field = settingFields.get(id);
-        if (field && !field.secret)
-          continue;
-        ctx.addIssue({
-          code: "custom",
-          path: ["tools", index, "card", "link", "url"],
-          message: field ? `{settings.${id}} names a secret field, and a link reads only a field without "secret".` : `{settings.${id}} names no contributes.integration.settings field.`
-        });
-      }
-    });
+    checkSettingIds(contributes, ctx);
+    for (const issue of toolRuleIssues(contributes))
+      ctx.addIssue({ code: "custom", ...issue });
     const providesSourceControl = contributes.service?.provides?.includes("source-control") === true;
     if (providesSourceControl !== (contributes.sourceControl !== undefined)) {
       ctx.addIssue({
@@ -7366,6 +7896,11 @@ var openChamberManifestSchema = object({
       });
       return;
     }
+    const widgetIssue = inlineWidgetIssue(contributes);
+    if (widgetIssue) {
+      ctx.addIssue({ code: "custom", ...widgetIssue });
+      return;
+    }
     for (const key of ["sessionControl", "instructions", "marks", "mentions", "waits", "providerAccounts"]) {
       if (contributes[key] !== undefined && !contributes.service) {
         ctx.addIssue({
@@ -7418,7 +7953,7 @@ var openChamberManifestSchema = object({
     ctx.addIssue({
       code: "custom",
       path: ["panel"],
-      message: `${needsRuntime.map((key) => `contributes.${key}`).join(", ")} needs panel.entry or background.entry; an extension without either may only declare tools and provider logos.`
+      message: `${needsRuntime.map((key) => `contributes.${key}`).join(", ")} needs panel.entry or background.entry; an extension without either may only declare tools, tool accents, provider logos and icon packs.`
     });
   })
 });
@@ -7644,7 +8179,8 @@ var controlIds = (view) => [
 ];
 var guestStatusViewSchema = object({
   rows: array(rowSchema).max(GUEST_STATUS_VIEW_ROWS_MAX),
-  controls: guestStatusControlsSchema.optional()
+  controls: guestStatusControlsSchema.optional(),
+  summary: string2().trim().min(1).max(GUEST_STATUS_SUMMARY_MAX).optional()
 }).strict().refine((view) => new Set(view.rows.map((row) => row.id)).size === view.rows.length, { message: "row ids must be unique", path: ["rows"] }).refine((view) => {
   const ids = controlIds(view);
   return new Set(ids).size === ids.length;
@@ -7652,13 +8188,13 @@ var guestStatusViewSchema = object({
 // node_modules/@openchamber/sdk/dist/service-host-schemas.js
 var prompt = string2().trim().min(1).max(SERVICE_PROMPT_MAX);
 var sessionId = string2().trim().min(1).max(256);
-var shortText = string2().trim().min(1).max(256);
+var shortText2 = string2().trim().min(1).max(256);
 var directory = string2().trim().min(1).max(4096);
 var answerMessage = string2().trim().min(1).max(SERVICE_ANSWER_MESSAGE_MAX);
 var markInput = object({
   target: union([
     object({ sessionId }).strict(),
-    object({ directory, branch: shortText.optional() }).strict()
+    object({ directory, branch: shortText2.optional() }).strict()
   ]),
   mark: object({
     icon: string2().regex(GUEST_STATUS_VIEW_ICON),
@@ -7667,17 +8203,23 @@ var markInput = object({
     url: string2().trim().max(SERVICE_MARK_URL_MAX).refine(isHttpsUrl).optional()
   }).strict().nullable()
 }).strict();
+var notifyInput = object({
+  title: string2().trim().min(1).max(GUEST_NOTIFY_TITLE_MAX),
+  body: string2().trim().min(1).max(GUEST_NOTIFY_BODY_MAX).optional(),
+  tag: string2().trim().min(1).max(GUEST_NOTIFY_TAG_MAX).optional(),
+  showWhenFocused: boolean2().optional()
+}).strict();
 var serviceHostCallSchema = discriminatedUnion("method", [
   object({
     method: literal("sessions.start"),
     input: object({
       prompt,
-      projectId: shortText.optional(),
+      projectId: shortText2.optional(),
       directory: directory.optional(),
-      title: shortText.optional(),
-      model: shortText.optional(),
-      variant: shortText.optional(),
-      agent: shortText.optional()
+      title: shortText2.optional(),
+      model: shortText2.optional(),
+      variant: shortText2.optional(),
+      agent: shortText2.optional()
     }).strict().refine((input) => !(input.projectId && input.directory), { message: "Give projectId or directory, not both" })
   }).strict(),
   object({ method: literal("sessions.send"), input: object({ sessionId, prompt }).strict() }).strict(),
@@ -7687,13 +8229,13 @@ var serviceHostCallSchema = discriminatedUnion("method", [
   object({ method: literal("sessions.stop"), input: object({ sessionId }).strict() }).strict(),
   object({
     method: literal("sessions.answerPermission"),
-    input: object({ sessionId, requestId: shortText, decision: _enum(["allow", "deny"]), message: answerMessage.optional() }).strict()
+    input: object({ sessionId, requestId: shortText2, decision: _enum(["allow", "deny"]), message: answerMessage.optional() }).strict()
   }).strict(),
   object({
     method: literal("sessions.answerForm"),
     input: object({
       sessionId,
-      formId: shortText,
+      formId: shortText2,
       values: record(string2().min(1).max(256), union([string2().max(SERVICE_PROMPT_MAX), number2(), boolean2(), array(string2().max(1000)).max(100)])).nullable(),
       message: answerMessage.optional()
     }).strict()
@@ -7707,15 +8249,19 @@ var serviceHostCallSchema = discriminatedUnion("method", [
     input: object({ topic: string2().trim().min(1).max(SERVICE_EVENT_TOPIC_MAX), data: json().optional() }).strict()
   }).strict(),
   object({ method: literal("settings.read"), input: object({}).strict() }).strict(),
+  object({ method: literal("locale.read"), input: object({}).strict() }).strict(),
+  object({ method: literal("opencodePlugin.getOptions"), input: object({}).strict() }).strict(),
+  object({ method: literal("opencodePlugin.setOptions"), input: openCodePluginOptionsSetPayloadSchema }).strict(),
   object({
     method: literal("status.set"),
     input: object({ needsConfiguration: string2().trim().min(1).max(SERVICE_STATUS_MESSAGE_MAX).nullable() }).strict()
   }).strict(),
   object({ method: literal("marks.set"), input: markInput }).strict(),
+  object({ method: literal("notifications.send"), input: notifyInput }).strict(),
   object({ method: literal("providerAccounts.list"), input: object({}).strict() }).strict(),
   object({
     method: literal("providerAccounts.activate"),
-    input: object({ providerId: shortText, accountId: shortText, expectedActiveAccountId: shortText.optional() }).strict()
+    input: object({ providerId: shortText2, accountId: shortText2, expectedActiveAccountId: shortText2.optional() }).strict()
   }).strict()
 ]);
 var mentionItemSchema = object({
@@ -7792,6 +8338,195 @@ var guestPopoverClosedEventSchema = object({
   id: string2().regex(GUEST_POPOVER_ID),
   reason: _enum(GUEST_POPOVER_CLOSE_REASONS)
 }).strict();
+// node_modules/@openchamber/sdk/dist/wire-schemas.js
+var envelope = {
+  channel: literal(OPENCHAMBER_SDK_CHANNEL),
+  v: literal(OPENCHAMBER_SDK_API_VERSION)
+};
+var httpUrlSchema = string2().min(1).max(2048).refine((value) => /^https?:\/\//i.test(value) && URL.canParse(value), { message: "must be an http(s) URL" });
+
+// node_modules/@openchamber/sdk/dist/tracker-reads-schemas.js
+var trackerText = string2().min(1).max(1024);
+var trackerCategory = _enum(["triage", "backlog", "todo", "in-progress", "done", "canceled"]);
+var trackerPriority = _enum(["none", "urgent", "high", "medium", "low"]);
+var trackerPerson = object({ name: string2().max(256).nullable(), avatarUrl: string2().max(2048).nullable() }).strict();
+var trackerContainerParent = object({ id: trackerText, key: string2().max(64).nullable(), name: string2().min(1).max(256) }).strict();
+var trackerContainer = object({ id: trackerText, key: string2().max(64).nullable(), name: string2().min(1).max(256), kind: _enum(["project", "board", "sprint"]).optional(), parent: trackerContainerParent.nullable().optional() }).strict();
+var trackerState = object({ id: trackerText.nullable(), name: string2().max(256), category: trackerCategory.nullable() }).strict();
+var trackerLabel = object({ id: trackerText, name: string2().min(1).max(256), color: string2().max(32).nullable() }).strict();
+var trackerProgress = object({ total: number2().int().nonnegative(), done: number2().int().nonnegative(), more: boolean2() }).strict();
+var trackerField = object({ id: trackerText, label: string2().min(1).max(TRACKER_PROVIDER_FIELD_LABEL_MAX), value: string2().max(TRACKER_PROVIDER_FIELD_VALUE_MAX) }).strict();
+var itemFields = {
+  provider: string2().min(1).max(256),
+  id: trackerText,
+  identifier: string2().min(1).max(128),
+  title: string2().max(4096),
+  url: httpUrlSchema,
+  state: trackerState.nullable(),
+  priority: trackerPriority.nullable().optional(),
+  labels: array(trackerLabel).max(TRACKER_PROVIDER_LIST_MAX).optional(),
+  fields: array(trackerField).max(TRACKER_PROVIDER_FIELDS_MAX).optional(),
+  assignee: trackerPerson.nullable().optional(),
+  container: trackerContainer.nullable().optional(),
+  progress: trackerProgress.nullable().optional(),
+  updatedAt: string2().max(64).nullable().optional()
+};
+var itemSummarySchema = lazy(() => object({
+  ...itemFields,
+  parent: itemSummarySchema.nullable().optional()
+}).strict());
+var commentSchema = object({
+  id: trackerText,
+  body: string2().max(65536),
+  createdAt: string2().max(64).nullable(),
+  author: trackerPerson.nullable()
+}).strict();
+var itemSchema = lazy(() => object({
+  ...itemFields,
+  parent: itemSummarySchema.nullable().optional(),
+  description: string2().max(262144).nullable().optional(),
+  comments: array(commentSchema).max(TRACKER_PROVIDER_LIST_MAX).optional(),
+  children: array(itemSummarySchema).max(TRACKER_PROVIDER_LIST_MAX).optional(),
+  childrenMore: boolean2().optional()
+}).strict());
+var listOptionsSchema = object({
+  query: string2().trim().min(1).max(GUEST_TRACKER_QUERY_MAX).optional(),
+  cursor: string2().trim().min(1).max(GUEST_TRACKER_CURSOR_MAX).optional(),
+  state: string2().trim().min(1).max(GUEST_TRACKER_STATE_MAX).optional(),
+  people: _enum(["any", "me", "created"]).optional(),
+  priority: _enum(["all", "none", "urgent", "high", "medium", "low"]).optional(),
+  containerId: string2().trim().min(1).max(GUEST_TRACKER_ID_MAX).nullable().optional()
+}).strict();
+var guestTrackerRequestSchema = discriminatedUnion("op", [
+  object({ op: literal("list"), options: listOptionsSchema.optional() }).strict(),
+  object({ op: literal("get"), id: string2().trim().min(1).max(GUEST_TRACKER_ID_MAX) }).strict(),
+  object({ op: literal("filters") }).strict()
+]);
+var listResultSchema = union([
+  object({ connected: literal(false) }).strict(),
+  object({
+    connected: literal(true),
+    items: array(itemSummarySchema).max(TRACKER_PROVIDER_LIST_MAX),
+    cursor: string2().max(GUEST_TRACKER_CURSOR_MAX).nullable(),
+    hasMore: boolean2()
+  }).strict()
+]);
+var itemResultSchema = union([
+  object({ connected: literal(false) }).strict(),
+  object({ connected: literal(true), item: itemSchema.nullable() }).strict()
+]);
+var filterOptionsSchema = object({
+  name: string2().min(1).max(256),
+  stateFilters: array(string2().min(1).max(GUEST_TRACKER_STATE_MAX)).max(GUEST_TRACKER_STATE_MAX),
+  people: boolean2(),
+  priority: boolean2()
+}).strict();
+var guestTrackerResultSchema = discriminatedUnion("op", [
+  object({ op: literal("list"), result: listResultSchema }).strict(),
+  object({ op: literal("get"), result: itemResultSchema }).strict(),
+  object({ op: literal("filters"), result: filterOptionsSchema }).strict()
+]);
+// node_modules/@openchamber/sdk/dist/open-item-schemas.js
+var guestLinkItemSchema = object({
+  kind: literal("link"),
+  identifier: string2().trim().min(1).max(GUEST_ATTACH_ID_MAX),
+  url: string2().trim().min(1).max(GUEST_ATTACH_URL_MAX).optional()
+}).strict();
+var guestToolItemSchema = object({
+  kind: literal("tool"),
+  tool: string2().min(1).max(GUEST_ITEM_TOOL_MAX),
+  value: string2().min(1).max(GUEST_ITEM_TOOL_MAX)
+}).strict();
+
+// node_modules/@openchamber/sdk/dist/item-schemas.js
+var attachPayloadSchema = object({
+  providerId: string2().trim().regex(ATTACH_PROVIDER_ID),
+  id: string2().trim().min(1).max(GUEST_ATTACH_ID_MAX),
+  title: string2().trim().min(1).max(GUEST_ATTACH_TITLE_MAX),
+  url: string2().trim().min(1).max(GUEST_ATTACH_URL_MAX),
+  text: string2().trim().min(1).max(GUEST_ATTACH_TEXT_MAX).optional(),
+  kind: _enum(["issue", "pull"]).optional(),
+  author: string2().trim().min(1).max(GUEST_ATTACH_AUTHOR_MAX).optional(),
+  branches: object({
+    head: string2().trim().min(1).max(GUEST_ATTACH_BRANCH_MAX),
+    base: string2().trim().min(1).max(GUEST_ATTACH_BRANCH_MAX)
+  }).optional(),
+  data: json().refine((value) => JSON.stringify(value).length <= GUEST_ATTACH_DATA_MAX).optional()
+});
+var guestItemRoleSchema = _enum(["user", "assistant"]);
+var messageItemSchema = object({
+  kind: literal("message"),
+  action: string2().trim().min(1).max(64),
+  sessionId: string2().min(1),
+  sessionTitle: string2(),
+  directory: string2().nullable(),
+  messageId: string2().min(1),
+  role: guestItemRoleSchema,
+  text: string2().max(GUEST_ITEM_MESSAGE_TEXT_MAX)
+});
+var sessionItemSchema = object({
+  kind: literal("session"),
+  action: string2().trim().min(1).max(64),
+  sessionId: string2().min(1),
+  sessionTitle: string2(),
+  directory: string2().nullable(),
+  messages: array(object({
+    id: string2().min(1),
+    role: guestItemRoleSchema,
+    text: string2().max(GUEST_ITEM_MESSAGE_TEXT_MAX),
+    createdAt: number2().int().min(0)
+  })).optional(),
+  truncated: boolean2().optional()
+}).refine((value) => JSON.stringify(value).length <= GUEST_ITEM_SESSION_MAX);
+var selectionItemSchema = object({
+  kind: literal("selection"),
+  action: string2().trim().min(1).max(64),
+  sessionId: string2().min(1),
+  directory: string2().nullable(),
+  messageId: string2().min(1),
+  text: string2().max(GUEST_ITEM_MESSAGE_TEXT_MAX)
+});
+var fileItemSchema = object({
+  kind: literal("file"),
+  action: string2().trim().min(1).max(64),
+  directory: string2().nullable(),
+  path: string2().min(1),
+  isDirectory: boolean2()
+});
+var diffItemSchema = object({
+  kind: literal("diff"),
+  action: string2().trim().min(1).max(64),
+  directory: string2().nullable(),
+  path: string2().min(1),
+  startLine: number2().int().min(0),
+  endLine: number2().int().min(0),
+  side: _enum(["additions", "deletions"]).optional()
+});
+var guestActionItemSchema = union([messageItemSchema, sessionItemSchema, selectionItemSchema, fileItemSchema, diffItemSchema]);
+var guestItemSchema = union([messageItemSchema, sessionItemSchema, selectionItemSchema, fileItemSchema, diffItemSchema, guestLinkItemSchema, guestToolItemSchema, attachPayloadSchema]);
+// node_modules/@openchamber/sdk/dist/service-bytes-schemas.js
+var requestTarget = {
+  method: _enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
+  path: string2().trim().min(1).max(GUEST_REQUEST_PATH_MAX).refine(isGuestRequestPath),
+  query: record(string2().min(1).max(128), string2().max(2000)).optional(),
+  body: string2().max(GUEST_REQUEST_BODY_MAX).optional(),
+  responseType: _enum(["text", "bytes"]).optional()
+};
+var bytesNeedOwnBody = (request) => request.bytes === undefined || request.body === undefined && request.method !== "GET";
+var serviceBytesSchema = _instanceof(Uint8Array).refine((bytes) => bytes.byteLength <= GUEST_SERVICE_BYTES_MAX);
+var serviceRequestPayloadSchema = object({ ...requestTarget, bytes: serviceBytesSchema.optional() }).refine(bytesNeedOwnBody);
+var serviceBytesResultPayloadSchema = object({
+  status: number2().int().min(100).max(599),
+  bytes: serviceBytesSchema
+});
+var serviceTransferRequestHeadSchema = object({
+  ...requestTarget,
+  bytes: literal(true).optional(),
+  viewerId: string2().min(1).max(128).optional()
+}).refine(bytesNeedOwnBody);
+var serviceTransferResponseHeadSchema = object({
+  status: number2().int().min(100).max(599)
+});
 // node_modules/@openchamber/sdk/dist/navigation-schemas.js
 var guestOpenSurfacePayloadSchema = (item) => object({
   surfaceId: string2().trim().min(1),
@@ -7805,13 +8540,140 @@ var guestOpenSessionPayloadSchema = object({
   messageId: string2().max(128).optional().catch(undefined)
 });
 
+// node_modules/@openchamber/sdk/dist/ready-schemas.js
+var devicePixels = number2().finite().min(0);
+var deviceContextSchema = object({
+  formFactor: _enum(DEVICE_FORM_FACTORS),
+  pointer: _enum(DEVICE_POINTERS),
+  insets: object({ top: devicePixels, right: devicePixels, bottom: devicePixels, left: devicePixels }),
+  keyboard: devicePixels
+});
+var hostFeaturesSchema = object({
+  deviceStorage: literal(true).optional(),
+  statusControls: literal(true).optional(),
+  statusSummary: literal(true).optional(),
+  popovers: literal(true).optional(),
+  lateGenerateResults: literal(true).optional(),
+  modelPicker: literal(true).optional(),
+  microphone: literal(true).optional(),
+  notify: literal(true).optional(),
+  sessionLinks: literal(true).optional(),
+  serviceBytes: literal(true).optional(),
+  openSessionAnchor: literal(true).optional(),
+  urlSchemes: literal(true).optional(),
+  opencodePluginOptions: literal(true).optional(),
+  pageDirtyGuard: literal(true).optional()
+});
+
+// node_modules/@openchamber/sdk/dist/model-picker-schemas.js
+var guestModelRefSchema = object({
+  providerID: string2().min(1).max(GUEST_MODEL_PROVIDER_ID_MAX),
+  modelID: string2().min(1).max(GUEST_MODEL_ID_MAX)
+}).strict();
+var pickModelRequestSchema = object({ current: guestModelRefSchema.optional() }).strict();
+var pickModelResultSchema = object({ model: guestModelRefSchema.nullable() }).strict();
+
+// node_modules/@openchamber/sdk/dist/knowledge-schemas.js
+var knowledgeId = string2().min(1).max(GUEST_KNOWLEDGE_ID_MAX).refine((value) => Boolean(value.trim()));
+var knowledgeProject = object({ projectId: knowledgeId }).strict();
+var count = number2().int().nonnegative();
+var knowledgeListRequest = knowledgeProject.extend({ plansOffset: count.optional(), todosOffset: count.optional() });
+var knowledgePlanRequest = knowledgeProject.extend({ planId: knowledgeId });
+var knowledgeSubscription = object({ subscriptionId: string2().min(1).max(128) }).strict();
+var knowledgeSnapshot = object({
+  kind: literal("knowledge"),
+  projectId: knowledgeId,
+  state: _enum(["loading", "ready", "error"]),
+  plansTotal: count,
+  todosTotal: count,
+  complete: boolean2(),
+  plans: array(object({
+    id: string2(),
+    title: string2(),
+    source: _enum(["personal", "shared"]),
+    createdAt: number2(),
+    progress: object({ done: number2(), total: number2() }).nullable(),
+    sessionId: string2().nullable()
+  })).max(GUEST_KNOWLEDGE_LIST_MAX),
+  todos: array(object({
+    id: string2(),
+    text: string2(),
+    completed: boolean2(),
+    createdAt: number2(),
+    planId: string2().nullable(),
+    dependsOn: array(string2())
+  })).max(GUEST_KNOWLEDGE_LIST_MAX)
+});
+var knowledgePlanContent = object({
+  id: knowledgeId,
+  title: string2(),
+  body: string2()
+});
+var knowledgeResults = [knowledgeSnapshot, knowledgePlanContent];
+var hostKnowledgeMessage = object({
+  ...envelope,
+  type: literal("knowledge"),
+  payload: knowledgeSubscription.extend({ snapshot: knowledgeSnapshot })
+});
+var call = { ...envelope, id: string2().min(1) };
+var guestKnowledgeMessages = [
+  object({ ...call, type: literal("knowledge-list"), payload: knowledgeListRequest }),
+  object({ ...call, type: literal("knowledge-subscribe"), payload: knowledgeSubscription.extend({ projectId: knowledgeId }) }),
+  object({ ...call, type: literal("knowledge-unsubscribe"), payload: knowledgeSubscription }),
+  object({ ...call, type: literal("knowledge-read-plan"), payload: knowledgePlanRequest }),
+  object({ ...call, type: literal("knowledge-open-plan"), payload: knowledgePlanRequest })
+];
+
+// node_modules/@openchamber/sdk/dist/workflows-schemas.js
+var workflowId = string2().min(1).max(GUEST_WORKFLOW_ID_MAX).refine((value) => Boolean(value.trim()));
+var workflowSession = object({ sessionId: workflowId }).strict();
+var subscription = object({ subscriptionId: string2().min(1).max(128) }).strict();
+var phaseTitle = string2().max(GUEST_WORKFLOW_PHASE_TITLE_MAX);
+var workflowRunsSnapshot = object({
+  kind: literal("workflow-runs"),
+  sessionId: workflowId,
+  state: _enum(["loading", "ready", "error", "unavailable"]),
+  runsTotal: number2().int().nonnegative(),
+  complete: boolean2(),
+  runs: array(object({
+    id: workflowId,
+    sessionId: workflowId,
+    name: string2().max(GUEST_WORKFLOW_NAME_MAX),
+    description: string2().max(GUEST_WORKFLOW_DESCRIPTION_MAX),
+    state: _enum(GUEST_WORKFLOW_RUN_STATES),
+    attempt: number2(),
+    createdAt: number2(),
+    startedAt: number2().nullable(),
+    endedAt: number2().nullable(),
+    currentPhase: phaseTitle.nullable(),
+    phases: array(phaseTitle).max(GUEST_WORKFLOW_PHASES_MAX),
+    agentsTotal: number2().int().nonnegative(),
+    agents: array(object({
+      index: number2().int().nonnegative().max(GUEST_WORKFLOW_AGENTS_MAX - 1),
+      phase: phaseTitle.nullable(),
+      state: _enum(GUEST_WORKFLOW_AGENT_STATES),
+      sessionId: string2().nullable(),
+      startedAt: number2().nullable(),
+      endedAt: number2().nullable()
+    })).max(GUEST_WORKFLOW_AGENTS_MAX)
+  })).max(GUEST_WORKFLOW_RUNS_MAX)
+}).refine(({ sessionId, state, runs, runsTotal, complete }) => runsTotal >= runs.length && runs.every((run) => run.sessionId === sessionId && run.agentsTotal >= run.agents.length) && (!complete || state === "ready" && runsTotal === runs.length && runs.every((run) => run.agentsTotal === run.agents.length)));
+var hostWorkflowRunsMessage = object({
+  ...envelope,
+  type: literal("workflow-runs"),
+  payload: subscription.extend({ snapshot: workflowRunsSnapshot, terminal: literal(true).optional() })
+});
+var call2 = { ...envelope, id: string2().min(1) };
+var guestWorkflowMessages = [
+  object({ ...call2, type: literal("workflow-runs-list"), payload: workflowSession.extend({ runsOffset: number2().int().nonnegative().optional() }) }),
+  object({ ...call2, type: literal("workflow-runs-subscribe"), payload: subscription.extend({ sessionId: workflowId }) }),
+  object({ ...call2, type: literal("workflow-runs-unsubscribe"), payload: subscription }),
+  object({ ...call2, type: literal("workflow-run-open"), payload: workflowSession.extend({ runId: workflowId }) })
+];
+
 // node_modules/@openchamber/sdk/dist/protocol.js
 var fileBytesSchema = _instanceof(Uint8Array).refine((bytes) => bytes.byteLength <= GUEST_FILE_EDITOR_CONTENT_MAX);
 var fileTextSchema = string2().max(GUEST_FILE_EDITOR_CONTENT_MAX);
-var envelope = {
-  channel: literal(OPENCHAMBER_SDK_CHANNEL),
-  v: literal(OPENCHAMBER_SDK_API_VERSION)
-};
 var themeTokensSchema = object({
   background: string2().min(1),
   elevated: string2().min(1),
@@ -7922,14 +8784,29 @@ var shellStopResultPayloadSchema = object({
 var microphoneOpenResultPayloadSchema = object({
   opened: literal(true)
 });
+var guestNotifyRequestSchema = object({
+  title: string2().trim().min(1).max(GUEST_NOTIFY_TITLE_MAX),
+  body: string2().trim().min(1).max(GUEST_NOTIFY_BODY_MAX).optional(),
+  tag: string2().trim().min(1).max(GUEST_NOTIFY_TAG_MAX).optional(),
+  showWhenFocused: boolean2().optional()
+}).strict();
+var guestNotifyResultSchema = discriminatedUnion("delivered", [
+  object({ delivered: literal(true) }).strict(),
+  object({ delivered: literal(false), reason: literal("extension-disabled") }).strict()
+]);
 var hostResultPayloadSchema = union([
+  pickModelResultSchema,
+  openCodePluginOptionsResultSchema,
   guestStorageResultSchema,
   guestWorkspaceSnapshotSchema,
   guestProjectIconSchema,
+  ...knowledgeResults,
+  workflowRunsSnapshot,
   shellOutputResultPayloadSchema,
   shellStopResultPayloadSchema,
   startSessionResultPayloadSchema,
   requestResultPayloadSchema,
+  serviceBytesResultPayloadSchema,
   promptResultPayloadSchema,
   serviceStatusResultPayloadSchema,
   fileReadResultPayloadSchema,
@@ -7937,85 +8814,11 @@ var hostResultPayloadSchema = union([
   fileListResultPayloadSchema,
   fileStatResultPayloadSchema,
   generateResultPayloadSchema,
-  microphoneOpenResultPayloadSchema
+  microphoneOpenResultPayloadSchema,
+  guestTrackerResultSchema,
+  guestNotifyResultSchema
 ]);
 var linkTargetSchema = string2().min(1).max(1024).optional();
-var attachPayloadSchema = object({
-  providerId: string2().trim().regex(ATTACH_PROVIDER_ID),
-  id: string2().trim().min(1).max(GUEST_ATTACH_ID_MAX),
-  title: string2().trim().min(1).max(GUEST_ATTACH_TITLE_MAX),
-  url: string2().trim().min(1).max(GUEST_ATTACH_URL_MAX),
-  text: string2().trim().min(1).max(GUEST_ATTACH_TEXT_MAX).optional(),
-  kind: _enum(["issue", "pull"]).optional(),
-  author: string2().trim().min(1).max(GUEST_ATTACH_AUTHOR_MAX).optional(),
-  branches: object({
-    head: string2().trim().min(1).max(GUEST_ATTACH_BRANCH_MAX),
-    base: string2().trim().min(1).max(GUEST_ATTACH_BRANCH_MAX)
-  }).optional(),
-  data: json().refine((value) => JSON.stringify(value).length <= GUEST_ATTACH_DATA_MAX).optional()
-});
-var guestItemRoleSchema = _enum(["user", "assistant"]);
-var messageItemSchema = object({
-  kind: literal("message"),
-  action: string2().trim().min(1).max(64),
-  sessionId: string2().min(1),
-  sessionTitle: string2(),
-  directory: string2().nullable(),
-  messageId: string2().min(1),
-  role: guestItemRoleSchema,
-  text: string2().max(GUEST_ITEM_MESSAGE_TEXT_MAX)
-});
-var sessionItemSchema = object({
-  kind: literal("session"),
-  action: string2().trim().min(1).max(64),
-  sessionId: string2().min(1),
-  sessionTitle: string2(),
-  directory: string2().nullable(),
-  messages: array(object({
-    id: string2().min(1),
-    role: guestItemRoleSchema,
-    text: string2().max(GUEST_ITEM_MESSAGE_TEXT_MAX),
-    createdAt: number2().int().min(0)
-  })).optional(),
-  truncated: boolean2().optional()
-}).refine((value) => JSON.stringify(value).length <= GUEST_ITEM_SESSION_MAX);
-var selectionItemSchema = object({
-  kind: literal("selection"),
-  action: string2().trim().min(1).max(64),
-  sessionId: string2().min(1),
-  directory: string2().nullable(),
-  messageId: string2().min(1),
-  text: string2().max(GUEST_ITEM_MESSAGE_TEXT_MAX)
-});
-var fileItemSchema = object({
-  kind: literal("file"),
-  action: string2().trim().min(1).max(64),
-  directory: string2().nullable(),
-  path: string2().min(1),
-  isDirectory: boolean2()
-});
-var diffItemSchema = object({
-  kind: literal("diff"),
-  action: string2().trim().min(1).max(64),
-  directory: string2().nullable(),
-  path: string2().min(1),
-  startLine: number2().int().min(0),
-  endLine: number2().int().min(0),
-  side: _enum(["additions", "deletions"]).optional()
-});
-var linkItemSchema = object({
-  kind: literal("link"),
-  identifier: string2().trim().min(1).max(GUEST_ATTACH_ID_MAX),
-  url: string2().trim().min(1).max(GUEST_ATTACH_URL_MAX).optional()
-}).strict();
-var guestItemSchema = union([messageItemSchema, sessionItemSchema, selectionItemSchema, fileItemSchema, diffItemSchema, linkItemSchema, attachPayloadSchema]);
-var devicePixels = number2().finite().min(0);
-var deviceContextSchema = object({
-  formFactor: _enum(DEVICE_FORM_FACTORS),
-  pointer: _enum(DEVICE_POINTERS),
-  insets: object({ top: devicePixels, right: devicePixels, bottom: devicePixels, left: devicePixels }),
-  keyboard: devicePixels
-});
 var readyPayloadSchema = object({
   theme: object({
     mode: _enum(["light", "dark"]),
@@ -8028,18 +8831,11 @@ var readyPayloadSchema = object({
   connection: guestConnectionSchema,
   settings: guestSettingsSchema,
   item: guestItemSchema.nullable(),
-  block: object({ name: string2().min(1), args: record(string2(), string2()), answered: string2().nullable() }).optional(),
+  block: object({ name: string2().min(1), args: record(string2(), string2()), answered: string2().nullable(), placement: literal("popover").optional() }).optional(),
   popover: object({ id: string2().min(1).max(80), data: guestPopoverDataSchema }).strict().optional(),
-  features: object({
-    deviceStorage: literal(true).optional(),
-    statusControls: literal(true).optional(),
-    popovers: literal(true).optional(),
-    lateGenerateResults: literal(true).optional(),
-    microphone: literal(true).optional(),
-    sessionLinks: literal(true).optional(),
-    openSessionAnchor: literal(true).optional()
-  }).optional(),
-  device: deviceContextSchema.optional()
+  features: hostFeaturesSchema.optional(),
+  device: deviceContextSchema.optional(),
+  statusScope: number2().int().positive().optional()
 });
 var hostResultSchema = object({
   ...envelope,
@@ -8051,23 +8847,16 @@ var hostResultSchema = object({
   payload: hostResultPayloadSchema.optional()
 }).transform((message, ctx) => {
   if (message.ok) {
-    if (message.payload) {
-      return {
-        channel: message.channel,
-        v: message.v,
-        type: "result",
-        id: message.id,
-        ok: true,
-        payload: message.payload
-      };
-    }
-    return {
+    const result = {
       channel: message.channel,
       v: message.v,
       type: "result",
       id: message.id,
       ok: true
     };
+    if (message.payload)
+      result.payload = message.payload;
+    return result;
   }
   if (!message.error) {
     ctx.addIssue({ code: "custom", message: "Failed result needs an error string." });
@@ -8113,6 +8902,8 @@ var hostMessageSchema = union([
     type: literal("shells"),
     payload: object({ subscriptionId: string2().min(1).max(128), snapshot: guestRunningShellsSnapshotSchema })
   }),
+  hostKnowledgeMessage,
+  hostWorkflowRunsMessage,
   object({
     ...envelope,
     type: literal("ready"),
@@ -8145,6 +8936,11 @@ var hostMessageSchema = union([
     payload: object({
       settings: guestSettingsSchema
     })
+  }),
+  object({
+    ...envelope,
+    type: literal("opencode-plugin-options"),
+    payload: openCodePluginOptionsSnapshotSchema
   }),
   object({
     ...envelope,
@@ -8186,7 +8982,7 @@ var hostMessageSchema = union([
     ...envelope,
     type: literal("action"),
     id: string2().min(1),
-    payload: union([messageItemSchema, sessionItemSchema, selectionItemSchema, fileItemSchema, diffItemSchema])
+    payload: guestActionItemSchema
   }),
   object({
     ...envelope,
@@ -8243,6 +9039,8 @@ var guestMessageSchema = discriminatedUnion("type", [
   object({ ...envelope, type: literal("workspace-unsubscribe"), id: string2().min(1), payload: object({ subscriptionId: string2().min(1).max(128) }) }),
   object({ ...envelope, type: literal("shells-subscribe"), id: string2().min(1), payload: object({ subscriptionId: string2().min(1).max(128), scope: guestShellsScopeSchema }).strict() }),
   object({ ...envelope, type: literal("shells-unsubscribe"), id: string2().min(1), payload: object({ subscriptionId: string2().min(1).max(128) }).strict() }),
+  ...guestKnowledgeMessages,
+  ...guestWorkflowMessages,
   object({ ...envelope, type: literal("shell-output"), id: string2().min(1), payload: object({ shellId: string2().min(1).max(GUEST_SHELL_ID_MAX), cursor: number2().int().nonnegative().optional(), tailBytes: number2().int().positive().max(GUEST_SHELL_OUTPUT_TAIL_MAX).optional() }).strict() }),
   object({ ...envelope, type: literal("shell-stop"), id: string2().min(1), payload: object({ shellId: string2().min(1).max(GUEST_SHELL_ID_MAX) }).strict() }),
   object({ ...envelope, type: literal("storage"), id: string2().min(1), payload: guestStorageRequestSchema }),
@@ -8252,11 +9050,18 @@ var guestMessageSchema = discriminatedUnion("type", [
     id: string2().min(1),
     payload: object({ controls: guestStatusControlsSchema }).strict()
   }),
+  object({
+    ...envelope,
+    type: literal("status-summary"),
+    id: string2().min(1),
+    payload: object({ summary: string2().trim().min(1).max(GUEST_STATUS_SUMMARY_MAX).nullable(), scope: number2().int().positive() }).strict()
+  }),
   object({ ...envelope, type: literal("popover-open"), id: string2().min(1), payload: guestPopoverRequestSchema }),
   object({ ...envelope, type: literal("popover-close"), id: string2().min(1), payload: object({ id: string2().min(1).max(80), reason: _enum(["closed", "escape"]).optional() }).strict() }),
   object({ ...envelope, type: literal("popover-anchor"), id: string2().min(1), payload: object({ id: string2().min(1).max(80), active: boolean2() }).strict() }),
   object({ ...envelope, type: literal("open-session"), id: string2().min(1), payload: guestOpenSessionPayloadSchema }),
   object({ ...envelope, type: literal("project-icon"), id: string2().min(1), payload: object({ projectId: string2().min(1).max(1024) }) }),
+  object({ ...envelope, type: literal("tracker"), id: string2().min(1), payload: guestTrackerRequestSchema }),
   object({
     ...envelope,
     type: literal("hello")
@@ -8372,12 +9177,7 @@ var guestMessageSchema = discriminatedUnion("type", [
     ...envelope,
     type: literal("service-request"),
     id: string2().min(1),
-    payload: object({
-      method: _enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
-      path: string2().trim().min(1).max(GUEST_REQUEST_PATH_MAX).refine(isGuestRequestPath),
-      query: record(string2().min(1).max(128), string2().max(2000)).optional(),
-      body: string2().max(GUEST_REQUEST_BODY_MAX).optional()
-    })
+    payload: serviceRequestPayloadSchema
   }),
   object({
     ...envelope,
@@ -8479,6 +9279,14 @@ var guestMessageSchema = discriminatedUnion("type", [
   }),
   object({ ...envelope, type: literal("file-save") }),
   object({ ...envelope, type: literal("file-unsupported") }),
+  object({
+    ...envelope,
+    type: literal("page-dirty"),
+    payload: object({
+      dirty: boolean2(),
+      reason: string2().trim().min(1).max(GUEST_PAGE_DIRTY_REASON_MAX).optional()
+    }).strict()
+  }),
   object({ ...envelope, type: literal("generate-late-listen") }),
   object({
     ...envelope,
@@ -8486,13 +9294,17 @@ var guestMessageSchema = discriminatedUnion("type", [
     id: string2().min(1),
     payload: object({ sampleRate: number2().int().min(GUEST_MICROPHONE_SAMPLE_RATE_MIN).max(GUEST_MICROPHONE_SAMPLE_RATE_MAX) }).strict()
   }),
-  object({ ...envelope, type: literal("microphone-close"), id: string2().min(1) })
+  object({ ...envelope, type: literal("microphone-close"), id: string2().min(1) }),
+  object({ ...envelope, type: literal("pick-model"), id: string2().min(1), payload: pickModelRequestSchema }),
+  object({ ...envelope, type: literal("notify"), id: string2().min(1), payload: guestNotifyRequestSchema }),
+  object({ ...envelope, type: literal("opencode-plugin-options-get"), id: string2().min(1) }),
+  object({ ...envelope, type: literal("opencode-plugin-options-set"), id: string2().min(1), payload: openCodePluginOptionsSetPayloadSchema })
 ]);
-// node_modules/@openchamber/sdk/dist/tracker-provider-items.js
-var TRACKER_PROVIDER_FIELDS_MAX = 20;
-var TRACKER_PROVIDER_FIELD_LABEL_MAX = 128;
-var TRACKER_PROVIDER_FIELD_VALUE_MAX = 1024;
-
+var guestTrackerEnvelopeSchema = object({
+  ...envelope,
+  type: literal("tracker"),
+  id: string2().min(1)
+});
 // node_modules/@openchamber/sdk/dist/source-control-reviews.js
 var SOURCE_CONTROL_REVIEW_STATES = [
   "approved",
@@ -8610,7 +9422,7 @@ var liveIssueSummarySchema = object({
   repo: text,
   number: positiveInteger,
   title: string2().max(4096),
-  state: _enum(["open", "completed", "not_planned"])
+  state: _enum(["open", "completed", "not_planned", "duplicate"])
 });
 var liveSummariesSchema = object({
   summaries: array(liveChangeRequestSummarySchema).max(LIVE_SUMMARIES_MAX),
@@ -8667,7 +9479,6 @@ var reviewerStateSchema = object({
   user: object({ id: stringUserId, username: string2().min(1).max(256), avatarUrl: string2().max(2048).optional() }).passthrough(),
   state: _enum(["pending", "approved", "changes_requested", "commented", "dismissed"])
 }).passthrough();
-var referenceUrlSchema = string2().min(1).max(2048).refine((value) => /^https?:\/\//i.test(value) && URL.canParse(value), { message: "must be an http(s) URL" });
 var referenceAuthorSchema = object({
   login: string2().min(1).max(256),
   avatarUrl: string2().max(2048).optional()
@@ -8675,7 +9486,7 @@ var referenceAuthorSchema = object({
 var referenceLinkSchema = object({
   kind: _enum(["issue", "pull"]),
   number: positiveInteger,
-  url: referenceUrlSchema,
+  url: httpUrlSchema,
   createdAt: string2().max(64).nullable(),
   title: string2().max(4096).optional(),
   repo: string2().min(1).max(1024).optional(),
@@ -8804,43 +9615,42 @@ var notificationsAccountSchema = object({
 });
 var notificationsNotifySchema = object({ delivered: literal(true) }).strict();
 var notificationsProviderMethodSchema = _enum(NOTIFICATIONS_PROVIDER_METHODS);
-var trackerText = string2().min(1).max(1024);
+var trackerText2 = string2().min(1).max(1024);
 var trackerTitle = string2().max(4096);
-var trackerUrl = string2().min(1).max(2048).refine((value) => /^https?:\/\//i.test(value) && URL.canParse(value), { message: "must be an http(s) URL" });
-var trackerCategory = _enum(["triage", "backlog", "todo", "in-progress", "done", "canceled"]);
-var trackerPriority = _enum(["none", "urgent", "high", "medium", "low"]);
-var trackerPerson = object({ name: string2().max(256).nullable(), avatarUrl: string2().max(2048).nullable() }).strict();
-var trackerContainerRef = object({ id: trackerText, key: string2().max(64).nullable(), name: string2().min(1).max(256) }).strict();
-var trackerContainer = trackerContainerRef.extend({
+var trackerCategory2 = _enum(["triage", "backlog", "todo", "in-progress", "done", "canceled"]);
+var trackerPriority2 = _enum(["none", "urgent", "high", "medium", "low"]);
+var trackerPerson2 = object({ name: string2().max(256).nullable(), avatarUrl: string2().max(2048).nullable() }).strict();
+var trackerContainerRef = object({ id: trackerText2, key: string2().max(64).nullable(), name: string2().min(1).max(256) }).strict();
+var trackerContainer2 = trackerContainerRef.extend({
   kind: _enum(["project", "board", "sprint"]).optional(),
   parent: trackerContainerRef.nullable().optional()
 }).strict();
-var trackerState = object({ id: trackerText.nullable(), name: string2().max(256), category: trackerCategory.nullable() }).strict();
+var trackerState2 = object({ id: trackerText2.nullable(), name: string2().max(256), category: trackerCategory2.nullable() }).strict();
 var trackerItemFields = {
-  id: trackerText,
+  id: trackerText2,
   identifier: string2().min(1).max(128),
   title: trackerTitle,
-  url: trackerUrl,
-  state: trackerState.nullable(),
-  priority: trackerPriority.nullable().optional(),
-  labels: array(object({ id: trackerText, name: string2().min(1).max(256), color: string2().max(32).nullable() }).strict()).max(TRACKER_PROVIDER_LIST_MAX).optional(),
+  url: httpUrlSchema,
+  state: trackerState2.nullable(),
+  priority: trackerPriority2.nullable().optional(),
+  labels: array(object({ id: trackerText2, name: string2().min(1).max(256), color: string2().max(32).nullable() }).strict()).max(TRACKER_PROVIDER_LIST_MAX).optional(),
   fields: array(object({
     id: string2().trim().min(1).max(1024),
     label: string2().trim().min(1).max(TRACKER_PROVIDER_FIELD_LABEL_MAX),
     value: string2().trim().min(1).max(TRACKER_PROVIDER_FIELD_VALUE_MAX)
   }).strict()).max(TRACKER_PROVIDER_FIELDS_MAX).refine((fields) => new Set(fields.map((field) => field.id)).size === fields.length, "Field ids must be unique").optional(),
-  assignee: trackerPerson.nullable().optional(),
-  container: trackerContainer.nullable().optional(),
+  assignee: trackerPerson2.nullable().optional(),
+  container: trackerContainer2.nullable().optional(),
   progress: object({ total: number2().int().nonnegative(), done: number2().int().nonnegative(), more: boolean2() }).strict().nullable().optional(),
   updatedAt: string2().max(64).nullable().optional()
 };
 var trackerRelatedItemSchema = object({ ...trackerItemFields, parent: _null3().optional() }).strict();
 var trackerItemSummarySchema = object({ ...trackerItemFields, parent: trackerRelatedItemSchema.nullable().optional() }).strict();
 var trackerCommentSchema = object({
-  id: trackerText,
+  id: trackerText2,
   body: string2().max(65536),
   createdAt: string2().max(64).nullable(),
-  author: trackerPerson.nullable()
+  author: trackerPerson2.nullable()
 }).strict();
 var trackerItemSchema = trackerItemSummarySchema.extend({
   description: string2().max(262144).nullable().optional(),
@@ -8848,13 +9658,16 @@ var trackerItemSchema = trackerItemSummarySchema.extend({
   children: array(trackerRelatedItemSchema).max(TRACKER_PROVIDER_LIST_MAX).optional(),
   childrenMore: boolean2().optional()
 }).strict();
-var trackerAccountSchema = object({
-  account: object({
-    id: string2().min(1).max(256),
-    login: string2().min(1).max(256).nullable(),
-    name: optionalText,
-    avatarUrl: string2().max(2048).optional()
-  }).strict()
+var trackerUserSchema = object({
+  id: string2().min(1).max(256),
+  login: string2().min(1).max(256).nullable(),
+  name: optionalText,
+  avatarUrl: string2().max(2048).optional()
+}).strict();
+var trackerAccountSchema = object({ account: trackerUserSchema }).strict();
+var trackerStatusSchema = object({
+  account: trackerUserSchema.nullable(),
+  instance: string2().min(1).max(2048).optional()
 }).strict();
 var trackerListSchema = object({
   items: array(trackerItemSummarySchema).max(TRACKER_PROVIDER_LIST_MAX),
@@ -8863,17 +9676,27 @@ var trackerListSchema = object({
 }).strict();
 var trackerItemDataSchema = object({ item: trackerItemSchema.nullable() }).strict();
 var trackerStatesSchema = object({
-  states: array(object({ id: trackerText, name: string2().min(1).max(256), category: trackerCategory.nullable(), position: number2() }).strict()).max(TRACKER_PROVIDER_LIST_MAX * 2)
+  states: array(object({ id: trackerText2, name: string2().min(1).max(256), category: trackerCategory2.nullable(), position: number2() }).strict()).max(TRACKER_PROVIDER_LIST_MAX * 2)
 }).strict();
 var trackerLiveSummariesSchema = object({
   items: array(object({
     identifier: string2().min(1).max(128),
     title: trackerTitle,
-    state: object({ name: string2().max(256), category: trackerCategory }).strict()
+    state: object({ name: string2().max(256), category: trackerCategory2 }).strict()
   }).strict()).max(TRACKER_PROVIDER_LIVE_SUMMARIES_MAX)
 }).strict();
-var trackerContainersSchema = object({ containers: array(trackerContainer).max(TRACKER_PROVIDER_CONTAINERS_MAX) }).strict();
-var trackerCommentDataSchema = object({ comment: object({ id: trackerText }).strict().nullable() }).strict();
+var trackerContainersSchema = object({ containers: array(trackerContainer2).max(TRACKER_PROVIDER_CONTAINERS_MAX) }).strict();
+var trackerSavedFilterSchema = object({ id: trackerText2, name: string2().min(1).max(256) }).strict();
+var trackerSavedFiltersSchema = object({ filters: array(trackerSavedFilterSchema).max(TRACKER_PROVIDER_SAVED_FILTERS_MAX) }).strict();
+var trackerCommentDataSchema = object({ comment: object({ id: trackerText2 }).strict().nullable() }).strict();
+var trackerHealthSchema = discriminatedUnion("state", [
+  object({ state: literal("ok") }).strict(),
+  object({ state: literal("needs-attention"), reason: string2().trim().min(1).max(TRACKER_PROVIDER_HEALTH_REASON_MAX) }).strict()
+]);
+var trackerEnvelopeSchema = union([
+  object({ ok: literal(true), data: json(), health: trackerHealthSchema.optional() }).strict(),
+  object({ ok: literal(false), error: errorSchema }).strict()
+]);
 var trackerProviderMethodSchema = _enum(TRACKER_PROVIDER_METHODS);
 var QUOTA_RESERVED_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 var quotaName = string2().min(1).max(QUOTA_PROVIDER_NAME_MAX).refine((name) => !QUOTA_RESERVED_NAMES.has(name), { message: "reserved name" });
@@ -8911,8 +9734,9 @@ var waitStartResultSchema = union([
 ]);
 var waitCheckResultSchema = object({ results: array(json()) }).strict();
 var waitCheckOutcomeSchema = union([
-  object({ id: string2().min(1), fired: literal(false), state: stateSchema.optional() }).strict(),
-  object({ id: string2().min(1), fired: literal(true), summary: string2().trim().min(1).max(WAIT_SUMMARY_MAX) }).strict()
+  object({ id: string2().min(1), fired: literal(false), state: stateSchema.optional(), label: string2().trim().min(1).max(WAIT_LABEL_MAX).optional() }).strict(),
+  object({ id: string2().min(1), fired: literal(true), summary: string2().trim().min(1).max(WAIT_SUMMARY_MAX) }).strict(),
+  object({ id: string2().min(1), complete: literal(true) }).strict()
 ]);
 // node_modules/@openchamber/sdk/dist/service-surface-schemas.js
 var modifiersSchema = object({ alt: boolean2(), ctrl: boolean2(), meta: boolean2(), shift: boolean2() });
@@ -9000,7 +9824,7 @@ function listLiveRegistrations(dir = defaultLiveRegistryDir()) {
   } catch {
     return [];
   }
-  const active = [];
+  const activeByOwner = new Map;
   for (const name of entries) {
     if (!name.endsWith(".json"))
       continue;
@@ -9013,16 +9837,31 @@ function listLiveRegistrations(dir = defaultLiveRegistryDir()) {
         } catch {}
         continue;
       }
-      active.push(parsed);
+      const ownerKey = `${parsed.pid}\x00${path.resolve(parsed.cwd).toLowerCase()}`;
+      const existing = activeByOwner.get(ownerKey);
+      if (existing) {
+        if (parsed.startedAt >= existing.reg.startedAt) {
+          try {
+            unlinkSync(existing.filePath);
+          } catch {}
+          activeByOwner.set(ownerKey, { reg: parsed, filePath });
+        } else {
+          try {
+            unlinkSync(filePath);
+          } catch {}
+        }
+      } else {
+        activeByOwner.set(ownerKey, { reg: parsed, filePath });
+      }
     } catch {
       try {
         unlinkSync(filePath);
       } catch {}
     }
   }
-  return active;
+  return [...activeByOwner.values()].map((item) => item.reg);
 }
-async function fetchPluginStatus(registration, timeoutMs = 1200) {
+async function fetchPluginStatus(registration, timeoutMs = 800) {
   const ctrl = new AbortController;
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -9039,7 +9878,7 @@ async function fetchPluginStatus(registration, timeoutMs = 1200) {
     clearTimeout(timer);
   }
 }
-async function fetchAllLivePluginStatuses(dir = defaultLiveRegistryDir(), timeoutMs = 1200) {
+async function fetchAllLivePluginStatuses(dir = defaultLiveRegistryDir(), timeoutMs = 800) {
   const regs = listLiveRegistrations(dir);
   const settled = await Promise.all(regs.map(async (registration) => {
     const status = await fetchPluginStatus(registration, timeoutMs);
@@ -9071,9 +9910,32 @@ async function sendPluginSessionAction(registration, action, body, timeoutMs = 5
     clearTimeout(timer);
   }
 }
+async function fetchPluginEvents(registration, query, timeoutMs = 2000) {
+  const ctrl = new AbortController;
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const params = new URLSearchParams({
+    agent: query.agent,
+    sessionKey: query.sessionKey,
+    cwd: query.cwd,
+    cursor: String(query.cursor ?? 0)
+  });
+  try {
+    const res = await fetch(`http://127.0.0.1:${registration.port}/events?${params.toString()}`, {
+      headers: { authorization: `Bearer ${registration.token}` },
+      signal: ctrl.signal
+    });
+    if (!res.ok)
+      return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // src/shared/session-store-view.ts
-import { existsSync as existsSync3, readdirSync as readdirSync2, readFileSync as readFileSync3, renameSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync3, readdirSync as readdirSync2, readFileSync as readFileSync3, renameSync, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import os3 from "node:os";
 import path3 from "node:path";
 
@@ -9084,12 +9946,12 @@ import os2 from "node:os";
 import path2 from "node:path";
 import { createHash } from "node:crypto";
 
-// node_modules/acpx/dist/agent-registry-CxpAF3nI.js
+// node_modules/acpx/dist/agent-registry-a37d3da6.js
 var ACP_ADAPTER_PACKAGE_RANGES = {
-  pi: "^0.0.33",
-  codex: "^1.1.5",
-  claude: "^0.95.0",
-  mux: "^0.28.0"
+  pi: "^0.0.36",
+  codex: "^2.16.0",
+  claude: "^0.100.0",
+  mux: "^0.32.5"
 };
 var AGENT_DEFINITIONS = {
   pi: {
@@ -9126,7 +9988,11 @@ var AGENT_DEFINITIONS = {
       packageName: "@agentclientprotocol/codex-acp",
       packageRange: ACP_ADAPTER_PACKAGE_RANGES.codex,
       preferredBinName: "codex-acp",
-      legacyFallbackCommands: [`npx -y @agentclientprotocol/codex-acp@${ACP_ADAPTER_PACKAGE_RANGES.codex}`]
+      legacyFallbackCommands: [
+        `npx -y @agentclientprotocol/codex-acp@${ACP_ADAPTER_PACKAGE_RANGES.codex}`,
+        "npx -y @agentclientprotocol/codex-acp@^2.14.1",
+        "npx -y --package=@agentclientprotocol/codex-acp@^2.14.1 -- codex-acp"
+      ]
     },
     packageExecFallback: true
   },
@@ -9279,7 +10145,8 @@ var AGENT_DEFINITIONS = {
       "opencode",
       "acp"
     ],
-    installedArgv: ["opencode", "acp"]
+    installedArgv: ["opencode", "acp"],
+    preferInstalled: true
   },
   pool: {
     name: "Poolside",
@@ -9300,6 +10167,10 @@ var AGENT_DEFINITIONS = {
       "acp",
       "serve"
     ]
+  },
+  vibe: {
+    name: "Mistral Vibe",
+    argv: ["vibe-acp"]
   },
   zeroclaw: {
     name: "ZeroClaw",
@@ -9713,7 +10584,9 @@ function resolveTargets(options = {}) {
         authIssue,
         fs: false,
         terminal: false,
-        defaultCwd: entry.cwd
+        defaultCwd: entry.cwd,
+        defaultModel: entry.model,
+        defaultAgentMode: entry.agentMode
       });
       continue;
     }
@@ -9734,20 +10607,103 @@ function resolveTargets(options = {}) {
       source: "targets-json",
       available: Boolean(finalArgv.length > 0 && resolvedExe),
       unavailableReason: finalArgv.length === 0 ? "Missing command in targets.json" : resolvedExe ? undefined : `Command not found: ${exe ?? id}`,
-      fs: entry.fs ?? !isSsh,
-      terminal: entry.terminal ?? !isSsh,
-      defaultCwd: entry.cwd
+      fs: isSsh ? false : entry.fs ?? true,
+      terminal: isSsh ? false : entry.terminal ?? true,
+      defaultCwd: entry.cwd,
+      defaultModel: entry.model,
+      defaultAgentMode: entry.agentMode
     });
   }
   return [...byId.values()];
 }
 
 // src/shared/session-store-view.ts
+function findSessionRecordFile(acpxRecordId, options = {}) {
+  const homeDir = options.homeDir ?? os3.homedir();
+  const dir = options.sessionsDir ?? defaultAcpxSessionsDir(homeDir);
+  if (!existsSync3(dir))
+    return;
+  const candidates = [
+    path3.join(dir, `${encodeURIComponent(acpxRecordId)}.json`),
+    path3.join(dir, `${acpxRecordId}.json`)
+  ];
+  const direct = candidates.find((candidate) => existsSync3(candidate));
+  if (direct)
+    return direct;
+  let entries = [];
+  try {
+    entries = readdirSync2(dir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".json") || name.startsWith("."))
+      continue;
+    const filePath = path3.join(dir, name);
+    const parsed = readRawRecordByFile(filePath);
+    if (parsed?.acpx_record_id === acpxRecordId)
+      return filePath;
+  }
+  return;
+}
+var recordCache = new Map;
+function readRawRecordByFile(filePath) {
+  try {
+    const st = statSync2(filePath);
+    const cached = recordCache.get(filePath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.record;
+    }
+    const parsed = JSON.parse(readFileSync3(filePath, "utf8"));
+    if (!parsed || typeof parsed !== "object")
+      return;
+    recordCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, record: parsed });
+    return parsed;
+  } catch {
+    recordCache.delete(filePath);
+    return;
+  }
+}
+function parseTokenUsage(raw) {
+  if (!raw || typeof raw !== "object")
+    return;
+  const usage = {
+    ...typeof raw.input_tokens === "number" ? { inputTokens: raw.input_tokens } : {},
+    ...typeof raw.output_tokens === "number" ? { outputTokens: raw.output_tokens } : {},
+    ...typeof raw.cache_creation_input_tokens === "number" ? { cacheCreationInputTokens: raw.cache_creation_input_tokens } : {},
+    ...typeof raw.cache_read_input_tokens === "number" ? { cacheReadInputTokens: raw.cache_read_input_tokens } : {},
+    ...typeof raw.thought_tokens === "number" ? { thoughtTokens: raw.thought_tokens } : {},
+    ...typeof raw.total_tokens === "number" ? { totalTokens: raw.total_tokens } : {}
+  };
+  return Object.keys(usage).length > 0 ? usage : undefined;
+}
+function extractConfigValue(options, categoryOrId) {
+  if (!Array.isArray(options))
+    return;
+  const match = options.find((opt) => opt.category === categoryOrId || opt.id === categoryOrId);
+  return typeof match?.currentValue === "string" && match.currentValue.length > 0 ? match.currentValue : undefined;
+}
+function extractMetadataFromRecord(parsed) {
+  const configOptions = Array.isArray(parsed.acpx?.config_options) ? parsed.acpx.config_options : undefined;
+  const currentModelId = typeof parsed.acpx?.current_model_id === "string" && parsed.acpx.current_model_id.length > 0 ? parsed.acpx.current_model_id : extractConfigValue(configOptions, "model");
+  return {
+    acpSessionId: typeof parsed.acp_session_id === "string" ? parsed.acp_session_id : undefined,
+    title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim() : undefined,
+    currentModelId,
+    currentAgentMode: extractConfigValue(configOptions, "mode"),
+    currentThoughtLevel: extractConfigValue(configOptions, "thought_level") ?? extractConfigValue(configOptions, "reasoning_effort"),
+    tokenUsage: parseTokenUsage(parsed.cumulative_token_usage),
+    configOptions
+  };
+}
 function parseTimestamp(iso) {
   if (!iso)
     return 0;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : 0;
+}
+function isOneshotRecordId(acpxRecordId) {
+  return acpxRecordId.includes(":oneshot:");
 }
 function inferAgentAndTransport(agentCommand, targets) {
   const normalized = agentCommand.trim();
@@ -9784,6 +10740,101 @@ function extractLastAgentText(messages) {
   }
   return;
 }
+function parseToolInput(rawInput, fallback) {
+  if (typeof rawInput === "string" && rawInput.trim()) {
+    try {
+      return JSON.parse(rawInput);
+    } catch {
+      return rawInput;
+    }
+  }
+  return fallback;
+}
+function normalizeMessageParts(content, includeTools, includeThinking) {
+  if (!Array.isArray(content))
+    return [];
+  const parts = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object")
+      continue;
+    if (typeof part.Text === "string" && part.Text.length > 0) {
+      parts.push({ kind: "text", text: part.Text });
+      continue;
+    }
+    if (part.Thinking && includeThinking) {
+      const thinkingText = typeof part.Thinking === "string" ? part.Thinking : typeof part.Thinking.text === "string" ? part.Thinking.text : "";
+      if (thinkingText.length > 0) {
+        parts.push({ kind: "thinking", text: thinkingText });
+      }
+      continue;
+    }
+    if (part.ToolUse && includeTools) {
+      const name = typeof part.ToolUse.name === "string" ? part.ToolUse.name : "tool_use";
+      const input = parseToolInput(part.ToolUse.raw_input, part.ToolUse.input);
+      parts.push({
+        kind: "tool_use",
+        ...typeof part.ToolUse.id === "string" ? { id: part.ToolUse.id } : {},
+        name,
+        ...input !== undefined ? { input } : {}
+      });
+    }
+  }
+  return parts;
+}
+function readSavedAcpxSessionMessages(acpxRecordId, options = {}) {
+  const filePath = findSessionRecordFile(acpxRecordId, options);
+  if (!filePath)
+    return;
+  const parsed = readRawRecordByFile(filePath);
+  if (!parsed || !parsed.acpx_record_id)
+    return;
+  const meta = extractMetadataFromRecord(parsed);
+  const roleFilter = options.role ?? "all";
+  const includeTools = options.includeTools ?? true;
+  const includeThinking = options.includeThinking ?? false;
+  const normalized = [];
+  for (const msg of parsed.messages ?? []) {
+    if (msg?.User && (roleFilter === "all" || roleFilter === "user")) {
+      const parts = normalizeMessageParts(msg.User.content, includeTools, includeThinking);
+      if (parts.length > 0) {
+        normalized.push({
+          role: "user",
+          ...typeof msg.User.id === "string" ? { id: msg.User.id } : {},
+          parts
+        });
+      }
+    } else if (msg?.Agent && (roleFilter === "all" || roleFilter === "assistant")) {
+      const parts = normalizeMessageParts(msg.Agent.content, includeTools, includeThinking);
+      if (parts.length > 0) {
+        normalized.push({
+          role: "assistant",
+          ...typeof msg.Agent.id === "string" ? { id: msg.Agent.id } : {},
+          parts
+        });
+      }
+    }
+  }
+  const totalMessages = normalized.length;
+  let sliced = normalized;
+  if (options.last) {
+    sliced = normalized.slice(-1);
+  } else if (typeof options.limit === "number" && options.limit > 0) {
+    sliced = normalized.slice(-Math.floor(options.limit));
+  }
+  return {
+    acpxRecordId: parsed.acpx_record_id,
+    acpSessionId: meta.acpSessionId,
+    title: meta.title,
+    cwd: parsed.cwd,
+    closed: Boolean(parsed.closed),
+    currentModelId: meta.currentModelId,
+    currentAgentMode: meta.currentAgentMode,
+    currentThoughtLevel: meta.currentThoughtLevel,
+    tokenUsage: meta.tokenUsage,
+    totalMessages,
+    messages: sliced
+  };
+}
 function listSavedAcpxSessions(options = {}) {
   const homeDir = options.homeDir ?? os3.homedir();
   const dir = options.sessionsDir ?? defaultAcpxSessionsDir(homeDir);
@@ -9796,64 +10847,71 @@ function listSavedAcpxSessions(options = {}) {
     return [];
   }
   const targets = options.targets ?? [];
+  const includeClosed = options.includeClosed ?? false;
+  const includeOneshot = options.includeOneshot ?? false;
   const out = [];
   for (const file of entries) {
     if (!file.endsWith(".json") || file.startsWith("."))
       continue;
     const fullPath = path3.join(dir, file);
-    try {
-      const parsed = JSON.parse(readFileSync3(fullPath, "utf8"));
-      if (!parsed || typeof parsed !== "object" || !parsed.acpxRecordId || !parsed.agentCommand || !parsed.cwd) {
-        continue;
-      }
-      if (parsed.acpxRecordId.includes(":oneshot:"))
-        continue;
-      if (parsed.closed && !options.includeClosed)
-        continue;
-      const { agent, transport } = inferAgentAndTransport(parsed.agentCommand, targets);
-      const sessionKey = parsed.name?.trim() || "default";
-      const updatedAt = Math.max(parseTimestamp(parsed.updated_at), parseTimestamp(parsed.lastUsedAt), parseTimestamp(parsed.lastPromptAt), parseTimestamp(parsed.createdAt));
-      out.push({
-        id: `${agent}:${parsed.cwd}:${sessionKey}`,
-        acpxRecordId: parsed.acpxRecordId,
-        agent,
-        sessionKey,
-        cwd: parsed.cwd,
-        transport,
-        state: parsed.closed ? "closed" : "idle",
-        requestId: parsed.lastRequestId,
-        lastText: extractLastAgentText(parsed.messages),
-        updatedAt,
-        eventCount: parsed.messages?.length ?? 0
-      });
-    } catch {}
+    const parsed = readRawRecordByFile(fullPath);
+    if (!parsed || !parsed.acpx_record_id || !parsed.agent_command || !parsed.cwd) {
+      continue;
+    }
+    const isOneshot = isOneshotRecordId(parsed.acpx_record_id);
+    if (isOneshot && !includeOneshot)
+      continue;
+    if (parsed.closed && !includeClosed)
+      continue;
+    const { agent, transport } = inferAgentAndTransport(parsed.agent_command, targets);
+    const sessionKey = parsed.name?.trim() || "default";
+    const meta = extractMetadataFromRecord(parsed);
+    const updatedAt = Math.max(parseTimestamp(parsed.updated_at), parseTimestamp(parsed.last_used_at), parseTimestamp(parsed.last_prompt_at), parseTimestamp(parsed.created_at));
+    out.push({
+      id: isOneshot ? `${agent}:${parsed.cwd}:${parsed.acpx_record_id}` : `${agent}:${parsed.cwd}:${sessionKey}`,
+      acpxRecordId: parsed.acpx_record_id,
+      acpSessionId: meta.acpSessionId,
+      title: meta.title,
+      agent,
+      sessionKey,
+      cwd: parsed.cwd,
+      transport,
+      state: parsed.closed ? "closed" : "idle",
+      isOneshot,
+      requestId: parsed.last_request_id,
+      lastText: extractLastAgentText(parsed.messages),
+      currentModelId: meta.currentModelId,
+      currentAgentMode: meta.currentAgentMode,
+      currentThoughtLevel: meta.currentThoughtLevel,
+      tokenUsage: meta.tokenUsage,
+      startedAt: parseTimestamp(parsed.created_at) || undefined,
+      updatedAt,
+      eventCount: parsed.messages?.length ?? 0
+    });
   }
   return out.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 function markSavedAcpxSessionClosed(acpxRecordId, options = {}) {
-  const homeDir = options.homeDir ?? os3.homedir();
-  const dir = options.sessionsDir ?? defaultAcpxSessionsDir(homeDir);
-  if (!existsSync3(dir))
+  const filePath = findSessionRecordFile(acpxRecordId, options);
+  if (!filePath)
     return false;
-  const candidate = path3.join(dir, `${acpxRecordId}.json`);
-  const targetFiles = existsSync3(candidate) ? [candidate] : readdirSync2(dir).filter((name) => name.endsWith(".json")).map((name) => path3.join(dir, name));
-  for (const filePath of targetFiles) {
-    try {
-      const parsed = JSON.parse(readFileSync3(filePath, "utf8"));
-      if (parsed.acpxRecordId !== acpxRecordId)
-        continue;
-      const nowIso = new Date().toISOString();
-      parsed.closed = true;
-      parsed.closedAt = nowIso;
-      parsed.updated_at = nowIso;
-      const tmp = `${filePath}.${process.pid}.tmp`;
-      writeFileSync2(tmp, `${JSON.stringify(parsed, null, 2)}
+  try {
+    const parsed = JSON.parse(readFileSync3(filePath, "utf8"));
+    if (parsed.acpx_record_id !== acpxRecordId)
+      return false;
+    const nowIso = new Date().toISOString();
+    parsed.closed = true;
+    parsed.closed_at = nowIso;
+    parsed.updated_at = nowIso;
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    writeFileSync2(tmp, `${JSON.stringify(parsed, null, 2)}
 `, "utf8");
-      renameSync(tmp, filePath);
-      return true;
-    } catch {}
+    renameSync(tmp, filePath);
+    recordCache.delete(filePath);
+    return true;
+  } catch {
+    return false;
   }
-  return false;
 }
 
 // src/service/main.ts
@@ -9871,6 +10929,8 @@ function dotForState(state) {
   switch (state) {
     case "running":
       return "accent";
+    case "waiting":
+      return "warning";
     case "idle":
       return "success";
     case "error":
@@ -9886,6 +10946,34 @@ function badgeForTransport(transport) {
     return { label: "HTTP", tone: "info" };
   return { label: "stdio", tone: "default" };
 }
+function statePriority(state) {
+  switch (state) {
+    case "waiting":
+      return 0;
+    case "running":
+      return 1;
+    case "error":
+      return 2;
+    case "idle":
+      return 3;
+    case "closed":
+      return 4;
+  }
+}
+function detailForSession(session) {
+  if (session.state === "waiting") {
+    const first = session.waitingOn?.[0];
+    return first ? `waiting: ${first.title}` : "waiting for user input";
+  }
+  if (session.state === "running")
+    return session.toolTitle ?? "running turn";
+  if (session.state === "error")
+    return session.error ?? "turn failed";
+  return session.title ?? session.lastText ?? session.cwd;
+}
+function sameDir(a, b) {
+  return path4.resolve(a).toLowerCase() === path4.resolve(b).toLowerCase();
+}
 
 class AcpStatusService {
   config;
@@ -9893,44 +10981,124 @@ class AcpStatusService {
   constructor(config = {}) {
     this.config = config;
   }
-  async buildStatusView(directory) {
+  async collectSessions(options) {
+    const includeClosed = options.includeClosed ?? false;
+    const includeOneshot = options.includeOneshot ?? false;
     const targets = resolveTargets({
-      cwd: directory ?? undefined,
+      cwd: options.directory ?? undefined,
       targetsFilePath: this.config.targetsFilePath
     });
     const liveResults = await fetchAllLivePluginStatuses(this.config.liveRegistryDir);
     const savedSessions = listSavedAcpxSessions({
       sessionsDir: this.config.sessionsDir,
       targets,
-      includeClosed: false
+      includeClosed,
+      includeOneshot
     });
-    const regByInstance = new Map;
     const mergedByKey = new Map;
+    const liveRecordIds = new Set;
     for (const { registration, status } of liveResults) {
-      regByInstance.set(registration.instanceId, registration);
       for (const session of status.sessions) {
-        if (session.state === "closed")
+        if (session.isOneshot && !includeOneshot)
+          continue;
+        if (session.state === "closed" && !includeClosed)
           continue;
         mergedByKey.set(session.id, { session, registration });
+        if (session.acpxRecordId)
+          liveRecordIds.add(session.acpxRecordId);
       }
     }
     for (const saved of savedSessions) {
+      if (saved.acpxRecordId && liveRecordIds.has(saved.acpxRecordId))
+        continue;
       if (!mergedByKey.has(saved.id)) {
         mergedByKey.set(saved.id, { session: saved });
       }
     }
-    const sorted = [...mergedByKey.values()].sort((a, b) => {
-      if (a.session.state === "running" && b.session.state !== "running")
-        return -1;
-      if (a.session.state !== "running" && b.session.state === "running")
-        return 1;
-      if (directory) {
-        const aMatch = a.session.cwd === directory ? 1 : 0;
-        const bMatch = b.session.cwd === directory ? 1 : 0;
+    const merged = [...mergedByKey.values()].sort((a, b) => {
+      const pDiff = statePriority(a.session.state) - statePriority(b.session.state);
+      if (pDiff !== 0)
+        return pDiff;
+      if (options.directory) {
+        const aMatch = sameDir(a.session.cwd, options.directory) ? 1 : 0;
+        const bMatch = sameDir(b.session.cwd, options.directory) ? 1 : 0;
         if (aMatch !== bMatch)
           return bMatch - aMatch;
       }
       return b.session.updatedAt - a.session.updatedAt;
+    });
+    return { targets, merged };
+  }
+  async listSessionsPayload(options) {
+    const { targets, merged } = await this.collectSessions(options);
+    return {
+      targets: targets.map((t) => ({
+        id: t.id,
+        name: t.name,
+        transport: t.transport,
+        available: t.available,
+        ...t.authIssue ? { authIssue: t.authIssue } : {}
+      })),
+      sessions: merged.map(({ session, registration }) => ({
+        ...session,
+        live: Boolean(registration && session.state !== "closed")
+      }))
+    };
+  }
+  async readMessagesPayload(recordId, options) {
+    if (!recordId)
+      return null;
+    return readSavedAcpxSessionMessages(recordId, {
+      sessionsDir: this.config.sessionsDir,
+      ...options
+    }) ?? null;
+  }
+  async readEventsPayload(query) {
+    const { merged } = await this.collectSessions({
+      directory: query.cwd,
+      includeClosed: true,
+      includeOneshot: true
+    });
+    const match = merged.find((item) => item.registration && item.session.agent === query.agent && item.session.sessionKey === query.sessionKey && sameDir(item.session.cwd, query.cwd));
+    if (!match?.registration)
+      return null;
+    return fetchPluginEvents(match.registration, query);
+  }
+  async executeSessionAction(payload) {
+    const { merged } = await this.collectSessions({
+      directory: payload.cwd,
+      includeClosed: true,
+      includeOneshot: true
+    });
+    const match = merged.find((item) => item.session.agent === payload.agent && item.session.sessionKey === payload.sessionKey && sameDir(item.session.cwd, payload.cwd) && (!payload.acpxRecordId || item.session.acpxRecordId === payload.acpxRecordId));
+    if (match?.registration) {
+      const result = await sendPluginSessionAction(match.registration, payload.action, {
+        agent: match.session.agent,
+        sessionKey: match.session.sessionKey,
+        cwd: match.session.cwd
+      });
+      if (!result.ok) {
+        return { ok: false, statusCode: 409, message: result.error ?? `Failed to ${payload.action} session.` };
+      }
+      return { ok: true, statusCode: 200 };
+    }
+    const recordId = payload.acpxRecordId ?? match?.session.acpxRecordId;
+    if (payload.action === "close" && recordId) {
+      const closed = markSavedAcpxSessionClosed(recordId, {
+        sessionsDir: this.config.sessionsDir
+      });
+      if (!closed) {
+        return { ok: false, statusCode: 404, message: "Saved session record not found on disk." };
+      }
+      return { ok: true, statusCode: 200 };
+    }
+    return { ok: false, statusCode: 409, message: "No active plugin process owns this session." };
+  }
+  async buildStatusView(directory) {
+    const { targets, merged: sorted } = await this.collectSessions({
+      directory,
+      includeClosed: false,
+      includeOneshot: false
     });
     this.actionTargets.clear();
     const rows = [];
@@ -9940,7 +11108,7 @@ class AcpStatusService {
       const { session, registration } = item;
       const rowId = shortId("sess", session.id);
       const actions = [];
-      if (session.state === "running" && registration) {
+      if ((session.state === "running" || session.state === "waiting") && registration) {
         const cancelId = shortId("cancel", session.id);
         this.actionTargets.set(cancelId, { action: "cancel", session, registration });
         actions.push({
@@ -9961,7 +11129,8 @@ class AcpStatusService {
           confirm: clampText(`Close ${session.agent} (${session.sessionKey})?`, GUEST_STATUS_CONTROL_LABEL_MAX)
         });
       }
-      const detail = session.state === "running" ? session.toolTitle ?? "running turn" : session.state === "error" ? session.error ?? "turn failed" : session.lastText ?? session.cwd;
+      const detail = detailForSession(session);
+      const valueTone = session.state === "waiting" ? "warning" : session.state === "running" ? "accent" : session.state === "error" ? "error" : "muted";
       rows.push({
         kind: "line",
         id: rowId,
@@ -9971,10 +11140,10 @@ class AcpStatusService {
         content: {
           kind: "text",
           text: clampText(detail, GUEST_STATUS_VIEW_TEXT_MAX),
-          tone: session.state === "error" ? "error" : "muted"
+          tone: session.state === "error" ? "error" : session.state === "waiting" ? "warning" : "muted"
         },
         value: session.state,
-        valueTone: session.state === "running" ? "accent" : session.state === "error" ? "error" : "muted",
+        valueTone,
         tooltip: clampText(`${session.cwd} (${session.state})`, GUEST_STATUS_VIEW_TEXT_MAX),
         ...actions.length > 0 ? { actions } : {}
       });
@@ -10043,6 +11212,25 @@ class AcpStatusService {
     return { ok: false, statusCode: 409, message: "No active plugin process owns this session." };
   }
 }
+function readBodyJson(req) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += String(chunk);
+    });
+    req.on("end", () => {
+      try {
+        resolve(JSON.parse(body || "{}"));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+function parseBoolParam(raw) {
+  return raw === "1" || raw === "true";
+}
 function createStatusHttpServer(service, token) {
   return http.createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${token}`) {
@@ -10065,20 +11253,8 @@ function createStatusHttpServer(service, token) {
       return;
     }
     if (parsedUrl.pathname === "/status" && req.method === "POST") {
-      let body = "";
-      req.on("data", (chunk) => {
-        body += String(chunk);
-      });
-      req.on("end", () => {
-        let actionId = "";
-        try {
-          const parsed = JSON.parse(body || "{}");
-          if (typeof parsed.id === "string")
-            actionId = parsed.id;
-        } catch {
-          res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ message: "Invalid JSON body" }));
-          return;
-        }
+      readBodyJson(req).then((parsed) => {
+        const actionId = typeof parsed.id === "string" ? parsed.id : "";
         service.handleAction(actionId).then((outcome) => {
           if (outcome.ok) {
             res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
@@ -10089,6 +11265,96 @@ function createStatusHttpServer(service, token) {
           const message = err instanceof Error ? err.message : String(err);
           res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ message }));
         });
+      }, () => {
+        res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ message: "Invalid JSON body" }));
+      });
+      return;
+    }
+    if (parsedUrl.pathname === "/sessions" && req.method === "GET") {
+      const directory = parsedUrl.searchParams.get("directory");
+      const includeClosed = parseBoolParam(parsedUrl.searchParams.get("includeClosed"));
+      const includeOneshot = parseBoolParam(parsedUrl.searchParams.get("includeOneshot"));
+      service.listSessionsPayload({ directory, includeClosed, includeOneshot }).then((payload) => {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(payload));
+      }, (err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ message }));
+      });
+      return;
+    }
+    if (parsedUrl.pathname === "/sessions/messages" && req.method === "GET") {
+      const recordId = parsedUrl.searchParams.get("recordId") ?? "";
+      const roleRaw = parsedUrl.searchParams.get("role");
+      const role = roleRaw === "user" || roleRaw === "assistant" ? roleRaw : "all";
+      const limitRaw = parsedUrl.searchParams.get("limit");
+      const limit = limitRaw ? Number(limitRaw) : undefined;
+      const last = parseBoolParam(parsedUrl.searchParams.get("last"));
+      const includeTools = parsedUrl.searchParams.get("includeTools") !== "0";
+      const includeThinking = parseBoolParam(parsedUrl.searchParams.get("includeThinking"));
+      service.readMessagesPayload(recordId, {
+        role,
+        limit: limit && Number.isFinite(limit) && limit > 0 ? limit : undefined,
+        last,
+        includeTools,
+        includeThinking
+      }).then((payload) => {
+        if (!payload) {
+          res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "Session transcript not found" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(payload));
+      }, (err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ message }));
+      });
+      return;
+    }
+    if (parsedUrl.pathname === "/sessions/events" && req.method === "GET") {
+      const agent = parsedUrl.searchParams.get("agent") ?? "";
+      const sessionKey = parsedUrl.searchParams.get("sessionKey") ?? "default";
+      const cwd = parsedUrl.searchParams.get("cwd") ?? "";
+      const cursorRaw = parsedUrl.searchParams.get("cursor");
+      const cursor = cursorRaw ? Number(cursorRaw) : 0;
+      service.readEventsPayload({
+        agent,
+        sessionKey,
+        cwd,
+        cursor: Number.isFinite(cursor) ? cursor : 0
+      }).then((payload) => {
+        if (!payload) {
+          res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "Live session events unavailable" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(payload));
+      }, (err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ message }));
+      });
+      return;
+    }
+    if (parsedUrl.pathname === "/sessions/action" && req.method === "POST") {
+      readBodyJson(req).then((parsed) => {
+        const action = parsed.action === "cancel" || parsed.action === "close" ? parsed.action : null;
+        const agent = typeof parsed.agent === "string" ? parsed.agent : "";
+        const sessionKey = typeof parsed.sessionKey === "string" ? parsed.sessionKey : "default";
+        const cwd = typeof parsed.cwd === "string" ? parsed.cwd : "";
+        const acpxRecordId = typeof parsed.acpxRecordId === "string" ? parsed.acpxRecordId : undefined;
+        if (!action || !agent) {
+          res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ message: "Missing action or agent" }));
+          return;
+        }
+        service.executeSessionAction({ action, agent, sessionKey, cwd, acpxRecordId }).then((outcome) => {
+          if (outcome.ok) {
+            res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+          } else {
+            res.writeHead(outcome.statusCode, { "content-type": "application/json" }).end(JSON.stringify({ message: outcome.message ?? "Action failed" }));
+          }
+        }, (err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ message }));
+        });
+      }, () => {
+        res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ message: "Invalid JSON body" }));
       });
       return;
     }

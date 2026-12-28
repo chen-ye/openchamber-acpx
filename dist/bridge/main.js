@@ -46,10 +46,10 @@ var require_constants = __commonJS(function(exports, module) {
     EMPTY_BUFFER: Buffer.alloc(0),
     GUID: "258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
     hasBlob,
-    kForOnEventAttribute: Symbol("kIsForOnEventAttribute"),
-    kListener: Symbol("kListener"),
-    kStatusCode: Symbol("status-code"),
-    kWebSocket: Symbol("websocket"),
+    kForOnEventAttribute: /* @__PURE__ */ Symbol("kIsForOnEventAttribute"),
+    kListener: /* @__PURE__ */ Symbol("kListener"),
+    kStatusCode: /* @__PURE__ */ Symbol("status-code"),
+    kWebSocket: /* @__PURE__ */ Symbol("websocket"),
     NOOP: () => {}
   };
 });
@@ -68,6 +68,29 @@ var require_buffer_util = __commonJS(function(exports, module) {
     if (list.length === 1)
       return list[0];
     const target = Buffer.allocUnsafe(totalLength);
+    let offset = 0;
+    for (let i = 0;i < list.length; i++) {
+      const buf = list[i];
+      target.set(buf, offset);
+      offset += buf.length;
+    }
+    if (offset < totalLength) {
+      return new FastBuffer(target.buffer, target.byteOffset, offset);
+    }
+    return target;
+  }
+  function concatSlow(list, totalLength) {
+    if (list.length === 0)
+      return EMPTY_BUFFER;
+    if (list.length === 1) {
+      const buf = list[0];
+      if (buf.length === buf.buffer.byteLength)
+        return buf;
+      const target = Buffer.allocUnsafeSlow(buf.length);
+      target.set(buf);
+      return target;
+    }
+    const target = Buffer.allocUnsafeSlow(totalLength);
     let offset = 0;
     for (let i = 0;i < list.length; i++) {
       const buf = list[i];
@@ -112,6 +135,7 @@ var require_buffer_util = __commonJS(function(exports, module) {
   }
   module.exports = {
     concat,
+    concatSlow,
     mask: _mask,
     toArrayBuffer,
     toBuffer,
@@ -151,8 +175,8 @@ var require_buffer_util = __commonJS(function(exports, module) {
 
 // node_modules/ws/lib/limiter.js
 var require_limiter = __commonJS(function(exports, module) {
-  var kDone = Symbol("kDone");
-  var kRun = Symbol("kRun");
+  var kDone = /* @__PURE__ */ Symbol("kDone");
+  var kRun = /* @__PURE__ */ Symbol("kRun");
 
   class Limiter {
     constructor(concurrency) {
@@ -186,14 +210,13 @@ var require_permessage_deflate = __commonJS(function(exports, module) {
   var zlib = __require("zlib");
   var bufferUtil = require_buffer_util();
   var Limiter = require_limiter();
-  var { kStatusCode } = require_constants();
+  var { kStatusCode, NOOP } = require_constants();
   var FastBuffer = Buffer[Symbol.species];
   var TRAILER = Buffer.from([0, 0, 255, 255]);
-  var kPerMessageDeflate = Symbol("permessage-deflate");
-  var kTotalLength = Symbol("total-length");
-  var kCallback = Symbol("callback");
-  var kBuffers = Symbol("buffers");
-  var kError = Symbol("error");
+  var kPerMessageDeflate = /* @__PURE__ */ Symbol("permessage-deflate");
+  var kTotalLength = /* @__PURE__ */ Symbol("total-length");
+  var kCallback = /* @__PURE__ */ Symbol("callback");
+  var kBuffers = /* @__PURE__ */ Symbol("buffers");
   var windowBitsRegex = /^(?:[89]|1[0-5])$/;
   var zlibLimiter;
 
@@ -279,9 +302,19 @@ var require_permessage_deflate = __commonJS(function(exports, module) {
       return accepted;
     }
     acceptAsClient(response) {
+      if (response.length > 1) {
+        throw new Error("Multiple extension negotiation responses");
+      }
       const params = response[0];
-      if (this._options.clientNoContextTakeover === false && params.client_no_context_takeover) {
+      if (!params.client_no_context_takeover) {
+        if (this._options.clientNoContextTakeover) {
+          params.client_no_context_takeover = true;
+        }
+      } else if (this._options.clientNoContextTakeover === false) {
         throw new Error('Unexpected parameter "client_no_context_takeover"');
+      }
+      if (this._options.serverNoContextTakeover && !params.server_no_context_takeover) {
+        throw new Error('Missing parameter "server_no_context_takeover"');
       }
       if (!params.client_max_window_bits) {
         if (typeof this._options.clientMaxWindowBits === "number") {
@@ -289,6 +322,9 @@ var require_permessage_deflate = __commonJS(function(exports, module) {
         }
       } else if (this._options.clientMaxWindowBits === false || typeof this._options.clientMaxWindowBits === "number" && params.client_max_window_bits > this._options.clientMaxWindowBits) {
         throw new Error('Unexpected or invalid parameter "client_max_window_bits"');
+      }
+      if (typeof this._options.serverMaxWindowBits === "number" && (!params.server_max_window_bits || params.server_max_window_bits > this._options.serverMaxWindowBits)) {
+        throw new Error('Missing or invalid parameter "server_max_window_bits"');
       }
       return params;
     }
@@ -362,14 +398,11 @@ var require_permessage_deflate = __commonJS(function(exports, module) {
       if (fin)
         this._inflate.write(TRAILER);
       this._inflate.flush(() => {
-        const err = this._inflate[kError];
-        if (err) {
-          this._inflate.close();
-          this._inflate = null;
-          callback(err);
+        if (!this._inflate) {
           return;
         }
-        const data = bufferUtil.concat(this._inflate[kBuffers], this._inflate[kTotalLength]);
+        const concat2 = fin ? bufferUtil.concat : bufferUtil.concatSlow;
+        const data = concat2(this._inflate[kBuffers], this._inflate[kTotalLength]);
         if (this._inflate._readableState.endEmitted) {
           this._inflate.close();
           this._inflate = null;
@@ -427,18 +460,18 @@ var require_permessage_deflate = __commonJS(function(exports, module) {
       this[kBuffers].push(chunk);
       return;
     }
-    this[kError] = new RangeError("Max payload size exceeded");
-    this[kError].code = "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH";
-    this[kError][kStatusCode] = 1009;
     this.removeListener("data", inflateOnData);
-    this.reset();
+    this.removeListener("error", inflateOnError);
+    this.on("error", NOOP);
+    this.close();
+    this[kPerMessageDeflate]._inflate = null;
+    const err = new RangeError("Max payload size exceeded");
+    err.code = "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH";
+    err[kStatusCode] = 1009;
+    this[kCallback](err);
   }
   function inflateOnError(err) {
     this[kPerMessageDeflate]._inflate = null;
-    if (this[kError]) {
-      this[kCallback](this[kError]);
-      return;
-    }
     err[kStatusCode] = 1007;
     this[kCallback](err);
   }
@@ -666,6 +699,7 @@ var require_receiver = __commonJS(function(exports, module) {
       this[kWebSocket] = undefined;
       this._bufferedBytes = 0;
       this._buffers = [];
+      this._headIndex = 0;
       this._compressed = false;
       this._payloadLength = 0;
       this._mask = undefined;
@@ -682,8 +716,10 @@ var require_receiver = __commonJS(function(exports, module) {
       this._state = GET_INFO;
     }
     _write(chunk, encoding, cb) {
-      if (this._opcode === 8 && this._state == GET_INFO)
-        return cb();
+      if (this._errored || this._opcode === 8 && this._state === GET_INFO) {
+        cb();
+        return;
+      }
       if (this._maxBufferedChunks > 0 && this._buffers.length >= this._maxBufferedChunks) {
         cb(this.createError(RangeError, "Too many buffered chunks", false, 1008, "WS_ERR_TOO_MANY_BUFFERED_PARTS"));
         return;
@@ -694,26 +730,50 @@ var require_receiver = __commonJS(function(exports, module) {
     }
     consume(n) {
       this._bufferedBytes -= n;
-      if (n === this._buffers[0].length)
-        return this._buffers.shift();
-      if (n < this._buffers[0].length) {
-        const buf = this._buffers[0];
-        this._buffers[0] = new FastBuffer(buf.buffer, buf.byteOffset + n, buf.length - n);
-        return new FastBuffer(buf.buffer, buf.byteOffset, n);
+      const head = this._buffers[this._headIndex];
+      if (n === head.length) {
+        this._headIndex++;
+        if (!this._fin && !this._compressed && this._state === GET_DATA && head.length !== head.buffer.byteLength) {
+          const dst = Buffer.allocUnsafeSlow(n);
+          dst.set(head);
+          return dst;
+        }
+        return head;
       }
-      const dst = Buffer.allocUnsafe(n);
+      if (n < head.length) {
+        this._buffers[this._headIndex] = new FastBuffer(head.buffer, head.byteOffset + n, head.length - n);
+        if (!this._fin && !this._compressed && this._state === GET_DATA) {
+          const dst = Buffer.allocUnsafeSlow(n);
+          dst.set(new Uint8Array(head.buffer, head.byteOffset, n));
+          return dst;
+        }
+        return new FastBuffer(head.buffer, head.byteOffset, n);
+      }
+      let dst;
+      if (!this._fin && !this._compressed && this._state === GET_DATA) {
+        dst = Buffer.allocUnsafeSlow(n);
+      } else {
+        dst = Buffer.allocUnsafe(n);
+      }
       do {
-        const buf = this._buffers[0];
+        const buf = this._buffers[this._headIndex];
         const offset = dst.length - n;
         if (n >= buf.length) {
-          dst.set(this._buffers.shift(), offset);
+          dst.set(buf, offset);
+          this._headIndex++;
         } else {
           dst.set(new Uint8Array(buf.buffer, buf.byteOffset, n), offset);
-          this._buffers[0] = new FastBuffer(buf.buffer, buf.byteOffset + n, buf.length - n);
+          this._buffers[this._headIndex] = new FastBuffer(buf.buffer, buf.byteOffset + n, buf.length - n);
         }
         n -= buf.length;
       } while (n > 0);
       return dst;
+    }
+    flushConsumedBuffers() {
+      if (this._headIndex === 0)
+        return;
+      this._buffers.splice(0, this._headIndex);
+      this._headIndex = 0;
     }
     startLoop(cb) {
       this._loop = true;
@@ -736,10 +796,12 @@ var require_receiver = __commonJS(function(exports, module) {
             break;
           case INFLATING:
           case DEFER_EVENT:
+            this.flushConsumedBuffers();
             this._loop = false;
             return;
         }
       } while (this._loop);
+      this.flushConsumedBuffers();
       if (!this._errored)
         cb();
     }
@@ -748,10 +810,10 @@ var require_receiver = __commonJS(function(exports, module) {
         this._loop = false;
         return;
       }
-      let buf = this._buffers[0];
+      let buf = this._buffers[this._headIndex];
       if (buf.length > 2) {
         this._bufferedBytes -= 2;
-        this._buffers[0] = new FastBuffer(buf.buffer, buf.byteOffset + 2, buf.length - 2);
+        this._buffers[this._headIndex] = new FastBuffer(buf.buffer, buf.byteOffset + 2, buf.length - 2);
       } else {
         buf = this.consume(2);
       }
@@ -1043,7 +1105,7 @@ var require_sender = __commonJS(function(exports, module) {
   var { EMPTY_BUFFER, kWebSocket, NOOP } = require_constants();
   var { isBlob, isValidStatusCode } = require_validation();
   var { mask: applyMask, toBuffer } = require_buffer_util();
-  var kByteLength = Symbol("kByteLength");
+  var kByteLength = /* @__PURE__ */ Symbol("kByteLength");
   var maskBuffer = Buffer.alloc(4);
   var RANDOM_POOL_SIZE = 8 * 1024;
   var randomPool;
@@ -1397,14 +1459,14 @@ var require_sender = __commonJS(function(exports, module) {
 // node_modules/ws/lib/event-target.js
 var require_event_target = __commonJS(function(exports, module) {
   var { kForOnEventAttribute, kListener } = require_constants();
-  var kCode = Symbol("kCode");
-  var kData = Symbol("kData");
-  var kError = Symbol("kError");
-  var kMessage = Symbol("kMessage");
-  var kReason = Symbol("kReason");
-  var kTarget = Symbol("kTarget");
-  var kType = Symbol("kType");
-  var kWasClean = Symbol("kWasClean");
+  var kCode = /* @__PURE__ */ Symbol("kCode");
+  var kData = /* @__PURE__ */ Symbol("kData");
+  var kError = /* @__PURE__ */ Symbol("kError");
+  var kMessage = /* @__PURE__ */ Symbol("kMessage");
+  var kReason = /* @__PURE__ */ Symbol("kReason");
+  var kTarget = /* @__PURE__ */ Symbol("kTarget");
+  var kType = /* @__PURE__ */ Symbol("kType");
+  var kWasClean = /* @__PURE__ */ Symbol("kWasClean");
 
   class Event {
     constructor(type) {
@@ -1741,7 +1803,7 @@ var require_websocket = __commonJS(function(exports, module) {
   } = require_event_target();
   var { format, parse } = require_extension();
   var { toBuffer } = require_buffer_util();
-  var kAborted = Symbol("kAborted");
+  var kAborted = /* @__PURE__ */ Symbol("kAborted");
   var protocolVersions = [8, 13];
   var readyStates = ["CONNECTING", "OPEN", "CLOSING", "CLOSED"];
   var subprotocolRegex = /^[!#$%&'*+\-.0-9A-Z^_`|a-z~]+$/;
@@ -2259,7 +2321,14 @@ var require_websocket = __commonJS(function(exports, module) {
       req = websocket._req = null;
       emitErrorAndClose(websocket, err);
     });
+    req.on("information", (info) => {
+      if (req[kAborted])
+        return;
+      abortHandshake(websocket, req, `Unexpected server response: ${info.statusCode}`);
+    });
     req.on("response", (res) => {
+      if (req[kAborted])
+        return;
       const location = res.headers.location;
       const statusCode = res.statusCode;
       if (location && opts.followRedirects && statusCode >= 300 && statusCode < 400) {
@@ -2282,6 +2351,8 @@ var require_websocket = __commonJS(function(exports, module) {
       }
     });
     req.on("upgrade", (res, socket, head) => {
+      if (req[kAborted])
+        return;
       websocket.emit("upgrade", res);
       if (websocket.readyState !== WebSocket.CONNECTING)
         return;
@@ -2724,8 +2795,10 @@ var require_websocket_server = __commonJS(function(exports, module) {
         this._server = http.createServer((req, res) => {
           const body = http.STATUS_CODES[426];
           res.writeHead(426, {
+            Connection: "Upgrade",
             "Content-Length": body.length,
-            "Content-Type": "text/plain"
+            "Content-Type": "text/plain",
+            Upgrade: "websocket"
           });
           res.end(body);
         });
@@ -2814,7 +2887,9 @@ var require_websocket_server = __commonJS(function(exports, module) {
       const version = req.headers["sec-websocket-version"];
       if (req.method !== "GET") {
         const message = "Invalid HTTP method";
-        abortHandshakeOrEmitwsClientError(this, req, socket, 405, message);
+        abortHandshakeOrEmitwsClientError(this, req, socket, 405, message, {
+          Allow: "GET"
+        });
         return;
       }
       if (upgrade === undefined || upgrade.toLowerCase() !== "websocket") {
@@ -3389,7 +3464,38 @@ var AGENT_METHODS = {
   session_resume: "session/resume",
   session_close: "session/close",
   logout: "logout",
-  auth_status: "auth/status"
+  auth_status: "auth/status",
+  quota_status: "quota/status"
+};
+
+// node_modules/@agentclientprotocol/sdk/dist/v2/unstable/schema/index.js
+var AGENT_METHODS2 = {
+  initialize: "initialize",
+  auth_login: "auth/login",
+  providers_list: "providers/list",
+  providers_set: "providers/set",
+  providers_disable: "providers/disable",
+  session_new: "session/new",
+  session_set_config_option: "session/set_config_option",
+  session_prompt: "session/prompt",
+  session_cancel: "session/cancel",
+  mcp_message: "mcp/message",
+  session_list: "session/list",
+  session_delete: "session/delete",
+  session_fork: "session/fork",
+  session_rewind: "session/rewind",
+  session_archive: "session/archive",
+  session_unarchive: "session/unarchive",
+  session_status: "session/status",
+  session_options: "session/options",
+  session_set_title: "session/set_title",
+  session_resume: "session/resume",
+  session_close: "session/close",
+  tool_call_cancel: "tool_call/cancel",
+  terminal_cancel: "terminal/cancel",
+  auth_logout: "auth/logout",
+  auth_status: "auth/status",
+  quota_status: "quota/status"
 };
 
 // node_modules/@agentclientprotocol/sdk/dist/transports/protocol.js
@@ -3398,6 +3504,7 @@ var HEADER_SESSION_ID = "Acp-Session-Id";
 var EVENT_STREAM_MIME_TYPE = "text/event-stream";
 var JSON_MIME_TYPE = "application/json";
 var SESSION_SCOPED_METHODS = new Set([
+  AGENT_METHODS.session_archive,
   AGENT_METHODS.session_cancel,
   AGENT_METHODS.session_close,
   AGENT_METHODS.session_delete,
@@ -3407,7 +3514,12 @@ var SESSION_SCOPED_METHODS = new Set([
   AGENT_METHODS.session_resume,
   AGENT_METHODS.session_set_config_option,
   AGENT_METHODS.session_set_mode,
-  "session/set_model"
+  AGENT_METHODS.session_set_title,
+  AGENT_METHODS.session_status,
+  AGENT_METHODS.session_unarchive,
+  AGENT_METHODS2.session_rewind,
+  AGENT_METHODS2.terminal_cancel,
+  AGENT_METHODS2.tool_call_cancel
 ]);
 function sessionIdFromParams(params) {
   if (!isRecord(params)) {
@@ -3622,7 +3734,7 @@ function parseSseEvent(data) {
   }
 }
 // node_modules/@agentclientprotocol/sdk/dist/transports/http-stream.js
-var CONNECTION_LANE = Symbol("connection");
+var CONNECTION_LANE = /* @__PURE__ */ Symbol("connection");
 var CANCEL_REQUEST_METHOD = "$/cancel_request";
 var SESSION_REATTACH_METHODS = new Set([
   AGENT_METHODS.session_load,
@@ -3776,10 +3888,7 @@ class HttpStreamTransport {
       if (!response.ok) {
         throw await httpError("ACP initialize failed", response, this.maxMessageBytes);
       }
-      const connectionId = response.headers.get(HEADER_CONNECTION_ID);
-      if (!connectionId) {
-        throw new Error("ACP initialize response missing Acp-Connection-Id");
-      }
+      const connectionId = response.headers.get(HEADER_CONNECTION_ID) ?? undefined;
       cleanupConnectionId = connectionId;
       this.throwIfClosed();
       const body = JSON.parse(await readResponseText(response, this.maxMessageBytes));
@@ -3791,6 +3900,9 @@ class HttpStreamTransport {
       const requestIdKey = "id" in message ? messageIdKey(message.id) : undefined;
       if (responseIdKey !== requestIdKey) {
         throw new Error("ACP initialize response id did not match initialize request");
+      }
+      if (!connectionId && !("error" in body)) {
+        throw new Error("ACP initialize response missing Acp-Connection-Id");
       }
       this.connectionId = connectionId;
       this.openConnectionSse();
@@ -4666,12 +4778,12 @@ import { accessSync, existsSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-// node_modules/acpx/dist/agent-registry-CxpAF3nI.js
+// node_modules/acpx/dist/agent-registry-a37d3da6.js
 var ACP_ADAPTER_PACKAGE_RANGES = {
-  pi: "^0.0.33",
-  codex: "^1.1.5",
-  claude: "^0.95.0",
-  mux: "^0.28.0"
+  pi: "^0.0.36",
+  codex: "^2.16.0",
+  claude: "^0.100.0",
+  mux: "^0.32.5"
 };
 var AGENT_DEFINITIONS = {
   pi: {
@@ -4708,7 +4820,11 @@ var AGENT_DEFINITIONS = {
       packageName: "@agentclientprotocol/codex-acp",
       packageRange: ACP_ADAPTER_PACKAGE_RANGES.codex,
       preferredBinName: "codex-acp",
-      legacyFallbackCommands: [`npx -y @agentclientprotocol/codex-acp@${ACP_ADAPTER_PACKAGE_RANGES.codex}`]
+      legacyFallbackCommands: [
+        `npx -y @agentclientprotocol/codex-acp@${ACP_ADAPTER_PACKAGE_RANGES.codex}`,
+        "npx -y @agentclientprotocol/codex-acp@^2.14.1",
+        "npx -y --package=@agentclientprotocol/codex-acp@^2.14.1 -- codex-acp"
+      ]
     },
     packageExecFallback: true
   },
@@ -4861,7 +4977,8 @@ var AGENT_DEFINITIONS = {
       "opencode",
       "acp"
     ],
-    installedArgv: ["opencode", "acp"]
+    installedArgv: ["opencode", "acp"],
+    preferInstalled: true
   },
   pool: {
     name: "Poolside",
@@ -4882,6 +4999,10 @@ var AGENT_DEFINITIONS = {
       "acp",
       "serve"
     ]
+  },
+  vibe: {
+    name: "Mistral Vibe",
+    argv: ["vibe-acp"]
   },
   zeroclaw: {
     name: "ZeroClaw",

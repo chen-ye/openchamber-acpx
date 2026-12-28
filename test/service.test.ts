@@ -95,15 +95,20 @@ describe('AcpStatusService', () => {
       path.join(sessionsDir, `${savedId}.json`),
       JSON.stringify({
         schema: 'acpx.session.v1',
-        acpxRecordId: savedId,
-        acpSessionId: 'acp-1',
-        agentCommand: 'gemini --acp',
+        acpx_record_id: savedId,
+        acp_session_id: 'acp-1',
+        agent_command: 'gemini --acp',
         cwd: '/repo/app',
         name: 'saved-notes',
-        createdAt: '2026-12-01T00:00:00.000Z',
-        lastUsedAt: '2026-12-01T00:01:00.000Z',
+        title: 'Schema notes',
+        created_at: '2026-12-01T00:00:00.000Z',
+        last_used_at: '2026-12-01T00:01:00.000Z',
         updated_at: '2026-12-01T00:01:00.000Z',
-        messages: [{ Agent: { content: [{ Text: 'Checked schema' }], tool_results: {} } }],
+        cumulative_token_usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+        messages: [
+          { User: { id: 'u1', content: [{ Text: 'Check schema' }] } },
+          { Agent: { id: 'a1', content: [{ Text: 'Checked schema' }], tool_results: {} } },
+        ],
       }),
       'utf8',
     );
@@ -174,8 +179,98 @@ describe('AcpStatusService', () => {
           expect(updatedRecord.closed).toBe(true);
         }
       }
+
+      // Sidepanel endpoints should read persisted snake_case transcripts including closed records.
+      const panelSessionsRes = await fetch(`http://127.0.0.1:${svcAddr.port}/sessions?includeClosed=1`, {
+        headers: { authorization: 'Bearer svc-tok' },
+      });
+      expect(panelSessionsRes.status).toBe(200);
+      const panelSessions = (await panelSessionsRes.json()) as {
+        sessions: Array<{ acpxRecordId?: string; state: string; tokenUsage?: { totalTokens?: number } }>;
+      };
+      expect(panelSessions.sessions.some((s) => s.acpxRecordId === savedId && s.state === 'closed')).toBe(true);
+
+      const panelMsgsRes = await fetch(
+        `http://127.0.0.1:${svcAddr.port}/sessions/messages?recordId=${encodeURIComponent(savedId)}`,
+        { headers: { authorization: 'Bearer svc-tok' } },
+      );
+      expect(panelMsgsRes.status).toBe(200);
+      const panelMsgs = (await panelMsgsRes.json()) as {
+        totalMessages: number;
+        title?: string;
+        tokenUsage?: { totalTokens?: number };
+      };
+      expect(panelMsgs.totalMessages).toBe(2);
+      expect(panelMsgs.title).toBe('Schema notes');
+      expect(panelMsgs.tokenUsage?.totalTokens).toBe(30);
     } finally {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      await new Promise<void>((resolve) => pluginServer.close(() => resolve()));
+    }
+  });
+
+  test('renders waiting state with warning dot and waitingOn title', async () => {
+    const root = makeTempDir();
+    const liveDir = path.join(root, 'live');
+    const sessionsDir = path.join(root, 'sessions');
+    const targetsFile = path.join(root, 'targets.json');
+    mkdirSync(liveDir, { recursive: true });
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(targetsFile, JSON.stringify({ targets: {} }), 'utf8');
+
+    const pluginServer = http.createServer((req, res) => {
+      if (req.headers.authorization !== 'Bearer wait-tok') {
+        res.writeHead(401).end('{}');
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/status') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(
+          JSON.stringify({
+            instanceId: 'inst-wait',
+            cwd: '/repo/app',
+            pid: process.pid,
+            targets: [],
+            sessions: [
+              {
+                id: 'agy:/repo/app:fix',
+                agent: 'agy',
+                sessionKey: 'fix',
+                cwd: '/repo/app',
+                transport: 'stdio',
+                state: 'waiting',
+                waitingOn: [{ kind: 'permission', id: 'tc-9', title: 'Edit src/app.ts', since: Date.now() }],
+                updatedAt: Date.now(),
+                eventCount: 2,
+                instanceId: 'inst-wait',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end('{}');
+    });
+    await new Promise<void>((resolve) => pluginServer.listen(0, '127.0.0.1', resolve));
+    const addr = pluginServer.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    writeLiveRegistration(
+      { instanceId: 'inst-wait', pid: process.pid, cwd: '/repo/app', port: addr.port, token: 'wait-tok', startedAt: Date.now() },
+      liveDir,
+    );
+
+    const service = new AcpStatusService({ liveRegistryDir: liveDir, sessionsDir, targetsFilePath: targetsFile });
+    try {
+      const view = await service.buildStatusView('/repo/app');
+      const row = view.rows[0];
+      expect(row?.kind).toBe('line');
+      if (row?.kind === 'line') {
+        expect(row.dot).toBe('warning');
+        expect(row.value).toBe('waiting');
+        expect(row.content?.kind === 'text' ? row.content.text : '').toContain('waiting: Edit src/app.ts');
+        expect(row.actions?.some((a) => a.kind === 'button' && a.label === 'Cancel')).toBe(true);
+      }
+    } finally {
       await new Promise<void>((resolve) => pluginServer.close(() => resolve()));
     }
   });

@@ -150,6 +150,7 @@ describe('bundled artifacts end-to-end verification', () => {
       env: {
         ...process.env,
         HOME: workDir,
+        USERPROFILE: workDir,
         OPENCHAMBER_SERVICE_PORT: String(servicePort),
         OPENCHAMBER_SERVICE_TOKEN: 'svc-e2e-tok',
       },
@@ -223,12 +224,32 @@ describe('bundled artifacts end-to-end verification', () => {
       const statusJson = (await statusRes.json()) as { rows: Array<{ kind: string; label?: string }> };
       expect(statusJson.rows.some((r) => r.kind === 'line' && r.label === 'e2e-ws · e2e')).toBe(true);
       expect(readdirSync(sessionsDir).some((f) => f.endsWith('.json'))).toBe(true);
+
+      const sessionsRes = await fetch(`http://127.0.0.1:${servicePort}/sessions?includeClosed=1&includeOneshot=1`, {
+        headers: { authorization: 'Bearer svc-e2e-tok' },
+      });
+      expect(sessionsRes.status).toBe(200);
+      const sessionsJson = (await sessionsRes.json()) as { sessions: Array<{ acpxRecordId?: string; agent: string }> };
+      const wsSession = sessionsJson.sessions.find((s) => s.agent === 'e2e-ws');
+      expect(wsSession?.acpxRecordId).toBeTruthy();
+
+      const msgRes = await fetch(
+        `http://127.0.0.1:${servicePort}/sessions/messages?recordId=${encodeURIComponent(wsSession!.acpxRecordId!)}`,
+        { headers: { authorization: 'Bearer svc-e2e-tok' } },
+      );
+      expect(msgRes.status).toBe(200);
+      const msgJson = (await msgRes.json()) as { totalMessages: number };
+      expect(msgJson.totalMessages).toBeGreaterThanOrEqual(2);
     } finally {
-      serviceProc.kill('SIGTERM');
+      if (serviceProc.exitCode === null) {
+        const exited = new Promise<void>((resolve) => serviceProc.once('exit', () => resolve()));
+        serviceProc.kill('SIGTERM');
+        await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
+      }
       await manager.shutdown();
       await acpServer.close();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => remoteHttp.close(() => resolve()));
     }
-  });
+  }, 20000);
 });

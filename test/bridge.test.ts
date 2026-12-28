@@ -76,7 +76,9 @@ describe('bridge config & cookie persistence', () => {
     store1.store(respHeaders);
 
     expect(existsSync(jarPath)).toBe(true);
-    expect(statSync(jarPath).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') {
+      expect(statSync(jarPath).mode & 0o777).toBe(0o600);
+    }
 
     const store2 = new FileAcpCookieStore(jarPath);
     const outHeaders = new Headers();

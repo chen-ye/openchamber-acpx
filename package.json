@@ -27,6 +27,8 @@
     "README.md",
     "LICENSE",
     "dist/**",
+    "panel/index.html",
+    "panel/panel.js",
     "plugin/index.js",
     "plugin/bridge.js",
     "skills/**"
@@ -34,7 +36,7 @@
   "scripts": {
     "build": "bun scripts/build.ts",
     "check": "bunx openchamber-guest-check",
-    "typecheck": "bunx tsc --noEmit",
+    "typecheck": "bunx tsc --noEmit && bunx tsc --noEmit -p panel/tsconfig.json",
     "test": "bun test",
     "verify": "bun run typecheck && bun run build && bun test && bun run check"
   },
@@ -45,8 +47,12 @@
     },
     "id": "openchamber-acpx",
     "name": "ACPX",
-    "icon": "terminal-box",
+    "icon": "robot-2",
     "contributes": {
+      "panel": {
+        "entry": "panel/index.html",
+        "mobile": true
+      },
       "statusSection": {
         "source": {
           "path": "/status",
@@ -61,17 +67,17 @@
         {
           "match": "acp_delegate",
           "name": "ACP Harness",
-          "icon": "terminal-box",
-          "title": "{input.agent} · {input.sessionKey}",
-          "subtitle": "{metadata.toolTitle}",
+          "icon": "robot-2",
+          "title": "{metadata.agent} · {metadata.sessionKey}",
+          "subtitle": "{metadata.summary}",
           "output": "markdown"
         },
         {
           "match": "acp_session",
           "name": "ACP Session",
-          "icon": "terminal-box",
-          "title": "{input.action} · {input.agent}",
-          "subtitle": "{input.sessionKey}",
+          "icon": "robot-2",
+          "title": "{input.action}",
+          "subtitle": "{metadata.summary}",
           "output": "json"
         }
       ],
@@ -93,16 +99,22 @@
     }
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^2.12.1",
-    "@openchamber/sdk": "2.9.0",
-    "acpx": "^0.23.0",
-    "ws": "^8.23.1"
+    "@agentclientprotocol/sdk": "^2.16.1",
+    "@openchamber/sdk": "2.12.1",
+    "acpx": "^0.27.4",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.5",
-    "@types/node": "^26.6.11",
+    "@opencode/plugin": "^2.6.7",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "@types/ws": "^8.18.2",
-    "typescript": "^7.0.2"
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "typescript": "^7"

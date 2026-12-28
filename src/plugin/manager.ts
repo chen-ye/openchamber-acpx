@@ -27,15 +27,22 @@ import {
   defaultTargetsFilePath,
   resolveTargets,
 } from '../shared/targets.ts';
-import { readSavedAcpxSessionOptions } from '../shared/session-store-view.ts';
+import {
+  listSavedAcpxSessions,
+  readSavedAcpxSessionMessages,
+  readSavedAcpxSessionOptions,
+} from '../shared/session-store-view.ts';
 import type {
   BufferedTurnEvent,
   LivePluginRegistration,
   LiveSessionSnapshot,
   PluginStatusPayload,
   ResolvedTarget,
+  SessionTokenUsage,
+  WaitingItem,
 } from '../shared/types.ts';
 import { runSessionElicitation, type SessionFormDomain } from './elicitation.ts';
+import { buildPermissionClaims } from './permissions.ts';
 
 const EVENT_RING_MAX = 200;
 const DEFAULT_PROMPT_TIMEOUT_SEC = 1800;
@@ -73,9 +80,9 @@ export interface OpenCodePluginBridgeContext {
       readonly sessionID: string;
       readonly text: string;
       readonly description?: string;
-      readonly metadata?: Record<string, unknown>;
+      readonly metadata?: Record<string, string | number | boolean | null | Record<string, unknown>>;
       readonly resume?: boolean;
-    }) => Promise<void>;
+    }) => Promise<unknown>;
     readonly form?: SessionFormDomain;
   };
 }
@@ -95,13 +102,18 @@ export interface AcpDelegateInput {
 }
 
 export interface AcpSessionActionInput {
-  readonly action: 'list' | 'status' | 'events' | 'cancel' | 'set_mode' | 'set_model' | 'close';
+  readonly action: 'list' | 'status' | 'events' | 'messages' | 'cancel' | 'set_mode' | 'set_model' | 'close';
   readonly agent?: string;
   readonly sessionKey?: string;
   readonly cwd?: string;
   readonly cursor?: number;
   readonly value?: string;
   readonly discardRemote?: boolean;
+  readonly role?: 'all' | 'user' | 'assistant';
+  readonly limit?: number;
+  readonly last?: boolean;
+  readonly includeTools?: boolean;
+  readonly includeThinking?: boolean;
 }
 
 interface ManagedSessionEntry {
@@ -111,6 +123,7 @@ interface ManagedSessionEntry {
   readonly cwd: string;
   readonly target: ResolvedTarget;
   readonly runtime: AcpRuntimeLike;
+  readonly isOneshot: boolean;
   handle: AcpRuntimeHandle;
   label?: string;
   state: LiveSessionSnapshot['state'];
@@ -118,10 +131,14 @@ interface ManagedSessionEntry {
   toolTitle?: string;
   lastText?: string;
   error?: string;
+  model?: string;
+  agentMode?: string;
+  effort?: string;
   startedAt?: number;
   updatedAt: number;
   nextCursor: number;
   readonly events: BufferedTurnEvent[];
+  readonly waiters: Map<string, WaitingItem>;
   activeTurn: AcpRuntimeTurn | null;
 }
 
@@ -140,8 +157,9 @@ export type RuntimeFactory = (options: {
 export class AcpHarnessManager {
   readonly instanceId: string;
   private readonly host: OpenCodePluginBridgeContext;
-  private readonly localRuntime: AcpRuntimeLike;
-  private readonly remoteRuntime: AcpRuntimeLike;
+  private readonly runtimeFactory: RuntimeFactory;
+  private readonly dynamicRegistry: AcpAgentRegistry;
+  private readonly runtimesByCaps = new Map<string, AcpRuntimeLike>();
   private readonly sessions = new Map<string, ManagedSessionEntry>();
   private readonly sessionsDir: string;
   private readonly liveDir: string;
@@ -184,18 +202,22 @@ export class AcpHarnessManager {
           terminal: opts.terminal,
         }));
 
-    this.localRuntime = factory({
-      cwd: host.directory,
-      fs: true,
-      terminal: true,
-      agentRegistry: dynamicRegistry,
+    this.dynamicRegistry = dynamicRegistry;
+    this.runtimeFactory = factory;
+  }
+
+  private runtimeForCapabilities(fs: boolean, terminal: boolean): AcpRuntimeLike {
+    const key = `${fs}:${terminal}`;
+    const existing = this.runtimesByCaps.get(key);
+    if (existing) return existing;
+    const created = this.runtimeFactory({
+      cwd: this.host.directory,
+      fs,
+      terminal,
+      agentRegistry: this.dynamicRegistry,
     });
-    this.remoteRuntime = factory({
-      cwd: host.directory,
-      fs: false,
-      terminal: false,
-      agentRegistry: dynamicRegistry,
-    });
+    this.runtimesByCaps.set(key, created);
+    return created;
   }
 
   async startControlServer(): Promise<LivePluginRegistration> {
@@ -265,19 +287,6 @@ export class AcpHarnessManager {
     return false;
   }
 
-  activeBackgroundDescriptions(): Array<{ readonly title: string; readonly description: string }> {
-    const active: Array<{ readonly title: string; readonly description: string }> = [];
-    for (const entry of this.sessions.values()) {
-      if (entry.state === 'running' && entry.activeTurn) {
-        active.push({
-          title: entry.label ?? `${entry.agent} · ${entry.sessionKey}`,
-          description: entry.toolTitle ?? 'Running ACP turn',
-        });
-      }
-    }
-    return active;
-  }
-
   getStatusPayload(): PluginStatusPayload {
     const targets = this.listTargets(this.host.directory).map((t) => ({
       id: t.id,
@@ -315,15 +324,19 @@ export class AcpHarnessManager {
       explicitSessionKey ?? (ensureMode === 'oneshot' ? `oneshot-${requestId.slice(0, 8)}` : 'default');
     const cwd = path.resolve(input.cwd ?? this.host.directory);
     const target = this.resolveTargetForCall(agent, cwd);
-    const runtime = target.isRemote ? this.remoteRuntime : this.localRuntime;
+    const runtime = target.isRemote
+      ? this.runtimeForCapabilities(false, false)
+      : this.runtimeForCapabilities(target.fs, target.terminal);
     const runInBackground = input.background ?? true;
+    const effectiveModel = input.model ?? target.defaultModel;
+    const effectiveAgentMode = input.agentMode ?? target.defaultAgentMode;
 
     const ensureInput: AcpRuntimeEnsureInput = {
       sessionKey,
       agent: target.id,
       mode: ensureMode,
       cwd,
-      ...(input.model ? { sessionOptions: { model: input.model } } : {}),
+      ...(effectiveModel ? { sessionOptions: { model: effectiveModel } } : {}),
     };
     const handle = await runtime.ensureSession(ensureInput);
     const entry = this.upsertEntry(
@@ -338,18 +351,22 @@ export class AcpHarnessManager {
     entry.label = label || undefined;
 
     const savedOptions =
-      (input.model || input.effort) && handle.acpxRecordId
+      (effectiveModel || input.effort) && handle.acpxRecordId
         ? readSavedAcpxSessionOptions(handle.acpxRecordId, {
             sessionsDir: this.sessionsDir,
             homeDir: this.host.homeDir,
           })
         : undefined;
 
-    if (input.agentMode && runtime.setMode) {
-      await runtime.setMode({ handle, mode: input.agentMode });
+    if (effectiveAgentMode && runtime.setMode) {
+      await runtime.setMode({ handle, mode: effectiveAgentMode });
+      entry.agentMode = effectiveAgentMode;
     }
-    if (input.model && runtime.setModel && savedOptions?.currentModelId !== input.model) {
-      await runtime.setModel({ handle, model: input.model });
+    if (effectiveModel && runtime.setModel && savedOptions?.currentModelId !== effectiveModel) {
+      await runtime.setModel({ handle, model: effectiveModel });
+      entry.model = effectiveModel;
+    } else if (effectiveModel) {
+      entry.model = effectiveModel;
     }
     if (input.effort && runtime.setConfigOption) {
       const effortKey = resolveEffortConfigOptionKey(savedOptions?.configOptions);
@@ -362,10 +379,11 @@ export class AcpHarnessManager {
         );
       }
       await runtime.setConfigOption({ handle, key: effortKey, value: input.effort });
+      entry.effort = input.effort;
     }
 
     const onPermissionRequest = this.createPermissionHandler(entry, target.id, sessionKey, context);
-    const onElicitation = this.createElicitationHandler(target.name, context);
+    const onElicitation = this.createElicitationHandler(entry, target.name, context);
     const timeoutMs = (input.timeoutSec ?? DEFAULT_PROMPT_TIMEOUT_SEC) * 1000;
 
     const turn = runtime.startTurn({
@@ -408,6 +426,7 @@ export class AcpHarnessManager {
 
       void this.runBackgroundTurn(entry, turn, context.sessionID, ensureMode);
       const output = `Started **${target.id}** (${target.transport}) turn in background for session \`${sessionKey}\` (\`requestId\`: \`${requestId}\`). You will be woken automatically on completion, or you can inspect/cancel via \`acp_session\`.`;
+      const summary = formatDelegateSummary(entry.model, entry.agentMode, entry.effort, entry.toolTitle);
       return {
         content: output,
         metadata: {
@@ -416,7 +435,11 @@ export class AcpHarnessManager {
           sessionKey,
           requestId,
           transport: target.transport,
+          model: entry.model,
+          agentMode: entry.agentMode,
+          effort: entry.effort,
           toolTitle: entry.toolTitle,
+          summary,
         },
       };
     }
@@ -452,12 +475,31 @@ export class AcpHarnessManager {
             sessionKey,
             requestId,
             transport: target.transport,
+            model: entry.model,
+            agentMode: entry.agentMode,
+            effort: entry.effort,
             toolTitle: 'Cancelled',
+            summary: formatDelegateSummary(entry.model, entry.agentMode, entry.effort, 'Cancelled'),
           },
         };
       }
 
-      const finalOutput = formatTurnMarkdown(target, sessionKey, requestId, text, toolSummary);
+      const savedOptions = handle.acpxRecordId
+        ? readSavedAcpxSessionOptions(handle.acpxRecordId, {
+            sessionsDir: this.sessionsDir,
+            homeDir: this.host.homeDir,
+          })
+        : undefined;
+      const durationMs = entry.startedAt ? Date.now() - entry.startedAt : undefined;
+      const finalOutput = formatTurnMarkdown(target, sessionKey, requestId, text, toolSummary, {
+        durationMs,
+        savedOptions,
+        model: entry.model,
+        agentMode: entry.agentMode,
+        effort: entry.effort,
+      });
+      const toolTitle = toolSummary.length > 0 ? `${toolSummary.length} tool call(s)` : 'Completed';
+      const tokensLabel = formatTokenCount(savedOptions?.tokenUsage);
       return {
         content: finalOutput,
         metadata: {
@@ -467,7 +509,13 @@ export class AcpHarnessManager {
           requestId,
           transport: target.transport,
           stopReason: result.stopReason ?? 'end_turn',
-          toolTitle: toolSummary.length > 0 ? `${toolSummary.length} tool call(s)` : 'Completed',
+          model: entry.model,
+          agentMode: entry.agentMode,
+          effort: entry.effort,
+          durationMs,
+          ...(savedOptions?.tokenUsage ? { tokenUsage: savedOptions.tokenUsage } : {}),
+          toolTitle,
+          summary: formatDelegateSummary(entry.model, entry.agentMode, entry.effort, tokensLabel ? `${toolTitle} · ${tokensLabel}` : toolTitle),
         },
       };
     } finally {
@@ -489,9 +537,14 @@ export class AcpHarnessManager {
     const cwd = path.resolve(input.cwd ?? this.host.directory);
     if (input.action === 'list') {
       const payload = this.getStatusPayload();
+      const readyCount = payload.targets.filter((t) => t.available && !t.authIssue).length;
       return {
         content: JSON.stringify(payload, null, 2),
-        metadata: { action: 'list', sessionCount: payload.sessions.length },
+        metadata: {
+          action: 'list',
+          sessionCount: payload.sessions.length,
+          summary: `${payload.sessions.length} session(s) · ${readyCount} target(s) ready`,
+        },
       };
     }
 
@@ -500,6 +553,52 @@ export class AcpHarnessManager {
       throw new Error(`Parameter "agent" is required for acp_session action "${input.action}"`);
     }
     const sessionKey = (input.sessionKey ?? 'default').trim() || 'default';
+
+    if (input.action === 'messages') {
+      const liveEntry = this.findExistingEntry(agent, sessionKey, cwd);
+      let acpxRecordId = liveEntry?.handle.acpxRecordId;
+      if (!acpxRecordId) {
+        const saved = listSavedAcpxSessions({
+          sessionsDir: this.sessionsDir,
+          homeDir: this.host.homeDir,
+          includeClosed: true,
+          includeOneshot: true,
+        }).find(
+          (item) =>
+            item.agent === agent &&
+            item.sessionKey === sessionKey &&
+            path.resolve(item.cwd) === cwd,
+        );
+        acpxRecordId = saved?.acpxRecordId;
+      }
+      if (!acpxRecordId) {
+        throw new Error(`No session record found for ${agent} · ${sessionKey} in ${cwd}.`);
+      }
+      const messages = readSavedAcpxSessionMessages(acpxRecordId, {
+        sessionsDir: this.sessionsDir,
+        homeDir: this.host.homeDir,
+        role: input.role,
+        limit: input.limit ?? 10,
+        last: input.last,
+        includeTools: input.includeTools ?? true,
+        includeThinking: input.includeThinking ?? false,
+      });
+      if (!messages) {
+        throw new Error(`No persisted transcript found on disk for ${agent} · ${sessionKey} (${acpxRecordId}).`);
+      }
+      return {
+        content: JSON.stringify(messages, null, 2),
+        metadata: {
+          action: 'messages',
+          agent,
+          sessionKey,
+          totalMessages: messages.totalMessages,
+          returned: messages.messages.length,
+          summary: `${messages.messages.length}/${messages.totalMessages} msg(s) · ${agent} · ${sessionKey}`,
+        },
+      };
+    }
+
     const entry = this.requireExistingEntry(agent, sessionKey, cwd);
 
     switch (input.action) {
@@ -507,54 +606,85 @@ export class AcpHarnessManager {
         const runtimeStatus = entry.runtime.getStatus
           ? await entry.runtime.getStatus({ handle: entry.handle }).catch(() => undefined)
           : undefined;
-        const result = { snapshot: this.toSnapshot(entry), runtimeStatus };
+        const snapshot = this.toSnapshot(entry);
+        const result = { snapshot, runtimeStatus };
         return {
           content: JSON.stringify(result, null, 2),
-          metadata: { action: 'status', agent: entry.agent, sessionKey, state: entry.state },
+          metadata: {
+            action: 'status',
+            agent: entry.agent,
+            sessionKey,
+            state: snapshot.state,
+            summary: `${snapshot.state} · ${entry.agent} · ${sessionKey}`,
+          },
         };
       }
       case 'events': {
         const after = input.cursor ?? 0;
         const events = entry.events.filter((ev) => ev.cursor > after);
         const nextCursor = events.at(-1)?.cursor ?? entry.nextCursor - 1;
+        const state = this.effectiveState(entry);
         const result = {
           agent: entry.agent,
           sessionKey,
-          state: entry.state,
+          state,
           nextCursor: Math.max(0, nextCursor),
           events,
         };
         return {
           content: JSON.stringify(result, null, 2),
-          metadata: { action: 'events', agent: entry.agent, sessionKey, count: events.length },
+          metadata: {
+            action: 'events',
+            agent: entry.agent,
+            sessionKey,
+            count: events.length,
+            summary: `${events.length} event(s) · ${entry.agent} · ${sessionKey}`,
+          },
         };
       }
       case 'cancel': {
         await this.cancelSession(entry.agent, sessionKey, cwd);
-        const result = { cancelled: true, agent: entry.agent, sessionKey, state: entry.state };
+        const result = { cancelled: true, agent: entry.agent, sessionKey, state: this.effectiveState(entry) };
         return {
           content: JSON.stringify(result),
-          metadata: { action: 'cancel', agent: entry.agent, sessionKey },
+          metadata: {
+            action: 'cancel',
+            agent: entry.agent,
+            sessionKey,
+            summary: `cancelled · ${entry.agent} · ${sessionKey}`,
+          },
         };
       }
       case 'set_mode': {
         if (!input.value) throw new Error('Parameter "value" is required for action "set_mode"');
         if (!entry.runtime.setMode) throw new Error('Selected runtime does not support setMode');
         await entry.runtime.setMode({ handle: entry.handle, mode: input.value });
+        entry.agentMode = input.value;
         const result = { updated: 'mode', value: input.value, agent: entry.agent, sessionKey };
         return {
           content: JSON.stringify(result),
-          metadata: { action: 'set_mode', agent: entry.agent, sessionKey },
+          metadata: {
+            action: 'set_mode',
+            agent: entry.agent,
+            sessionKey,
+            summary: `mode=${input.value} · ${entry.agent} · ${sessionKey}`,
+          },
         };
       }
       case 'set_model': {
         if (!input.value) throw new Error('Parameter "value" is required for action "set_model"');
         if (!entry.runtime.setModel) throw new Error('Selected runtime does not support setModel');
         await entry.runtime.setModel({ handle: entry.handle, model: input.value });
+        entry.model = input.value;
         const result = { updated: 'model', value: input.value, agent: entry.agent, sessionKey };
         return {
           content: JSON.stringify(result),
-          metadata: { action: 'set_model', agent: entry.agent, sessionKey },
+          metadata: {
+            action: 'set_model',
+            agent: entry.agent,
+            sessionKey,
+            summary: `model=${input.value} · ${entry.agent} · ${sessionKey}`,
+          },
         };
       }
       case 'close': {
@@ -562,15 +692,19 @@ export class AcpHarnessManager {
         const result = { closed: true, agent: entry.agent, sessionKey };
         return {
           content: JSON.stringify(result),
-          metadata: { action: 'close', agent: entry.agent, sessionKey },
+          metadata: {
+            action: 'close',
+            agent: entry.agent,
+            sessionKey,
+            summary: `closed · ${entry.agent} · ${sessionKey}`,
+          },
         };
       }
     }
   }
 
   async cancelSession(agent: string, sessionKey: string, cwd: string): Promise<void> {
-    const key = sessionMapKey(agent, cwd, sessionKey);
-    const entry = this.sessions.get(key);
+    const entry = this.findExistingEntry(agent, sessionKey, cwd);
     if (!entry) throw new Error(`No active session found for ${agent} · ${sessionKey}`);
     if (entry.activeTurn) {
       await entry.activeTurn.cancel({ reason: 'Cancelled via OpenChamber ACPX control' });
@@ -583,8 +717,7 @@ export class AcpHarnessManager {
   }
 
   async closeSession(agent: string, sessionKey: string, cwd: string, discardRemote: boolean = false): Promise<void> {
-    const key = sessionMapKey(agent, cwd, sessionKey);
-    const entry = this.sessions.get(key);
+    const entry = this.findExistingEntry(agent, sessionKey, cwd);
     if (!entry) throw new Error(`No managed session found for ${agent} · ${sessionKey}`);
     await entry.runtime.close({
       handle: entry.handle,
@@ -605,10 +738,9 @@ export class AcpHarnessManager {
       await new Promise<void>((resolve) => this.server?.close(() => resolve()));
       this.server = null;
     }
-    await Promise.allSettled([
-      this.localRuntime.shutdown?.() ?? Promise.resolve(),
-      this.remoteRuntime.shutdown?.() ?? Promise.resolve(),
-    ]);
+    await Promise.allSettled(
+      [...this.runtimesByCaps.values()].map((rt) => rt.shutdown?.() ?? Promise.resolve()),
+    );
   }
 
   private resolveTargetForCall(agent: string, cwd: string): ResolvedTarget {
@@ -645,6 +777,31 @@ export class AcpHarnessManager {
     throw new Error(`No managed session found for ${agent} · ${sessionKey} in ${resolvedCwd}. Start one with acp_delegate first.`);
   }
 
+  private findExistingEntry(agent: string, sessionKey: string, cwd: string): ManagedSessionEntry | undefined {
+    const resolvedCwd = path.resolve(cwd);
+    const exact = this.sessions.get(sessionMapKey(agent, resolvedCwd, sessionKey));
+    if (exact) return exact;
+
+    let latestRunning: ManagedSessionEntry | undefined;
+    let latestAny: ManagedSessionEntry | undefined;
+    for (const candidate of this.sessions.values()) {
+      if (candidate.agent !== agent || candidate.sessionKey !== sessionKey || candidate.cwd !== resolvedCwd) continue;
+      if (!latestAny || candidate.updatedAt > latestAny.updatedAt) {
+        latestAny = candidate;
+      }
+      if (candidate.activeTurn && (!latestRunning || candidate.updatedAt > latestRunning.updatedAt)) {
+        latestRunning = candidate;
+      }
+    }
+    return latestRunning ?? latestAny;
+  }
+
+  private effectiveState(entry: ManagedSessionEntry): LiveSessionSnapshot['state'] {
+    if (entry.waiters.size > 0) return 'waiting';
+    if (entry.activeTurn) return 'running';
+    return entry.state;
+  }
+
   private upsertEntry(
     target: ResolvedTarget,
     runtime: AcpRuntimeLike,
@@ -669,11 +826,13 @@ export class AcpHarnessManager {
       cwd,
       target,
       runtime,
+      isOneshot: Boolean(oneshotRequestId),
       handle,
       state: 'idle',
       updatedAt: Date.now(),
       nextCursor: 1,
       events: [],
+      waiters: new Map(),
       activeTurn: null,
     };
     this.sessions.set(key, created);
@@ -681,10 +840,28 @@ export class AcpHarnessManager {
   }
 
   private pushBufferedEvent(entry: ManagedSessionEntry, event: Omit<BufferedTurnEvent, 'cursor' | 'timestamp'>): void {
+    const now = Date.now();
+    const prev = entry.events.at(-1);
+    // Coalesce adjacent streaming text/thought deltas so the 200-slot ring retains full turns,
+    // while advancing cursor so pollers filtering `cursor > after` always observe new text.
+    if (
+      prev &&
+      (event.type === 'text_delta' || event.type === 'thought_delta') &&
+      prev.type === event.type
+    ) {
+      entry.events[entry.events.length - 1] = {
+        ...prev,
+        text: prev.text + event.text,
+        cursor: entry.nextCursor++,
+        timestamp: now,
+      };
+      entry.updatedAt = now;
+      return;
+    }
     const record: BufferedTurnEvent = {
       ...event,
       cursor: entry.nextCursor++,
-      timestamp: Date.now(),
+      timestamp: now,
     };
     entry.events.push(record);
     if (entry.events.length > EVENT_RING_MAX) {
@@ -762,20 +939,55 @@ export class AcpHarnessManager {
     const description = entry.label ?? `${entry.agent} · ${entry.sessionKey}`;
     try {
       const { text, toolSummary, result } = await this.consumeTurn(entry, turn);
+      const durationMs = entry.startedAt ? Date.now() - entry.startedAt : undefined;
+      const savedOptions = entry.handle.acpxRecordId
+        ? readSavedAcpxSessionOptions(entry.handle.acpxRecordId, {
+            sessionsDir: this.sessionsDir,
+            homeDir: this.host.homeDir,
+          })
+        : undefined;
+      const model = entry.model ?? savedOptions?.currentModelId;
+      const mode = entry.agentMode ?? savedOptions?.currentAgentMode;
+      const effort = entry.effort ?? savedOptions?.currentThoughtLevel;
+      const stopReason = result.status === 'failed' ? undefined : result.stopReason;
       const body =
         result.status === 'failed'
           ? `Error: ${result.error.message}`
-          : formatTurnMarkdown(entry.target, entry.sessionKey, turn.requestId, text, toolSummary);
+          : formatTurnMarkdown(entry.target, entry.sessionKey, turn.requestId, text, toolSummary, {
+              durationMs,
+              savedOptions,
+              model,
+              agentMode: mode,
+              effort,
+            });
+      const attrParts = [
+        `agent="${entry.agent}"`,
+        `sessionKey="${entry.sessionKey}"`,
+        `requestId="${turn.requestId}"`,
+        `status="${result.status}"`,
+        ...(model ? [`model="${model}"`] : []),
+        ...(mode ? [`mode="${mode}"`] : []),
+        ...(effort ? [`effort="${effort}"`] : []),
+        ...(stopReason ? [`stopReason="${stopReason}"`] : []),
+        ...(savedOptions?.acpSessionId ? [`acpSessionId="${savedOptions.acpSessionId}"`] : []),
+      ];
       await this.host.session.synthetic({
         sessionID: parentSessionID,
         description,
-        text: `<acp-result agent="${entry.agent}" sessionKey="${entry.sessionKey}" requestId="${turn.requestId}" status="${result.status}">\n${body}\n</acp-result>`,
+        text: `<acp-result ${attrParts.join(' ')}>\n${body}\n</acp-result>`,
         metadata: {
           source: 'openchamber-acpx',
           agent: entry.agent,
           sessionKey: entry.sessionKey,
           requestId: turn.requestId,
           status: result.status,
+          ...(model ? { model } : {}),
+          ...(mode ? { agentMode: mode } : {}),
+          ...(effort ? { effort } : {}),
+          ...(stopReason ? { stopReason } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(savedOptions?.acpSessionId ? { acpSessionId: savedOptions.acpSessionId } : {}),
+          ...(savedOptions?.tokenUsage ? { tokenUsage: { ...savedOptions.tokenUsage } } : {}),
         },
       });
     } catch (err) {
@@ -819,28 +1031,39 @@ export class AcpHarnessManager {
       if (toolCall.toolCallId?.startsWith('interaction_') || signal.aborted) {
         return { outcome: 'cancel' };
       }
-      const kind = request.inferredKind ?? toolCall.kind ?? 'other';
       const title = toolCall.title ?? toolCall.toolCallId ?? 'ACP tool call';
+      const waiterKey = `permission:${toolCall.toolCallId ?? randomUUID()}`;
+      entry.waiters.set(waiterKey, {
+        kind: 'permission',
+        id: toolCall.toolCallId ?? waiterKey,
+        title,
+        since: Date.now(),
+      });
+      entry.updatedAt = Date.now();
       try {
-        await this.host.permission.assert({
-          action: 'acp_tool',
-          resources: [`${agentId}:${kind}:${title}`],
-          save: [`${agentId}:${kind}`, `${agentId}:*`],
-          metadata: {
-            agent: agentId,
-            sessionKey,
-            kind,
-            title,
-            toolCallId: toolCall.toolCallId,
-          },
-          sessionID: context.sessionID,
-          agent: context.agent,
-          source: {
-            type: 'tool',
-            messageID: context.messageID,
-            id: context.id,
-          },
+        const claims = buildPermissionClaims({
+          request,
+          targetId: agentId,
+          isRemote: entry.target.isRemote,
+          cwd: entry.cwd,
+          sessionKey,
+          homeDir: this.host.homeDir,
         });
+        for (const claim of claims) {
+          await this.host.permission.assert({
+            action: claim.action,
+            resources: claim.resources,
+            save: claim.save,
+            metadata: claim.metadata,
+            sessionID: context.sessionID,
+            agent: context.agent,
+            source: {
+              type: 'tool',
+              messageID: context.messageID,
+              id: context.id,
+            },
+          });
+        }
         const allowOpt =
           request.raw.options.find((opt) => opt.kind === 'allow_once') ??
           request.raw.options.find((opt) => opt.kind === 'allow_always');
@@ -853,29 +1076,68 @@ export class AcpHarnessManager {
           text: `Permission rejected for ${title}: ${message}`,
         });
         return signal.aborted ? { outcome: 'cancel' } : { outcome: 'reject_once' };
+      } finally {
+        entry.waiters.delete(waiterKey);
+        entry.updatedAt = Date.now();
       }
     };
   }
 
-  private createElicitationHandler(targetName: string, context: OpenCodeToolCallContext): AcpElicitationHandler {
+  private createElicitationHandler(
+    entry: ManagedSessionEntry,
+    targetName: string,
+    context: OpenCodeToolCallContext,
+  ): AcpElicitationHandler {
     return async (request, { signal }) => {
-      return runSessionElicitation(this.host.session.form, context.sessionID, targetName, request, signal);
+      const waiterKey = `form:${randomUUID()}`;
+      const title =
+        request.mode === 'form' && typeof request.message === 'string' && request.message.trim()
+          ? request.message.trim()
+          : `${targetName} input required`;
+      entry.waiters.set(waiterKey, {
+        kind: 'form',
+        id: waiterKey,
+        title,
+        since: Date.now(),
+      });
+      entry.updatedAt = Date.now();
+      try {
+        return await runSessionElicitation(this.host.session.form, context.sessionID, targetName, request, signal);
+      } finally {
+        entry.waiters.delete(waiterKey);
+        entry.updatedAt = Date.now();
+      }
     };
   }
 
   private toSnapshot(entry: ManagedSessionEntry): LiveSessionSnapshot {
+    const saved = entry.handle.acpxRecordId
+      ? readSavedAcpxSessionOptions(entry.handle.acpxRecordId, {
+          sessionsDir: this.sessionsDir,
+          homeDir: this.host.homeDir,
+        })
+      : undefined;
+    const waitingOn = entry.waiters.size > 0 ? [...entry.waiters.values()] : undefined;
     return {
       id: entry.id,
       acpxRecordId: entry.handle.acpxRecordId,
+      acpSessionId: saved?.acpSessionId,
+      title: saved?.title ?? entry.label,
       agent: entry.agent,
       sessionKey: entry.sessionKey,
       cwd: entry.cwd,
       transport: entry.target.transport,
-      state: entry.state,
+      state: this.effectiveState(entry),
+      isOneshot: entry.isOneshot,
       requestId: entry.requestId,
       toolTitle: entry.toolTitle,
       lastText: entry.lastText,
       error: entry.error,
+      ...(waitingOn ? { waitingOn } : {}),
+      currentModelId: entry.model ?? saved?.currentModelId,
+      currentAgentMode: entry.agentMode ?? saved?.currentAgentMode,
+      currentThoughtLevel: entry.effort ?? saved?.currentThoughtLevel,
+      tokenUsage: saved?.tokenUsage,
       startedAt: entry.startedAt,
       updatedAt: entry.updatedAt,
       eventCount: entry.events.length,
@@ -888,9 +1150,34 @@ export class AcpHarnessManager {
       res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
       return;
     }
-    const urlPath = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const urlPath = parsedUrl.pathname;
     if (req.method === 'GET' && urlPath === '/status') {
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(this.getStatusPayload()));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/events') {
+      const agent = parsedUrl.searchParams.get('agent') ?? '';
+      const sessionKey = parsedUrl.searchParams.get('sessionKey') ?? 'default';
+      const cwd = parsedUrl.searchParams.get('cwd') ?? this.host.directory;
+      const cursor = Number(parsedUrl.searchParams.get('cursor') ?? '0');
+      const entry = this.findExistingEntry(agent, sessionKey, cwd);
+      if (!entry) {
+        res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false, error: 'Session not found' }));
+        return;
+      }
+      const after = Number.isFinite(cursor) ? cursor : 0;
+      const events = entry.events.filter((ev) => ev.cursor > after);
+      const nextCursor = events.at(-1)?.cursor ?? entry.nextCursor - 1;
+      res.writeHead(200, { 'content-type': 'application/json' }).end(
+        JSON.stringify({
+          agent: entry.agent,
+          sessionKey: entry.sessionKey,
+          state: this.effectiveState(entry),
+          nextCursor: Math.max(0, nextCursor),
+          events,
+        }),
+      );
       return;
     }
     if (req.method === 'POST' && (urlPath === '/cancel' || urlPath === '/close')) {
@@ -957,12 +1244,33 @@ function mapRuntimeEvent(ev: AcpRuntimeEvent): Omit<BufferedTurnEvent, 'cursor' 
   }
 }
 
+function formatDelegateSummary(
+  model: string | undefined,
+  agentMode: string | undefined,
+  effort: string | undefined,
+  tail: string,
+): string {
+  return [model, agentMode, effort, tail].filter(Boolean).join(' · ');
+}
+
+function formatTokenCount(usage: SessionTokenUsage | undefined): string | undefined {
+  if (!usage || typeof usage.totalTokens !== 'number') return undefined;
+  return `${usage.totalTokens.toLocaleString('en-US')} tokens`;
+}
+
 function formatTurnMarkdown(
   target: ResolvedTarget,
   sessionKey: string,
   requestId: string,
   text: string,
   toolSummary: readonly string[],
+  meta: {
+    readonly durationMs?: number;
+    readonly savedOptions?: { readonly tokenUsage?: SessionTokenUsage; readonly acpSessionId?: string };
+    readonly model?: string;
+    readonly agentMode?: string;
+    readonly effort?: string;
+  } = {},
 ): string {
   const parts: string[] = [];
   if (text.trim()) {
@@ -972,10 +1280,26 @@ function formatTurnMarkdown(
   }
   if (toolSummary.length > 0) {
     const shown = toolSummary.slice(-8).map((line) => `- ${line}`);
-    const omitted = toolSummary.length > 8 ? `\n- _(${toolSummary.length - 8} earlier tool calls)_` : '';
+    const omitted =
+      toolSummary.length > 8
+        ? `\n- _(${toolSummary.length - 8} earlier tool calls — inspect via \`acp_session({ action: "messages", agent: "${target.id}", sessionKey: "${sessionKey}" })\`)_`
+        : '';
     parts.push(`<details>\n<summary>ACP Tool Activity (${toolSummary.length})</summary>\n\n${shown.join('\n')}${omitted}\n</details>`);
   }
-  parts.push(`<!-- acp: agent=${target.id} sessionKey=${sessionKey} requestId=${requestId} -->`);
+  const commentFields = [
+    `agent=${target.id}`,
+    `sessionKey=${sessionKey}`,
+    `requestId=${requestId}`,
+    ...(meta.model ? [`model=${meta.model}`] : []),
+    ...(meta.agentMode ? [`mode=${meta.agentMode}`] : []),
+    ...(meta.effort ? [`effort=${meta.effort}`] : []),
+    ...(meta.durationMs !== undefined ? [`durationMs=${meta.durationMs}`] : []),
+    ...(formatTokenCount(meta.savedOptions?.tokenUsage)
+      ? [`tokens=${meta.savedOptions?.tokenUsage?.totalTokens}`]
+      : []),
+    ...(meta.savedOptions?.acpSessionId ? [`acpSessionId=${meta.savedOptions.acpSessionId}`] : []),
+  ];
+  parts.push(`<!-- acp: ${commentFields.join(' ')} -->`);
   return parts.join('\n\n');
 }
 

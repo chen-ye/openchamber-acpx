@@ -462,6 +462,8 @@ export function resolveTargets(options: TargetResolutionOptions = {}): ResolvedT
         fs: false,
         terminal: false,
         defaultCwd: entry.cwd,
+        defaultModel: entry.model,
+        defaultAgentMode: entry.agentMode,
       });
       continue;
     }
@@ -492,9 +494,11 @@ export function resolveTargets(options: TargetResolutionOptions = {}): ResolvedT
           : resolvedExe
             ? undefined
             : `Command not found: ${exe ?? id}`,
-      fs: entry.fs ?? !isSsh,
-      terminal: entry.terminal ?? !isSsh,
+      fs: isSsh ? false : (entry.fs ?? true),
+      terminal: isSsh ? false : (entry.terminal ?? true),
       defaultCwd: entry.cwd,
+      defaultModel: entry.model,
+      defaultAgentMode: entry.agentMode,
     });
   }
 

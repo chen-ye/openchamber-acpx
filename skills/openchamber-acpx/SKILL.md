@@ -23,7 +23,21 @@ Use `acp_delegate` and `acp_session` to run tasks against external Agent Client 
    - `acp_delegate` waits for the remote prompt handshake (`promptStarted`) so connection/auth errors fail immediately, then returns `{ status: "running", requestId }`.
    - When the turn completes, OpenCode wakes automatically with an `<acp-result ...>` notification—do **not** poll in a loop.
    - Pass `background: false` only when you explicitly want to block until completion.
-   - Only call `acp_session({ action: "events", agent, sessionKey, cursor })` if you need to inspect mid-turn progress on demand, or `acp_session({ action: "cancel", agent, sessionKey })` to stop it.
+   - Only call `acp_session({ action: "events", agent, sessionKey, cursor })` to tail live mid-turn streaming deltas (`text_delta`, `thought_delta`, `tool_call`), `acp_session({ action: "messages", agent, sessionKey })` to read durable persisted conversation history (`role`, `limit`, `last`, `includeTools`, `includeThinking`), or `acp_session({ action: "cancel", agent, sessionKey })` to stop a turn.
+
+## OpenCode / OpenChamber verb equivalents
+
+| ACP tool / action | OpenCode equivalent | Notes |
+| --- | --- | --- |
+| `acp_delegate` | `subagent` / `session.send` | Starts a fresh background oneshot by default; pass `sessionKey` to resume a persistent session |
+| `acp_session` `list` | `session.list` | Lists managed live sessions and configured target availability |
+| `acp_session` `status` | `session.status` | Returns `running` / `waiting` (with `waitingOn`) / `idle` / `error` / `closed`, model, mode, effort, token usage |
+| `acp_session` `messages` | `session.messages` | Reads durable persisted history from `~/.acpx/sessions/` (`role`, `limit`, `last`, `includeTools`, `includeThinking`) |
+| `acp_session` `cancel` | `session.interrupt` | Cancels the active turn (keeps ACP-native `session/cancel` name) |
+| `acp_session` `close` | *(closest: `session.archive`)* | Terminates the harness session (`session/close` + optional `discardRemote`), distinct from archiving a UI thread |
+| `acp_session` `events` | *(none)* | ACP-specific live cursor tail of coalesced `text_delta`, `thought_delta`, and `tool_call` transitions |
+| `acp_session` `set_mode` | *(none)* | ACP-native `session/set_mode` (e.g. `auto`, `accept-edits`, `plan`) |
+| `acp_session` `set_model` | *(none)* | ACP-native `session/set_model` |
 
 ## Remote WebSocket & Streamable HTTP targets
 

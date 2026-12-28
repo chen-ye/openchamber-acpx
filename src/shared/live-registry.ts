@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { LivePluginRegistration, PluginStatusPayload } from './types.ts';
+import type { BufferedTurnEvent, LivePluginRegistration, PluginStatusPayload } from './types.ts';
 
 export function defaultLiveRegistryDir(homeDir: string = os.homedir()): string {
   return path.join(homeDir, '.acpx', 'openchamber-live');
@@ -76,7 +76,7 @@ export function listLiveRegistrations(dir: string = defaultLiveRegistryDir()): L
     return [];
   }
 
-  const active: LivePluginRegistration[] = [];
+  const activeByOwner = new Map<string, { readonly reg: LivePluginRegistration; readonly filePath: string }>();
   for (const name of entries) {
     if (!name.endsWith('.json')) continue;
     const filePath = path.join(dir, name);
@@ -90,7 +90,27 @@ export function listLiveRegistrations(dir: string = defaultLiveRegistryDir()): L
         }
         continue;
       }
-      active.push(parsed);
+      // Dedupe superseded hot-reload registrations from the same (pid, cwd).
+      const ownerKey = `${parsed.pid}\0${path.resolve(parsed.cwd).toLowerCase()}`;
+      const existing = activeByOwner.get(ownerKey);
+      if (existing) {
+        if (parsed.startedAt >= existing.reg.startedAt) {
+          try {
+            unlinkSync(existing.filePath);
+          } catch {
+            // Ignore cleanup race.
+          }
+          activeByOwner.set(ownerKey, { reg: parsed, filePath });
+        } else {
+          try {
+            unlinkSync(filePath);
+          } catch {
+            // Ignore cleanup race.
+          }
+        }
+      } else {
+        activeByOwner.set(ownerKey, { reg: parsed, filePath });
+      }
     } catch {
       try {
         unlinkSync(filePath);
@@ -99,12 +119,12 @@ export function listLiveRegistrations(dir: string = defaultLiveRegistryDir()): L
       }
     }
   }
-  return active;
+  return [...activeByOwner.values()].map((item) => item.reg);
 }
 
 export async function fetchPluginStatus(
   registration: LivePluginRegistration,
-  timeoutMs: number = 1200,
+  timeoutMs: number = 800,
 ): Promise<PluginStatusPayload | null> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -124,7 +144,7 @@ export async function fetchPluginStatus(
 
 export async function fetchAllLivePluginStatuses(
   dir: string = defaultLiveRegistryDir(),
-  timeoutMs: number = 1200,
+  timeoutMs: number = 800,
 ): Promise<Array<{ readonly registration: LivePluginRegistration; readonly status: PluginStatusPayload }>> {
   const regs = listLiveRegistrations(dir);
   const settled = await Promise.all(
@@ -164,6 +184,41 @@ export async function sendPluginSessionAction(
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface PluginEventsResponse {
+  readonly agent: string;
+  readonly sessionKey: string;
+  readonly state: string;
+  readonly nextCursor: number;
+  readonly events: ReadonlyArray<BufferedTurnEvent>;
+}
+
+export async function fetchPluginEvents(
+  registration: LivePluginRegistration,
+  query: { readonly agent: string; readonly sessionKey: string; readonly cwd: string; readonly cursor?: number },
+  timeoutMs: number = 2000,
+): Promise<PluginEventsResponse | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const params = new URLSearchParams({
+    agent: query.agent,
+    sessionKey: query.sessionKey,
+    cwd: query.cwd,
+    cursor: String(query.cursor ?? 0),
+  });
+  try {
+    const res = await fetch(`http://127.0.0.1:${registration.port}/events?${params.toString()}`, {
+      headers: { authorization: `Bearer ${registration.token}` },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as PluginEventsResponse;
+  } catch {
+    return null;
   } finally {
     clearTimeout(timer);
   }

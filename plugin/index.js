@@ -1,15 +1,10 @@
 var __defProp = Object.defineProperty;
-var __returnValue = (v) => v;
-function __exportSetter(name, newValue) {
-  this[name] = __returnValue.bind(null, newValue);
-}
 var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
       enumerable: true,
-      configurable: true,
-      set: __exportSetter.bind(all, name)
+      configurable: true
     });
 };
 var __esm = (fn, res, err) => () => {
@@ -55,6 +50,148 @@ var init_errors = __esm(() => {
       this.details = options.details;
     }
   };
+});
+
+// node_modules/@openclaw/fs-safe/dist/byte-budget.js
+function normalizeMaxBytes(value, options = {}) {
+  const selected = value === undefined ? options.defaultValue : value;
+  if (selected === undefined || selected === Number.POSITIVE_INFINITY)
+    return selected;
+  if (!Number.isSafeInteger(selected) || selected < 0) {
+    throw new RangeError("maxBytes must be a non-negative safe integer or Infinity");
+  }
+  return selected;
+}
+
+// node_modules/@openclaw/fs-safe/dist/bounded-read.js
+import fs3 from "node:fs";
+function createInitialBuffer(maxBytes, size, allocate = Buffer.allocUnsafe) {
+  return allocate(Math.min(maxBytes, size, MAX_INITIAL_READ_BYTES) + 1);
+}
+function createScratchBuffer(maxBytes, allocate = Buffer.allocUnsafe) {
+  return allocate(Math.min(READ_CHUNK_BYTES, maxBytes + 1));
+}
+function growReadBuffer(buffer, maxBytes, allocate = Buffer.allocUnsafe) {
+  const capacity = Math.min(maxBytes + 1, Math.max(READ_CHUNK_BYTES, buffer.length * 2));
+  const grown = allocate(capacity);
+  buffer.copy(grown);
+  return grown;
+}
+function finishReadBuffer(buffer, total, allocate) {
+  if (total === 0)
+    return Buffer.alloc(0);
+  const result = buffer.subarray(0, total);
+  if (total >= buffer.length / 2)
+    return result;
+  if (!allocate)
+    return Buffer.from(result);
+  const compact = allocate(total);
+  result.copy(compact);
+  return compact;
+}
+function addReadBytes(total, bytesRead, maxBytes, createLimitError) {
+  const next = total + bytesRead;
+  if (next > maxBytes) {
+    if (createLimitError)
+      throw createLimitError();
+    throw new FsSafeError("too-large", `file exceeds limit of ${maxBytes} bytes (got at least ${next})`);
+  }
+  return next;
+}
+async function readBoundedAsync(maxBytes, readChunk, options = {}) {
+  normalizeMaxBytes(maxBytes);
+  let total = 0;
+  const { observeRegularFileSize, createLimitError } = options;
+  const allocate = options.unpooled ? Buffer.allocUnsafeSlow : undefined;
+  const size = options.initialSize ?? await observeRegularFileSize?.();
+  let buffer = size === undefined ? createScratchBuffer(maxBytes, allocate) : createInitialBuffer(maxBytes, size, allocate);
+  if (size !== undefined) {
+    const bytesRead = await readChunk(buffer, buffer.length);
+    if (bytesRead === 0)
+      return finishReadBuffer(buffer, 0, allocate);
+    const currentSize = bytesRead < buffer.length ? await observeRegularFileSize?.() : undefined;
+    total = addReadBytes(total, bytesRead, maxBytes, createLimitError);
+    if (currentSize !== undefined && currentSize > 0 && bytesRead >= currentSize)
+      return finishReadBuffer(buffer, total, allocate);
+  }
+  while (true) {
+    if (total === buffer.length)
+      buffer = growReadBuffer(buffer, maxBytes, allocate);
+    const remaining = buffer.subarray(total);
+    const bytesRead = await readChunk(remaining, remaining.length);
+    if (bytesRead === 0)
+      return finishReadBuffer(buffer, total, allocate);
+    total = addReadBytes(total, bytesRead, maxBytes, createLimitError);
+  }
+}
+async function readFileHandleBounded(handle, maxBytes) {
+  return await readFileHandleBoundedWithSize(handle, maxBytes);
+}
+function readFileHandleBoundedWithSize(handle, maxBytes, initialSize) {
+  normalizeMaxBytes(maxBytes);
+  const observedFd = "fd" in handle ? handle.fd : undefined;
+  const fd = typeof observedFd === "number" ? observedFd : undefined;
+  return readBoundedAsync(maxBytes, async (scratch, length) => {
+    return (await handle.read(scratch, 0, length, null)).bytesRead;
+  }, {
+    initialSize,
+    observeRegularFileSize: fd === undefined ? undefined : () => regularFileSizeAsync(fd)
+  });
+}
+function regularFileSize(fd) {
+  try {
+    const stat = fs3.fstatSync(fd);
+    return stat.isFile() && Number.isSafeInteger(stat.size) && stat.size >= 0 ? stat.size : undefined;
+  } catch {
+    return;
+  }
+}
+async function regularFileSizeAsync(fd) {
+  try {
+    const stat = await new Promise((resolve, reject) => {
+      fs3.fstat(fd, (error, value) => error ? reject(error) : resolve(value));
+    });
+    return stat.isFile() && Number.isSafeInteger(stat.size) && stat.size >= 0 ? stat.size : undefined;
+  } catch {
+    return;
+  }
+}
+function readBoundedSync(maxBytes, readChunk, options = {}) {
+  normalizeMaxBytes(maxBytes);
+  let total = 0;
+  const { observeRegularFileSize, createLimitError } = options;
+  const size = options.initialSize ?? observeRegularFileSize?.();
+  let buffer = size === undefined ? createScratchBuffer(maxBytes) : createInitialBuffer(maxBytes, size);
+  if (size !== undefined) {
+    const bytesRead = readChunk(buffer, buffer.length);
+    if (bytesRead === 0)
+      return finishReadBuffer(buffer, 0);
+    const currentSize = bytesRead < buffer.length ? observeRegularFileSize?.() : undefined;
+    total = addReadBytes(total, bytesRead, maxBytes, createLimitError);
+    if (currentSize !== undefined && currentSize > 0 && bytesRead >= currentSize)
+      return finishReadBuffer(buffer, total);
+  }
+  while (true) {
+    if (total === buffer.length)
+      buffer = growReadBuffer(buffer, maxBytes);
+    const remaining = buffer.subarray(total);
+    const bytesRead = readChunk(remaining, remaining.length);
+    if (bytesRead === 0)
+      return finishReadBuffer(buffer, total);
+    total = addReadBytes(total, bytesRead, maxBytes, createLimitError);
+  }
+}
+function readFileDescriptorBoundedSync(fd, maxBytes) {
+  return readBoundedSync(maxBytes, (buffer, length) => fs3.readSync(fd, buffer, 0, length, null), {
+    initialSize: maxBytes <= READ_CHUNK_BYTES ? maxBytes : undefined,
+    observeRegularFileSize: () => regularFileSize(fd)
+  });
+}
+var READ_CHUNK_BYTES, MAX_INITIAL_READ_BYTES;
+var init_bounded_read = __esm(() => {
+  init_errors();
+  READ_CHUNK_BYTES = 64 * 1024;
+  MAX_INITIAL_READ_BYTES = 16 * 1024 * 1024;
 });
 
 // node_modules/@openclaw/fs-safe/dist/string-coerce.js
@@ -588,6 +725,11 @@ var init_native_config = __esm(() => {
 import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
 import { closeSync, openSync, readSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
+function getModuleRequire() {
+  if (!hasFileModuleUrl)
+    throw new TypeError("native addon resolution requires a file-backed module");
+  return moduleRequire ??= createRequire(import.meta.url);
+}
 function loadFailure(error, packageName) {
   try {
     return classifyLoadFailure(error, packageName);
@@ -620,15 +762,24 @@ function classifyLoadFailure(error, packageName) {
   ];
   return { reason: "load-failed", code: typeof code === "string" && knownCodes.includes(code) ? code : "UNKNOWN" };
 }
+function nativePackageVersion(packageName) {
+  if (!hasFileModuleUrl || !packageName)
+    return;
+  try {
+    const manifest = getModuleRequire()("../package.json");
+    if (manifest?.name === "@openclaw/fs-safe")
+      return manifest.optionalDependencies?.[packageName];
+  } catch {}
+  return;
+}
 function getNativeFallbackDiagnostic(...capabilities) {
   const setting = getNativeModeSetting();
   const target = targetDescription === undefined ? bundledTarget() : selectedTarget;
   const packageName = target === undefined ? undefined : nativePackageForTarget(target);
-  const manifest = require2("../package.json");
   const expected = {
     target: targetDescription,
     packageName,
-    packageVersion: packageName === undefined ? undefined : manifest.optionalDependencies[packageName]
+    packageVersion: nativePackageVersion(packageName)
   };
   if (setting.mode === "off")
     return { ...expected, reason: "disabled", source: setting.source };
@@ -742,6 +893,8 @@ function targetFor(platform, arch, musl) {
     return "darwin-x64";
   if (platform === "darwin" && arch === "arm64")
     return "darwin-arm64";
+  if (platform === "android" && arch === "arm64")
+    return "android-arm64";
   if (platform === "freebsd" && (arch === "x64" || arch === "arm64"))
     return `freebsd-${arch}`;
   if (platform === "linux" && (arch === "x64" || arch === "arm64")) {
@@ -764,7 +917,7 @@ function loadBundledBinding() {
     loadOutcome = { reason: "unsupported-target" };
     throw new Error(`Unsupported OS or architecture: ${process.platform}-${process.arch}`);
   }
-  const loaded = runNativeInitialization(() => require2(nativePackageForTarget(target)));
+  const loaded = runNativeInitialization(() => getModuleRequire()(nativePackageForTarget(target)));
   if (typeof loaded.closeOwnedFd !== "function") {
     loadOutcome = { reason: "capability-missing", capabilities: ["closeOwnedFd"] };
   }
@@ -828,14 +981,15 @@ function requireNativeBinding(...capabilities) {
   }
   return native;
 }
-var require2, runNativeInitialization, binding, loadError, attempted = false, loadBinding, resolvePackage = (name) => require2.resolve(name), loadOutcome, selectedTarget, targetDescription;
+var hasFileModuleUrl, moduleRequire, runNativeInitialization, binding, loadError, attempted = false, loadBinding, resolveBundledPackage = (name) => getModuleRequire().resolve(name), resolvePackage, loadOutcome, selectedTarget, targetDescription;
 var init_native = __esm(() => {
   init_errors();
   init_native_binding();
   init_native_config();
-  require2 = createRequire(import.meta.url);
+  hasFileModuleUrl = import.meta.url.startsWith("file:") && !(process.versions.bun && import.meta.url.startsWith("file:///data:"));
   runNativeInitialization = AsyncLocalStorage2.snapshot();
   loadBinding = loadBundledBinding;
+  resolvePackage = resolveBundledPackage;
   loadOutcome = { reason: "not-probed" };
 });
 
@@ -1088,6 +1242,23 @@ function getFsSafeTestHooks() {
 var fsSafeTestHooks;
 var init_test_hooks = () => {};
 
+// node_modules/@openclaw/fs-safe/dist/error-detail.js
+import os from "node:os";
+import path6 from "node:path";
+function formatErrorDetail(value) {
+  return value.replace(UNSAFE_ERROR_DETAIL_CHARACTERS, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+function shortPath(value) {
+  const home = os.homedir();
+  const prefix = home.endsWith(path6.sep) ? home : `${home}${path6.sep}`;
+  const shortened = value === home ? "~" : value.startsWith(prefix) ? `~${path6.sep}${value.slice(prefix.length)}` : value;
+  return formatErrorDetail(shortened);
+}
+var UNSAFE_ERROR_DETAIL_CHARACTERS;
+var init_error_detail = __esm(() => {
+  UNSAFE_ERROR_DETAIL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu;
+});
+
 // node_modules/@openclaw/fs-safe/dist/file-identity.js
 import { createHash } from "node:crypto";
 function identityFromReceipt(value) {
@@ -1153,28 +1324,6 @@ function sameFileIdentityForCleanup(left, right, platform = process.platform) {
   return sameCleanupStatValue(leftDev, rightDev) && sameCleanupStatValue(leftIno, rightIno);
 }
 var init_file_identity = () => {};
-
-// node_modules/@openclaw/fs-safe/dist/directory-entry-path.js
-import path7 from "node:path";
-function directoryEntryPath(dir, platform = process.platform) {
-  const windows = platform === "win32";
-  if (typeof dir === "string") {
-    const last = dir[dir.length - 1];
-    if (last !== "/" && (!windows || last !== "\\"))
-      return dir;
-  }
-  let rootLength = (windows ? path7.win32 : path7.posix).parse(dir).root.length;
-  if (windows && /^[\\/]{2}[?.][\\/]UNC[\\/]/i.test(dir)) {
-    const uncRoot = path7.win32.parse(`\\\\${dir.slice(8)}`).root;
-    if (uncRoot.length > 1)
-      rootLength = Math.max(rootLength, uncRoot.length + 6);
-  }
-  let end = dir.length;
-  while (end > rootLength && (dir[end - 1] === "/" || windows && dir[end - 1] === "\\"))
-    end--;
-  return end === rootLength || end === dir.length ? dir : dir.slice(0, end);
-}
-var init_directory_entry_path = () => {};
 
 // node_modules/@openclaw/fs-safe/dist/root-errors.js
 function fileNotFoundError(cause, details) {
@@ -1314,6 +1463,28 @@ var init_root_errors = __esm(() => {
   ]);
 });
 
+// node_modules/@openclaw/fs-safe/dist/directory-entry-path.js
+import path7 from "node:path";
+function directoryEntryPath(dir, platform = process.platform) {
+  const windows = platform === "win32";
+  if (typeof dir === "string") {
+    const last = dir[dir.length - 1];
+    if (last !== "/" && (!windows || last !== "\\"))
+      return dir;
+  }
+  let rootLength = (windows ? path7.win32 : path7.posix).parse(dir).root.length;
+  if (windows && /^[\\/]{2}[?.][\\/]UNC[\\/]/i.test(dir)) {
+    const uncRoot = path7.win32.parse(`\\\\${dir.slice(8)}`).root;
+    if (uncRoot.length > 1)
+      rootLength = Math.max(rootLength, uncRoot.length + 6);
+  }
+  let end = dir.length;
+  while (end > rootLength && (dir[end - 1] === "/" || windows && dir[end - 1] === "\\"))
+    end--;
+  return end === rootLength || end === dir.length ? dir : dir.slice(0, end);
+}
+var init_directory_entry_path = () => {};
+
 // node_modules/@openclaw/fs-safe/dist/stat-observation.js
 function safeNumber(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -1379,8 +1550,8 @@ __export(exports_directory_guard, {
   observeDirectoryIdentitySync: () => observeDirectoryIdentitySync
 });
 import fsSync2 from "node:fs";
-import fs8 from "node:fs/promises";
-import path9 from "node:path";
+import fs6 from "node:fs/promises";
+import path8 from "node:path";
 function assertDirectoryIdentitySync(observedPath, expected) {
   const operationPath = directoryOperationPath(observedPath);
   const expectedDev = expected.dev;
@@ -1466,7 +1637,7 @@ async function createNearestExistingDirectoryGuard(rootReal, targetPath, options
       if (!isNotFoundPathError(error)) {
         throw error;
       }
-      current = path9.dirname(current);
+      current = path8.dirname(current);
     }
   }
   return captureDirectoryGuard(root, "native", options);
@@ -1476,7 +1647,7 @@ async function inspectDirectoryIdentity(dir, expected) {
     return inspectDirectoryIdentitySync(dir, expected);
   const operationPath = directoryOperationPath(dir);
   return inspectFileIdentity(async () => {
-    const stat = await fs8.lstat(operationPath, { bigint: true });
+    const stat = await fs6.lstat(operationPath, { bigint: true });
     if (stat.isSymbolicLink() || !stat.isDirectory())
       throw directoryComponentNotDirectoryError();
     return stat;
@@ -1556,6 +1727,803 @@ var init_directory_guard = __esm(() => {
   exactGuardIdentities = new WeakMap;
 });
 
+// node_modules/@openclaw/fs-safe/dist/root-boundary.js
+import path9 from "node:path";
+function sameNormalizedPathSpelling(left, right) {
+  return path9.resolve(left) === path9.resolve(right);
+}
+function windowsComparisonSpelling(original) {
+  if (/^\\\\\?\\UNC\\/i.test(original)) {
+    return `\\\\${original.slice(8)}`;
+  }
+  if (original.startsWith("\\\\?\\")) {
+    return original.slice(4);
+  }
+  return original;
+}
+function trimWindowsTrailingSeparators(value) {
+  const rootLength = path9.win32.parse(value).root.length;
+  let end = value.length;
+  while (end > rootLength && value[end - 1] === "\\")
+    end -= 1;
+  return value.slice(0, end);
+}
+function trimWindowsLeadingSeparators(value) {
+  let start = 0;
+  while (value[start] === "\\")
+    start += 1;
+  return value.slice(start);
+}
+function exactWindowsRootPrefix(rootPath, candidatePath) {
+  const root = trimWindowsTrailingSeparators(rootPath.replaceAll("/", "\\"));
+  const candidate = candidatePath.replaceAll("/", "\\");
+  let relativePath;
+  if (candidate === root) {
+    relativePath = "";
+  } else {
+    const rootWithSep = root.endsWith("\\") ? root : `${root}\\`;
+    if (!candidate.startsWith(rootWithSep))
+      return;
+    relativePath = trimWindowsLeadingSeparators(candidate.slice(rootWithSep.length));
+  }
+  return {
+    admission: "exact",
+    candidateRootPath: root,
+    path: relativePath === "" ? root : `${root}${root.endsWith("\\") ? "" : "\\"}${relativePath}`,
+    relativePath
+  };
+}
+function windowsRootPrefix(rootPath, candidatePath) {
+  const exact = exactWindowsRootPrefix(rootPath, candidatePath);
+  if (exact)
+    return exact;
+  const trusted = path9.win32.normalize(rootPath.replaceAll("/", "\\"));
+  const trustedComparison = windowsComparisonSpelling(trusted);
+  const supplied = candidatePath.replaceAll("/", "\\");
+  const candidate = windowsComparisonSpelling(supplied);
+  const root = trimWindowsTrailingSeparators(trusted);
+  const rootComparison = trimWindowsTrailingSeparators(trustedComparison);
+  if (!path9.win32.isAbsolute(supplied))
+    return;
+  let relativePath;
+  let candidateRootPath;
+  let admission;
+  if (candidate === rootComparison) {
+    relativePath = "";
+    candidateRootPath = supplied;
+    admission = "exact";
+  } else if (candidate.toLowerCase() === rootComparison.toLowerCase()) {
+    relativePath = "";
+    candidateRootPath = supplied;
+    admission = "identity";
+  } else {
+    const rootWithSep = rootComparison.endsWith("\\") ? rootComparison : `${rootComparison}\\`;
+    const candidatePrefix = candidate.slice(0, rootWithSep.length);
+    if (candidatePrefix === rootWithSep) {
+      admission = "exact";
+    } else if (candidatePrefix.toLowerCase() === rootWithSep.toLowerCase()) {
+      admission = "identity";
+    } else {
+      return;
+    }
+    relativePath = trimWindowsLeadingSeparators(candidate.slice(rootWithSep.length));
+    candidateRootPath = supplied.slice(0, rootComparison.length + (supplied.length - candidate.length));
+  }
+  const rebasedPath = relativePath === "" ? root : `${root}${root.endsWith("\\") ? "" : "\\"}${relativePath}`;
+  return { candidateRootPath, path: rebasedPath, relativePath, admission };
+}
+function exactRootIdentity(rootPath, expected) {
+  if (typeof expected?.dev === "bigint" && typeof expected.ino === "bigint") {
+    return { dev: expected.dev, ino: expected.ino };
+  }
+  const observed = inspectDirectoryIdentitySync(rootPath);
+  return { dev: observed.dev, ino: observed.ino };
+}
+function admitPathInsideRoot(params) {
+  const usesPosixBoundary = process.platform !== "win32" || path9.sep === "/" && params.rootPath.startsWith("/") && params.rootPath[1] !== "/" && params.rootPath[1] !== "\\";
+  if (usesPosixBoundary) {
+    if (params.rootPath.startsWith("/") && params.candidatePath.startsWith("/") && !params.candidatePath.includes("/..") && (params.candidatePath === params.rootPath || params.candidatePath.startsWith(params.rootPath) && (params.rootPath.endsWith("/") || params.candidatePath[params.rootPath.length] === "/"))) {
+      const relativeStart = params.rootPath.endsWith("/") ? params.rootPath.length : params.rootPath.length + 1;
+      return {
+        admission: "exact",
+        path: params.candidatePath,
+        relativePath: params.candidatePath === params.rootPath ? "" : params.candidatePath.slice(relativeStart)
+      };
+    }
+    const root = path9.resolve(params.rootPath);
+    const candidate = path9.resolve(params.candidatePath);
+    const relativePath = path9.relative(root, candidate);
+    if (isPathRelativeEscape(relativePath))
+      return;
+    return { path: candidate, relativePath: relativePath === "." ? "" : relativePath, admission: "exact" };
+  }
+  const match = windowsRootPrefix(params.rootPath, params.candidatePath);
+  if (!match)
+    return;
+  const admitted = () => ({
+    admission: match.admission,
+    path: match.path,
+    relativePath: match.relativePath
+  });
+  if (match.admission === "exact")
+    return admitted();
+  const cached = params.identityCache?.get(match.candidateRootPath);
+  if (cached !== undefined)
+    return cached ? admitted() : undefined;
+  try {
+    const expected = exactRootIdentity(params.rootPath, params.rootIdentity);
+    const candidateRootPath = params.resolveCandidateRoot ? realpathSync.native(match.candidateRootPath) : match.candidateRootPath;
+    if (params.inspectCandidateRoot) {
+      params.inspectCandidateRoot(candidateRootPath, expected);
+    } else {
+      inspectDirectoryIdentitySync(candidateRootPath, expected);
+    }
+    params.identityCache?.set(match.candidateRootPath, true);
+    return admitted();
+  } catch {
+    params.identityCache?.set(match.candidateRootPath, false);
+    return;
+  }
+}
+var init_root_boundary = __esm(() => {
+  init_directory_guard();
+  init_path();
+  init_realpath();
+});
+
+// node_modules/@openclaw/fs-safe/dist/root-path-existing.js
+import fs7 from "node:fs";
+import asyncFs2 from "node:fs/promises";
+import path10 from "node:path";
+function absolutePathWithRawSegments(candidate) {
+  if (path10.sep !== "\\") {
+    if (path10.isAbsolute(candidate))
+      return candidate;
+    const base = process.cwd();
+    return `${base}${base.endsWith(path10.sep) ? "" : path10.sep}${candidate}`;
+  }
+  const raw = path10.sep === "\\" ? candidate.replaceAll("/", "\\") : candidate;
+  const absolute = path10.isAbsolute(raw);
+  if (absolute && raw[0] !== "\\")
+    return raw;
+  const drive = path10.parse(raw).root;
+  if (absolute && drive !== "\\")
+    return raw;
+  const base = drive ? path10.resolve(drive) : process.cwd();
+  return `${base}${base.endsWith(path10.sep) ? "" : path10.sep}${raw.slice(drive.length)}`;
+}
+function* rawPathRelativeToCanonicalRoot(candidate, rootCanonicalPath, options = {}, synchronous = true) {
+  assertNoWindowsPathAlias(candidate);
+  assertNoWindowsPathAlias(rootCanonicalPath);
+  const absolute = absolutePathWithRawSegments(candidate);
+  const raw = process.platform === "win32" ? absolute.replaceAll("/", path10.sep) : absolute;
+  if (isForeignWindowsShareOrDevicePath(raw, [rootCanonicalPath]))
+    return;
+  const filesystemRoot = path10.parse(raw).root;
+  const segments = raw.slice(filesystemRoot.length).split(path10.sep);
+  const finalComponentIndex = segments.findLastIndex((segment) => segment !== "" && segment !== ".");
+  let prefix = filesystemRoot;
+  let traversedSymlink = false;
+  const identityCache = process.platform === "win32" ? new Map : undefined;
+  for (let index = 0;index < segments.length; index += 1) {
+    prefix += `${prefix.endsWith(path10.sep) ? "" : path10.sep}${segments[index]}`;
+    let canonical;
+    let isSymlink = false;
+    try {
+      const operationPath = pathForWindowsFilesystem(prefix);
+      const stat = synchronous ? fs7.lstatSync(operationPath) : yield* wait(asyncFs2.lstat(operationPath));
+      isSymlink = stat.isSymbolicLink();
+      if (isSymlink && options.rejectFinalSymlink && index === finalComponentIndex) {
+        throw new FsSafeError("symlink", "final symlink not allowed");
+      }
+      if (!isSymlink && !stat.isDirectory() && index < segments.length - 1)
+        return;
+      traversedSymlink ||= isSymlink;
+      canonical = synchronous ? realpathSync.native(operationPath) : yield* wait(realpathNative(operationPath));
+      assertNoWindowsPathAlias(canonical);
+      if (isSymlink && index < segments.length - 1 && !(synchronous ? fs7.statSync(pathForWindowsFilesystem(canonical)) : yield* wait(asyncFs2.stat(pathForWindowsFilesystem(canonical)))).isDirectory())
+        return;
+      if (isSymlink && !isPathInside(rootCanonicalPath, canonical) && !isPathInside(canonical, rootCanonicalPath)) {
+        throw new FsSafeError("outside-workspace", `symlink prefix resolves outside the root ancestry: ${formatErrorDetail(candidate)}`);
+      }
+    } catch (error) {
+      if (error instanceof FsSafeError)
+        throw error;
+      if (isSymlink)
+        return;
+      continue;
+    }
+    const admitted = admitPathInsideRoot({
+      rootPath: rootCanonicalPath,
+      candidatePath: canonical,
+      rootIdentity: options.rootIdentity,
+      identityCache
+    });
+    if (!admitted)
+      continue;
+    if (options.rejectSymlinks && traversedSymlink) {
+      throw new FsSafeError("symlink", "symlink path component not allowed");
+    }
+    return [admitted.relativePath, ...segments.slice(index + 1)].filter(Boolean).join(path10.sep);
+  }
+  return;
+}
+function* pathExists(targetPath, synchronous) {
+  try {
+    return (synchronous ? fs7.lstatSync(pathForWindowsFilesystem(targetPath), { throwIfNoEntry: false }) : yield* wait(asyncFs2.lstat(pathForWindowsFilesystem(targetPath)))) !== undefined;
+  } catch (error) {
+    if (isNotFoundPathError(error)) {
+      return false;
+    }
+    throw error;
+  }
+}
+async function resolvePathViaExistingAncestor(targetPath) {
+  return runRootTraversal(resolveExistingAncestorProcedure(targetPath, "native", synchronousRootTraversal));
+}
+function* ordinaryExists(targetPath) {
+  return fs7.existsSync(pathForWindowsFilesystem(targetPath));
+}
+function resolveExistingAncestor(targetPath, mode, preserveRawSegments = false, remainingHops = 64) {
+  return runSync(resolveExistingAncestorProcedure(targetPath, mode, true, preserveRawSegments, remainingHops));
+}
+function* resolveExistingAncestorProcedure(targetPath, mode, synchronous, preserveRawSegments = false, remainingHops = 64) {
+  const exists = (pathname) => mode === "native" || preserveRawSegments ? pathExists(pathname, synchronous) : ordinaryExists(pathname);
+  assertNoWindowsPathAlias(targetPath);
+  const normalized = resolvePathPreservingWindowsRoot(targetPath);
+  assertNoWindowsPathAlias(normalized);
+  const candidate = preserveRawSegments ? absolutePathWithRawSegments(targetPath) : normalized;
+  let cursor = candidate;
+  const filesystemRoot = path10.parse(candidate).root;
+  while (cursor !== filesystemRoot && !(yield* exists(cursor))) {
+    cursor = path10.dirname(cursor);
+  }
+  if (!(yield* exists(cursor))) {
+    return normalized;
+  }
+  let rawResolvedAncestor;
+  try {
+    rawResolvedAncestor = synchronous ? realpathSync.native(pathForWindowsFilesystem(cursor)) : yield* wait(realpathNative(pathForWindowsFilesystem(cursor)));
+  } catch (error) {
+    if (!preserveRawSegments)
+      return normalized;
+    if (!isNotFoundPathError(error))
+      throw error;
+    rawResolvedAncestor = yield* resolveSymlinkHopPath(cursor, mode, false, remainingHops, synchronous);
+  }
+  assertNoWindowsPathAlias(rawResolvedAncestor);
+  const resolvedAncestor = resolvePathPreservingWindowsRoot(rawResolvedAncestor);
+  assertNoWindowsPathAlias(resolvedAncestor);
+  const suffix = candidate.slice(cursor.length);
+  if (preserveRawSegments && suffix.split(path10.sep).includes("..")) {
+    throw new FsSafeError("symlink", "symlink target has an unresolved parent component");
+  }
+  const resolved = cursor === candidate ? resolvedAncestor : path10.resolve(resolvedAncestor, `.${path10.sep}${suffix}`);
+  assertNoWindowsPathAlias(resolved);
+  return resolved;
+}
+function* resolveSymlinkHopPath(symlinkPath, mode, rejectUnresolved, remainingHops = 64, synchronous = true) {
+  try {
+    const rawRealPath = synchronous ? realpathSync.native(symlinkPath) : yield* wait(realpathNative(symlinkPath));
+    assertNoWindowsPathAlias(rawRealPath, "filesystem", "resolved symlink path uses a Windows filesystem namespace alias");
+    const realPath = resolvePathPreservingWindowsRoot(rawRealPath);
+    assertNoWindowsPathAlias(realPath, "filesystem", "resolved symlink path uses a Windows filesystem namespace alias");
+    return realPath;
+  } catch (error) {
+    if (isSymlinkOpenError(error) || rejectUnresolved && isNotFoundPathError(error)) {
+      throw new FsSafeError("symlink", "symlink path could not be resolved", errorCauseOptions(error));
+    }
+    if (!isNotFoundPathError(error))
+      throw error;
+    if (remainingHops <= 0)
+      throw new FsSafeError("symlink", "too many unresolved symlink hops");
+    const linkTarget = synchronous ? fs7.readlinkSync(symlinkPath) : yield* wait(asyncFs2.readlink(symlinkPath));
+    assertNoWindowsPathAlias(linkTarget, "filesystem", "symlink target uses a Windows filesystem namespace alias");
+    const linkDir = resolvePathPreservingWindowsRoot(path10.dirname(symlinkPath));
+    const targetPath = path10.isAbsolute(linkTarget) ? linkTarget : path10.parse(linkTarget).root ? resolvePathFromBasePreservingWindowsRoot(linkDir, linkTarget) : `${linkDir}${path10.sep}${linkTarget}`;
+    const resolved = yield* resolveExistingAncestorProcedure(targetPath, mode, synchronous, true, remainingHops - 1);
+    assertNoWindowsPathAlias(resolved, "filesystem", "resolved symlink path uses a Windows filesystem namespace alias");
+    return resolved;
+  }
+}
+var synchronousRootTraversal, runRootTraversal;
+var init_root_path_existing = __esm(() => {
+  init_atomic_io();
+  init_errors();
+  init_error_detail();
+  init_path();
+  init_realpath();
+  init_windows_path_alias();
+  init_root_boundary();
+  init_root_errors();
+  synchronousRootTraversal = process.platform === "win32";
+  runRootTraversal = synchronousRootTraversal ? runSync : runAsync;
+});
+
+// node_modules/@openclaw/fs-safe/dist/recursive-mkdir-path.js
+import { platform as platform2 } from "node:os";
+function recursiveMkdirPath(directory) {
+  return needsAbsolutePath ? absolutePathWithRawSegments(directory) : directory;
+}
+var needsAbsolutePath;
+var init_recursive_mkdir_path = __esm(() => {
+  init_root_path_existing();
+  needsAbsolutePath = Boolean(process.versions.bun) && platform2() === "win32";
+});
+
+// node_modules/@openclaw/fs-safe/dist/timing.js
+function scheduleTimeout(callback, ms) {
+  let timer;
+  if (Number.isFinite(ms) && ms > MAX_TIMER_DELAY_MS) {
+    const startedAt = performance.now();
+    const tick = () => {
+      const remaining = ms - (performance.now() - startedAt);
+      if (remaining <= 0)
+        callback();
+      else
+        timer = setTimeout(tick, Math.min(remaining, MAX_TIMER_DELAY_MS));
+    };
+    timer = setTimeout(tick, MAX_TIMER_DELAY_MS);
+  } else {
+    timer = setTimeout(callback, ms);
+  }
+  return () => clearTimeout(timer);
+}
+function sleep(ms) {
+  return new Promise((resolve) => {
+    scheduleTimeout(resolve, ms);
+  });
+}
+function sleepSync(ms) {
+  if (ms <= 0) {
+    return;
+  }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+var MAX_TIMER_DELAY_MS;
+var init_timing = __esm(() => {
+  MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+});
+
+// node_modules/@openclaw/fs-safe/dist/exclusive-create.js
+import fs8 from "node:fs";
+function assertExclusiveCreateStat(pathname, stat) {
+  if (stat.isSymbolicLink()) {
+    throw Object.assign(new Error("exclusive creation target already exists"), {
+      code: "EEXIST",
+      syscall: "open",
+      path: pathname
+    });
+  }
+}
+function assertExclusiveCreateLeaf(pathname) {
+  if (process.platform !== "win32")
+    return;
+  try {
+    assertExclusiveCreateStat(pathname, fs8.lstatSync(pathname));
+  } catch (error) {
+    if (!hasNodeErrorCode(error, "ENOENT"))
+      throw error;
+  }
+}
+var init_exclusive_create = __esm(() => {
+  init_path();
+});
+
+// node_modules/@openclaw/fs-safe/dist/atomic-io.js
+import syncFs from "node:fs";
+import fs9 from "node:fs/promises";
+function* wait(value) {
+  return yield value;
+}
+async function runAsync(procedure) {
+  let step = procedure.next();
+  while (!step.done) {
+    let value;
+    try {
+      value = await step.value;
+    } catch (error) {
+      step = procedure.throw(error);
+      continue;
+    }
+    step = procedure.next(value);
+  }
+  return step.value;
+}
+function runSync(procedure) {
+  let step = procedure.next();
+  while (!step.done)
+    step = procedure.next(step.value);
+  return step.value;
+}
+function inspectAtomicIdentity(io, read, expected, synchronous = false, admit) {
+  if (io.asynchronous && !synchronous) {
+    const inspect = admit ? async () => {
+      const stat = await read();
+      admit(stat);
+      return stat;
+    } : read;
+    return inspectFileIdentity(inspect, expected);
+  }
+  const inspect = admit ? () => {
+    const stat = read();
+    admit(stat);
+    return stat;
+  } : read;
+  return inspectFileIdentitySync(inspect, expected);
+}
+
+class AtomicIo {
+  asyncFs;
+  syncFs;
+  fchmodSync;
+  asynchronous;
+  constructor(asyncFs, syncFs2, fchmodSync) {
+    this.asyncFs = asyncFs;
+    this.syncFs = syncFs2;
+    this.fchmodSync = fchmodSync;
+    this.asynchronous = asyncFs !== undefined;
+  }
+  static async(fsModule) {
+    return new AtomicIo(fsModule, undefined);
+  }
+  static sync(fsModule, fchmodSync) {
+    return new AtomicIo(undefined, fsModule, fchmodSync);
+  }
+  wrap(resource) {
+    return new AtomicFile(this, resource);
+  }
+  *open(pathname, flags, mode) {
+    const withMode = arguments.length > 2;
+    const exclusive = syncFs.constants.O_CREAT | syncFs.constants.O_EXCL;
+    if (process.platform === "win32" && (typeof flags === "string" ? flags.includes("x") : (flags & exclusive) === exclusive)) {
+      try {
+        assertExclusiveCreateStat(pathname, yield* this.lstat(pathname));
+      } catch (error) {
+        if (!hasNodeErrorCode(error, "ENOENT"))
+          throw error;
+      }
+    }
+    const resource = this.asyncFs ? yield* wait(withMode ? this.asyncFs.open(pathname, flags, mode) : this.asyncFs.open(pathname, flags)) : withMode ? this.syncFs.openSync(pathname, flags, mode) : this.syncFs.openSync(pathname, flags);
+    return this.wrap(resource);
+  }
+  *lstat(pathname) {
+    if (!this.asyncFs)
+      return this.syncFs.lstatSync(pathname);
+    if (this.asyncFs === fs9)
+      return syncFs.lstatSync(pathname);
+    return yield* wait(this.asyncFs.lstat(pathname));
+  }
+  lstatExact(pathname, synchronousBuiltin = true) {
+    if (!this.asyncFs)
+      return this.syncFs.lstatSync(pathname, { bigint: true });
+    if (synchronousBuiltin && this.asyncFs === fs9)
+      return syncFs.lstatSync(pathname, { bigint: true });
+    return this.asyncFs.lstat(pathname, { bigint: true });
+  }
+  *mkdir(directory, mode) {
+    if (this.asyncFs) {
+      const pathname = this.asyncFs === fs9 ? recursiveMkdirPath(directory) : directory;
+      yield* wait(this.asyncFs.mkdir(pathname, { recursive: true, mode }));
+    } else {
+      const pathname = this.syncFs === syncFs ? recursiveMkdirPath(directory) : directory;
+      this.syncFs.mkdirSync(pathname, { recursive: true, mode });
+    }
+  }
+  *mkdirExclusive(directory, mode) {
+    if (this.asyncFs)
+      yield* wait(this.asyncFs.mkdir(directory, { recursive: false, mode }));
+    else
+      this.syncFs.mkdirSync(directory, { recursive: false, mode });
+  }
+  *rename(source, destination) {
+    if (this.asyncFs)
+      yield* wait(this.asyncFs.rename(source, destination));
+    else
+      this.syncFs.renameSync(source, destination);
+  }
+  *remove(pathname) {
+    if (this.asyncFs)
+      yield* wait(this.asyncFs.rm(pathname, { force: true }));
+    else
+      this.syncFs.rmSync(pathname, { force: true });
+  }
+  *unlink(pathname) {
+    if (this.asyncFs)
+      yield* wait(this.asyncFs.unlink(pathname));
+    else
+      this.syncFs.unlinkSync(pathname);
+  }
+  *delay(milliseconds) {
+    if (this.asynchronous)
+      yield* wait(sleep(milliseconds));
+    else
+      sleepSync(milliseconds);
+  }
+}
+
+class AtomicFile {
+  io;
+  resource;
+  constructor(io, resource) {
+    this.io = io;
+    this.resource = resource;
+  }
+  get fd() {
+    return typeof this.resource === "number" ? this.resource : this.resource.fd;
+  }
+  *stat() {
+    if (typeof this.resource === "number")
+      return this.io.syncFs.fstatSync(this.resource);
+    if (this.io.asyncFs === fs9)
+      return syncFs.fstatSync(this.resource.fd);
+    return yield* wait(this.resource.stat());
+  }
+  statExact() {
+    if (typeof this.resource === "number")
+      return this.io.syncFs.fstatSync(this.resource, { bigint: true });
+    if (this.io.asyncFs === fs9)
+      return syncFs.fstatSync(this.resource.fd, { bigint: true });
+    return this.resource.stat({ bigint: true });
+  }
+  close() {
+    if (typeof this.resource === "number")
+      this.io.syncFs.closeSync(this.resource);
+    else
+      return this.resource.close();
+  }
+  *sync() {
+    if (typeof this.resource === "number")
+      this.io.syncFs.fsyncSync(this.resource);
+    else
+      yield* wait(this.resource.sync());
+  }
+  *syncBestEffort() {
+    try {
+      yield* this.sync();
+    } catch (error) {
+      if (error?.code !== "EPERM")
+        throw error;
+    }
+  }
+  chmod(mode) {
+    if (typeof this.resource === "number") {
+      const chmod = this.io.fchmodSync;
+      chmod?.(this.resource, mode);
+    } else {
+      return this.resource.chmod(mode);
+    }
+  }
+  writeFile(data, throughModule = false) {
+    if (typeof this.resource === "number") {
+      this.io.syncFs.writeFileSync(this.resource, data);
+    } else if (throughModule) {
+      return this.io.asyncFs.writeFile(this.resource, data);
+    } else {
+      return this.resource.writeFile(data);
+    }
+  }
+  *readFileBounded(maxBytes) {
+    if (typeof this.resource !== "number")
+      return yield* wait(readFileHandleBounded(this.resource, maxBytes));
+    let position = 0;
+    return readBoundedSync(maxBytes, (buffer, length) => {
+      const bytes = this.io.syncFs.readSync(this.resource, buffer, 0, length, position);
+      position += bytes;
+      return bytes;
+    });
+  }
+  *readFile(sizeHint) {
+    if (typeof this.resource !== "number")
+      return yield* wait(readFileHandleBounded(this.resource, Infinity));
+    if (sizeHint === undefined)
+      return this.io.syncFs.readFileSync(this.resource);
+    const fd = this.resource;
+    let position = 0;
+    return readBoundedSync(Infinity, (buffer, length) => {
+      const bytesRead = this.io.syncFs.readSync(fd, buffer, 0, length, position);
+      position += bytesRead;
+      return bytesRead;
+    }, { initialSize: Number.isSafeInteger(sizeHint) && sizeHint >= 0 ? sizeHint : undefined });
+  }
+  read(buffer, offset, length, position) {
+    if (typeof this.resource === "number") {
+      return this.io.syncFs.readSync(this.resource, buffer, offset, length, position);
+    }
+    return this.resource.read(buffer, offset, length, position);
+  }
+  *write(buffer, offset, length, position) {
+    let written;
+    if (typeof this.resource === "number") {
+      written = this.io.syncFs.writeSync(this.resource, buffer, offset, length, position);
+    } else {
+      const completed = yield* wait(this.resource.write(buffer, offset, length, position));
+      if (completed.bytesWritten === 0)
+        throw new Error("Copy fallback write made no progress");
+      written = completed.bytesWritten;
+    }
+    if (written === 0)
+      throw new Error("Copy fallback write made no progress");
+    if (!Number.isSafeInteger(written) || written < 0 || written > length) {
+      throw new Error("Invalid copy fallback write byte count");
+    }
+    return written;
+  }
+  *truncate(length) {
+    if (typeof this.resource === "number")
+      this.io.syncFs.ftruncateSync(this.resource, length);
+    else
+      yield* wait(this.resource.truncate(length));
+  }
+}
+var init_atomic_io = __esm(() => {
+  init_bounded_read();
+  init_recursive_mkdir_path();
+  init_strict_file_identity();
+  init_timing();
+  init_exclusive_create();
+  init_path();
+});
+
+// node_modules/@openclaw/fs-safe/dist/suppressed-error.js
+function createSuppressedError(error, suppressed, message) {
+  const constructor = globalThis.SuppressedError;
+  if (constructor) {
+    return new constructor(error, suppressed, message);
+  }
+  const combined = new Error(message, {
+    cause: error instanceof Error ? error : undefined
+  });
+  combined.name = "SuppressedError";
+  Object.defineProperties(combined, {
+    error: { configurable: true, value: error },
+    suppressed: { configurable: true, value: suppressed }
+  });
+  return combined;
+}
+
+// node_modules/@openclaw/fs-safe/dist/remove-path.js
+import fsSync3 from "node:fs";
+import fs10 from "node:fs/promises";
+import path11 from "node:path";
+function rmOptions(options) {
+  return {
+    ...options.recursive !== undefined ? { recursive: options.recursive } : {},
+    ...options.force !== undefined ? { force: options.force } : {}
+  };
+}
+function* removeWindowsTree(io, target, options) {
+  target = directoryEntryPath(target);
+  assertNoWindowsPathAlias(target, "filesystem");
+  const parent = path11.dirname(target);
+  const parentStat = inspectFileIdentitySync(() => fsSync3.lstatSync(parent, { bigint: true }));
+  let expected;
+  let parentGuard;
+  if (parentStat.isSymbolicLink()) {
+    try {
+      expected = inspectFileIdentitySync(() => fsSync3.lstatSync(target, { bigint: true }));
+    } catch (error) {
+      if (options.force && error?.code === "ENOENT")
+        return;
+      throw error;
+    }
+    parentGuard = captureDirectoryGuard(realpathSync.native(parent), "native", { bigint: true });
+    target = path11.join(parentGuard.realPath, path11.basename(target));
+  } else {
+    parentGuard = captureDirectoryGuard(parent, "native", { bigint: true, initial: parentStat });
+  }
+  const guards = [parentGuard];
+  function assertCurrent() {
+    for (const guard of guards) {
+      try {
+        assertDirectoryGuard(guard, "native");
+      } catch (cause) {
+        throw new FsSafeError("path-mismatch", "cleanup ancestor changed", { cause });
+      }
+    }
+  }
+  function inspect(target, expected) {
+    assertCurrent();
+    return inspectFileIdentitySync(() => fsSync3.lstatSync(target, { bigint: true }), expected);
+  }
+  function* visit(target, expected) {
+    assertNoWindowsPathAlias(target, "filesystem");
+    let initial;
+    try {
+      initial = inspect(target, expected);
+    } catch (error) {
+      if (options.force && error?.code === "ENOENT")
+        return;
+      throw error;
+    }
+    if (initial.isDirectory() && !initial.isSymbolicLink()) {
+      const guard = captureDirectoryGuard(target, "native", { bigint: true, initial });
+      const expectedPath = path11.join(guards[guards.length - 1].realPath, path11.basename(target));
+      if (guard.realPath !== expectedPath) {
+        if (path11.win32.relative(expectedPath, guard.realPath) !== "") {
+          throw new FsSafeError("path-mismatch", "cleanup directory resolves through a reparse point");
+        }
+        inspectFileIdentitySync(() => fsSync3.lstatSync(guard.realPath, { bigint: true }), initial);
+      }
+      guards.push(guard);
+      try {
+        assertCurrent();
+        const directory = yield* wait(io.open(target));
+        let failure;
+        try {
+          while (true) {
+            assertCurrent();
+            const entry = yield* wait(io.read(directory));
+            assertCurrent();
+            if (!entry)
+              break;
+            yield* visit(path11.join(target, entry.name));
+          }
+        } catch (error) {
+          failure = { error };
+          throw error;
+        } finally {
+          try {
+            yield* wait(io.close(directory));
+          } catch (error) {
+            if (failure)
+              throw createSuppressedError(error, failure.error, "cleanup and directory close both failed");
+            throw error;
+          }
+        }
+      } finally {
+        guards.pop();
+      }
+    }
+    options.assertBeforeMutation?.();
+    try {
+      inspect(target, initial);
+      yield* wait(initial.isDirectory() && !initial.isSymbolicLink() ? io.rmdir(target) : io.unlink(target));
+    } catch (error) {
+      if (!options.force || error?.code !== "ENOENT")
+        throw error;
+    }
+    assertCurrent();
+  }
+  yield* visit(target, expected);
+}
+async function removePath(target, options = {}) {
+  if (process.platform === "win32" && options.recursive)
+    return runAsync(removeWindowsTree(asyncIo, target, options));
+  options.assertBeforeMutation?.();
+  await fs10.rm(target, rmOptions(options));
+}
+function removePathSync(target, options = {}) {
+  if (process.platform === "win32" && options.recursive)
+    return runSync(removeWindowsTree(syncIo, target, options));
+  options.assertBeforeMutation?.();
+  fsSync3.rmSync(target, rmOptions(options));
+}
+var asyncIo, syncIo;
+var init_remove_path = __esm(() => {
+  init_atomic_io();
+  init_directory_guard();
+  init_directory_entry_path();
+  init_errors();
+  init_strict_file_identity();
+  init_windows_path_alias();
+  init_realpath();
+  asyncIo = {
+    open: (target) => fs10.opendir(target, { bufferSize: 1 }),
+    read: (dir) => dir.read(),
+    close: (dir) => dir.close(),
+    unlink: (target) => fs10.unlink(target),
+    rmdir: (target) => fs10.rmdir(target)
+  };
+  syncIo = {
+    open: (target) => fsSync3.opendirSync(target, { bufferSize: 1 }),
+    read: (dir) => dir.readSync(),
+    close: (dir) => dir.closeSync(),
+    unlink: (target) => fsSync3.unlinkSync(target),
+    rmdir: (target) => fsSync3.rmdirSync(target)
+  };
+});
+
 // node_modules/@openclaw/fs-safe/dist/temp-directory-diagnostics.js
 function tempDirectoryMode(mode) {
   return (typeof mode === "bigint" ? mode & 4095n : mode & 4095).toString(8).padStart(4, "0");
@@ -1594,7 +2562,7 @@ function isNativeStatIdentity(value) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/native-policy-directory-observation.js
-import path13 from "node:path";
+import path14 from "node:path";
 function nativePolicyDirectoryObserver(binding, fd, pathname) {
   if (!binding || process.platform === "win32" || process.versions.bun)
     return;
@@ -1624,7 +2592,7 @@ function nativePolicyDirectoryObserver(binding, fd, pathname) {
     }
     if (getFsSafeNativeConfig().mode !== mode)
       return;
-    if (!observed || !isNativeStatIdentity(observed.dev) || !isNativeStatIdentity(observed.ino) || typeof observed.mode !== "bigint" || observed.mode < 0n || observed.mode > 0xffffffffn || typeof observed.nlink !== "bigint" || observed.nlink < 0n || observed.nlink > 0xffffffffffffffffn || typeof observed.realPath !== "string" || observed.realPath.includes("\x00") || !path13.isAbsolute(observed.realPath))
+    if (!observed || !isNativeStatIdentity(observed.dev) || !isNativeStatIdentity(observed.ino) || typeof observed.mode !== "bigint" || observed.mode < 0n || observed.mode > 0xffffffffn || typeof observed.nlink !== "bigint" || observed.nlink < 0n || observed.nlink > 0xffffffffffffffffn || typeof observed.realPath !== "string" || observed.realPath.includes("\x00") || !path14.isAbsolute(observed.realPath))
       return;
     if ((observed.mode & 61440n) !== 16384n || observed.nlink === 0n || observed.realPath !== pathname) {
       throw new NativePolicyDirectoryMismatch;
@@ -1655,8 +2623,8 @@ var init_native_policy_directory_observation = __esm(() => {
 });
 
 // node_modules/@openclaw/fs-safe/dist/directory-mode-node.js
-import fsSync4, { constants } from "node:fs";
-import fs12 from "node:fs/promises";
+import fsSync5, { constants } from "node:fs";
+import fs13 from "node:fs/promises";
 function assertOwnedDirectory(expected, actual) {
   if (actual.isSymbolicLink() || !actual.isDirectory()) {
     throw new FsSafeError("not-file", "directory mode target must be a real directory");
@@ -1668,10 +2636,10 @@ function assertOwnedDirectory(expected, actual) {
 function finalizeCreatedDirectoryModeSync(child, mode) {
   if (mode === undefined || !child.created || process.platform === "win32")
     return;
-  const expected = inspectFileIdentitySync(() => fsSync4.fstatSync(child.fd, { bigint: true }));
+  const expected = inspectFileIdentitySync(() => fsSync5.fstatSync(child.fd, { bigint: true }));
   assertOwnedDirectory(expected, expected);
-  fsSync4.fchmodSync(child.fd, mode & 4095);
-  const finalized = inspectFileIdentitySync(() => fsSync4.fstatSync(child.fd, { bigint: true }), expected);
+  fsSync5.fchmodSync(child.fd, mode & 4095);
+  const finalized = inspectFileIdentitySync(() => fsSync5.fstatSync(child.fd, { bigint: true }), expected);
   assertOwnedDirectory(expected, finalized);
   if ((finalized.mode & 4095n) !== BigInt(mode & 4095)) {
     throw new FsSafeError("path-mismatch", "created directory mode could not be finalized");
@@ -1761,7 +2729,7 @@ function nodeDirectorySearchOnlyFlags() {
     return;
   if (process.platform === "darwin")
     return { flags: 1073741824, proc: false };
-  if (process.platform === "linux")
+  if (process.platform === "linux" || process.platform === "android")
     return { flags: 2097152, proc: true };
   return;
 }
@@ -1794,20 +2762,20 @@ async function pinNodeDirectoryForMode(dirPath, options = {}) {
   }
   const flags = constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
   let proc = false;
-  const handle = await fs12.open(dirPath, constants.O_RDONLY | flags).catch(async (error) => {
+  const handle = await fs13.open(dirPath, constants.O_RDONLY | flags).catch(async (error) => {
     if (error.code !== "EACCES")
       throw error;
     const route = nodeDirectorySearchOnlyFlags();
     if (!route)
       throw error;
     proc = route.proc;
-    return await fs12.open(dirPath, route.flags | flags);
+    return await fs13.open(dirPath, route.flags | flags);
   });
   let observer;
   try {
     observer = options.canonicalPath === dirPath && ownerUid === undefined ? nativePolicyDirectoryObserver(getNativeBinding(), handle.fd, dirPath) : undefined;
     const inspect = async () => {
-      const opened = await inspectFileIdentity(() => fsSync4.fstatSync(handle.fd, { bigint: true }), expected);
+      const opened = await inspectFileIdentity(() => fsSync5.fstatSync(handle.fd, { bigint: true }), expected);
       assertOwnedDirectory(expected, opened);
       assertOwner(opened);
       await inspectDirectoryIdentity(dirPath, expected);
@@ -1815,12 +2783,12 @@ async function pinNodeDirectoryForMode(dirPath, options = {}) {
     };
     const procPath = `/proc/self/fd/${handle.fd}`;
     const assertProcAuthority = async () => {
-      const namespace = await fs12.statfs("/proc/self/fd", { bigint: true });
+      const namespace = await fs13.statfs("/proc/self/fd", { bigint: true });
       if (namespace.type !== 0x9fa0n) {
         throw new FsSafeError("path-mismatch", "directory mode requires a trusted procfs fd namespace");
       }
-      const opened = await inspectFileIdentity(() => fsSync4.fstatSync(handle.fd, { bigint: true }), expected);
-      const followed = await inspectFileIdentity(() => fsSync4.statSync(procPath, { bigint: true }), expected);
+      const opened = await inspectFileIdentity(() => fsSync5.fstatSync(handle.fd, { bigint: true }), expected);
+      const followed = await inspectFileIdentity(() => fsSync5.statSync(procPath, { bigint: true }), expected);
       assertOwnedDirectory(opened, followed);
       assertOwner(opened);
       assertOwner(followed);
@@ -1841,7 +2809,7 @@ async function pinNodeDirectoryForMode(dirPath, options = {}) {
       verifyChmod: proc ? assertProcAuthority : undefined,
       async chmod(mode) {
         if (proc) {
-          await fs12.chmod(procPath, mode);
+          await fs13.chmod(procPath, mode);
         } else {
           await handle.chmod(mode);
         }
@@ -1888,7 +2856,7 @@ function pinNodeDirectoryForModeSync(dirPath, options = {}) {
   let fd;
   let proc = false;
   try {
-    fd = fsSync4.openSync(dirPath, constants.O_RDONLY | flags);
+    fd = fsSync5.openSync(dirPath, constants.O_RDONLY | flags);
   } catch (error) {
     if (error.code !== "EACCES")
       throw error;
@@ -1896,13 +2864,13 @@ function pinNodeDirectoryForModeSync(dirPath, options = {}) {
     if (!route)
       throw error;
     proc = route.proc;
-    fd = fsSync4.openSync(dirPath, route.flags | flags);
+    fd = fsSync5.openSync(dirPath, route.flags | flags);
   }
   let closed = false;
   const inspect = () => {
     if (closed)
       throw new FsSafeError("path-mismatch", "directory mode descriptor is closed");
-    const stat = inspectFileIdentitySync(() => fsSync4.fstatSync(fd, { bigint: true }), expected);
+    const stat = inspectFileIdentitySync(() => fsSync5.fstatSync(fd, { bigint: true }), expected);
     assertOwnedDirectory(expected, stat);
     assertOwner(stat);
     inspectDirectoryIdentitySync(dirPath, expected);
@@ -1910,11 +2878,11 @@ function pinNodeDirectoryForModeSync(dirPath, options = {}) {
   };
   const procPath = `/proc/self/fd/${fd}`;
   const assertProcAuthority = () => {
-    if (fsSync4.statfsSync("/proc/self/fd", { bigint: true }).type !== 0x9fa0n) {
+    if (fsSync5.statfsSync("/proc/self/fd", { bigint: true }).type !== 0x9fa0n) {
       throw new FsSafeError("path-mismatch", "directory mode requires a trusted procfs fd namespace");
     }
-    const opened = inspectFileIdentitySync(() => fsSync4.fstatSync(fd, { bigint: true }), expected);
-    const followed = inspectFileIdentitySync(() => fsSync4.statSync(procPath, { bigint: true }), expected);
+    const opened = inspectFileIdentitySync(() => fsSync5.fstatSync(fd, { bigint: true }), expected);
+    const followed = inspectFileIdentitySync(() => fsSync5.statSync(procPath, { bigint: true }), expected);
     assertOwnedDirectory(opened, followed);
     assertOwner(opened);
     assertOwner(followed);
@@ -1933,9 +2901,9 @@ function pinNodeDirectoryForModeSync(dirPath, options = {}) {
           check?.();
           inspect();
           if (proc)
-            fsSync4.chmodSync(procPath, mode);
+            fsSync5.chmodSync(procPath, mode);
           else
-            fsSync4.fchmodSync(fd, mode);
+            fsSync5.fchmodSync(fd, mode);
           if (proc)
             assertProcAuthority();
         }
@@ -1949,12 +2917,12 @@ function pinNodeDirectoryForModeSync(dirPath, options = {}) {
         if (closed)
           return;
         closed = true;
-        fsSync4.closeSync(fd);
+        fsSync5.closeSync(fd);
       }
     };
   } catch (error) {
     try {
-      fsSync4.closeSync(fd);
+      fsSync5.closeSync(fd);
     } catch {}
     throw error;
   }
@@ -1969,17 +2937,17 @@ var init_directory_mode_node = __esm(() => {
 });
 
 // node_modules/@openclaw/fs-safe/dist/temp-workspace-ownership.js
-import fs13 from "node:fs";
+import fs14 from "node:fs";
 function overflowId(kind) {
   try {
-    const value = Number(fs13.readFileSync(`/proc/sys/kernel/overflow${kind}`, "utf8").trim());
+    const value = Number(fs14.readFileSync(`/proc/sys/kernel/overflow${kind}`, "utf8").trim());
     if (Number.isSafeInteger(value) && value >= 0 && value < 4294967295)
       return value;
   } catch {}
   return 65534;
 }
 function unmappedId(kind) {
-  const mappings = fs13.readFileSync(`/proc/self/${kind}_map`, "utf8").trim().split(`
+  const mappings = fs14.readFileSync(`/proc/self/${kind}_map`, "utf8").trim().split(`
 `).map((line) => line.trim().split(/\s+/).map(Number));
   if (!mappings.every((row) => row.length === 3 && row.every((id) => Number.isSafeInteger(id) && id >= 0 && id <= 4294967295) && row[2] > 0))
     return null;
@@ -2045,7 +3013,7 @@ __export(exports_temp_workspace_child_admission, {
   validateAdmittedTempWorkspaceChild: () => validateAdmittedTempWorkspaceChild,
   validateInitialTempWorkspaceChild: () => validateInitialTempWorkspaceChild
 });
-import fsSync5 from "node:fs";
+import fsSync6 from "node:fs";
 function projectTempWorkspaceNumericIdentity(identity) {
   const dev = Number(identity.dev);
   const ino = Number(identity.ino);
@@ -2062,9 +3030,9 @@ function inspectNumericIdentity(current, expected) {
 }
 function inspectTempWorkspaceDescriptorIdentitySync(fd, expected, numeric) {
   if (TEMP_WORKSPACE_NUMERIC_IDENTITY_REPLAY && numeric) {
-    return inspectNumericIdentity(fsSync5.fstatSync(fd), numeric);
+    return inspectNumericIdentity(fsSync6.fstatSync(fd), numeric);
   }
-  return inspectFileIdentitySync(() => fsSync5.fstatSync(fd, { bigint: true }), expected);
+  return inspectFileIdentitySync(() => fsSync6.fstatSync(fd, { bigint: true }), expected);
 }
 function inspectTempWorkspaceDirectoryIdentitySync(dir, expected, numeric) {
   if (TEMP_WORKSPACE_NUMERIC_IDENTITY_REPLAY && numeric) {
@@ -2167,7 +3135,7 @@ var init_temp_workspace_child_admission = __esm(() => {
   init_errors();
   init_strict_file_identity();
   init_temp_workspace_ownership();
-  TEMP_WORKSPACE_NUMERIC_IDENTITY_REPLAY = process.platform === "linux" || process.platform === "darwin";
+  TEMP_WORKSPACE_NUMERIC_IDENTITY_REPLAY = process.platform === "linux" || process.platform === "android" || process.platform === "darwin";
   WINDOWS = process.platform === "win32";
 });
 
@@ -2177,8 +3145,8 @@ __export(exports_temp_workspace_descriptor, {
   TempWorkspaceRetainedChild: () => TempWorkspaceRetainedChild,
   openTempWorkspaceCleanupParent: () => openTempWorkspaceCleanupParent
 });
-import fsSync6 from "node:fs";
-import fs14 from "node:fs/promises";
+import fsSync7 from "node:fs";
+import fs15 from "node:fs/promises";
 function assertRetainedChildDirectory(stat) {
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new FsSafeError("not-file", "temp workspace child must be a real directory");
@@ -2186,7 +3154,7 @@ function assertRetainedChildDirectory(stat) {
 }
 function closeAfterAdmissionFailure(fd, error, message) {
   try {
-    fsSync6.closeSync(fd);
+    fsSync7.closeSync(fd);
   } catch (closeError) {
     throw new AggregateError([error, closeError], message);
   }
@@ -2195,8 +3163,8 @@ function closeAfterAdmissionFailure(fd, error, message) {
 function openReadableDirectory(pathname) {
   assertNoWindowsPathAlias(pathname, "filesystem");
   const operationPath = pathForWindowsFilesystem(pathname);
-  const flags = fsSync6.constants.O_DIRECTORY | fsSync6.constants.O_NOFOLLOW | fsSync6.constants.O_NONBLOCK;
-  return fsSync6.openSync(operationPath, fsSync6.constants.O_RDONLY | flags);
+  const flags = fsSync7.constants.O_DIRECTORY | fsSync7.constants.O_NOFOLLOW | fsSync7.constants.O_NONBLOCK;
+  return fsSync7.openSync(operationPath, fsSync7.constants.O_RDONLY | flags);
 }
 function openRetainedDirectory(pathname) {
   try {
@@ -2207,9 +3175,9 @@ function openRetainedDirectory(pathname) {
     const route = nodeDirectorySearchOnlyFlags();
     if (!route)
       throw error;
-    const flags = fsSync6.constants.O_DIRECTORY | fsSync6.constants.O_NOFOLLOW | fsSync6.constants.O_NONBLOCK;
+    const flags = fsSync7.constants.O_DIRECTORY | fsSync7.constants.O_NOFOLLOW | fsSync7.constants.O_NONBLOCK;
     return {
-      fd: fsSync6.openSync(pathname, route.flags | flags),
+      fd: fsSync7.openSync(pathname, route.flags | flags),
       access: "search",
       proc: route.proc
     };
@@ -2217,7 +3185,7 @@ function openRetainedDirectory(pathname) {
 }
 function chmodDescriptor(fd, mode) {
   return new Promise((resolve, reject) => {
-    fsSync6.fchmod(fd, mode, (error) => {
+    fsSync7.fchmod(fd, mode, (error) => {
       if (error)
         reject(error);
       else
@@ -2293,12 +3261,12 @@ class TempWorkspaceRetainedChild {
     return TempWorkspaceRetainedChild.#adoptCreated(dir, {
       fd,
       access: searchOnly ? "search" : "read",
-      proc: searchOnly && process.platform === "linux"
+      proc: searchOnly && (process.platform === "linux" || process.platform === "android")
     });
   }
   static #adoptCreated(dir, descriptor) {
     try {
-      const stat = fsSync6.fstatSync(descriptor.fd, { bigint: true });
+      const stat = fsSync7.fstatSync(descriptor.fd, { bigint: true });
       Object.freeze(stat);
       return {
         retained: new TempWorkspaceRetainedChild(dir, stat, descriptor, stat),
@@ -2346,12 +3314,12 @@ class TempWorkspaceRetainedChild {
     assertTempWorkspaceChildState(named, ownerUid, this.#dir);
     return descriptor;
   }
-  async#assertProcAuthority(fd, ownerUid) {
-    const filesystem = await fs14.statfs("/proc/self/fd", { bigint: true });
+  async #assertProcAuthority(fd, ownerUid) {
+    const filesystem = await fs15.statfs("/proc/self/fd", { bigint: true });
     this.#assertProcDescriptorAuthority(fd, ownerUid, filesystem.type);
   }
   #assertProcAuthoritySync(fd, ownerUid) {
-    const filesystem = fsSync6.statfsSync("/proc/self/fd", { bigint: true });
+    const filesystem = fsSync7.statfsSync("/proc/self/fd", { bigint: true });
     this.#assertProcDescriptorAuthority(fd, ownerUid, filesystem.type);
   }
   #assertProcDescriptorAuthority(fd, ownerUid, filesystemType) {
@@ -2359,8 +3327,8 @@ class TempWorkspaceRetainedChild {
       throw new FsSafeError("path-mismatch", "directory mode requires a trusted procfs fd namespace");
     }
     const procPath = `/proc/self/fd/${fd}`;
-    const opened = inspectFileIdentitySync(() => fsSync6.fstatSync(fd, { bigint: true }), this.#identity);
-    const followed = inspectFileIdentitySync(() => fsSync6.statSync(procPath, { bigint: true }), this.#identity);
+    const opened = inspectFileIdentitySync(() => fsSync7.fstatSync(fd, { bigint: true }), this.#identity);
+    const followed = inspectFileIdentitySync(() => fsSync7.statSync(procPath, { bigint: true }), this.#identity);
     assertOwnedDirectory(opened, followed);
     assertTempWorkspaceChildState(opened, ownerUid, this.#dir);
     assertTempWorkspaceChildState(followed, ownerUid, this.#dir);
@@ -2384,7 +3352,7 @@ class TempWorkspaceRetainedChild {
         assertParent();
         if (childHasRequestedMode(current, mode))
           return;
-        await fs14.chmod(`/proc/self/fd/${fd}`, mode & 4095);
+        await fs15.chmod(`/proc/self/fd/${fd}`, mode & 4095);
         await this.#assertProcAuthority(fd, ownerUid);
       } else {
         await chmodDescriptor(fd, mode & 4095);
@@ -2405,10 +3373,10 @@ class TempWorkspaceRetainedChild {
         return;
       if (this.#proc) {
         this.#assertProcAuthoritySync(fd, ownerUid);
-        fsSync6.chmodSync(`/proc/self/fd/${fd}`, mode & 4095);
+        fsSync7.chmodSync(`/proc/self/fd/${fd}`, mode & 4095);
         this.#assertProcAuthoritySync(fd, ownerUid);
       } else {
-        fsSync6.fchmodSync(fd, mode & 4095);
+        fsSync7.fchmodSync(fd, mode & 4095);
       }
     } finally {
       this.#modeLease = false;
@@ -2441,7 +3409,7 @@ class TempWorkspaceRetainedChild {
     const previous = this.#fd;
     this.#fd = undefined;
     try {
-      fsSync6.closeSync(previous);
+      fsSync7.closeSync(previous);
     } catch (error) {
       closeAfterAdmissionFailure(fd, error, "temp workspace child descriptor replacement close failed");
     }
@@ -2462,7 +3430,7 @@ class TempWorkspaceRetainedChild {
       closeAfterAdmissionFailure(fd, new FsSafeError("helper-unavailable", "temp workspace cleanup requires a readable child descriptor"), "temp workspace child descriptor rejection and close failed");
     }
     if (!retainDescriptor) {
-      fsSync6.closeSync(fd);
+      fsSync7.closeSync(fd);
       return { dir: this.#dir, identity: this.#identity, directory: undefined, creationActivity: this.#creationActivity };
     }
     return { dir: this.#dir, identity: this.#identity, directory: { fd }, creationActivity: this.#creationActivity };
@@ -2474,7 +3442,7 @@ class TempWorkspaceRetainedChild {
       return;
     const fd = this.#fd;
     this.#fd = undefined;
-    fsSync6.closeSync(fd);
+    fsSync7.closeSync(fd);
   }
 }
 var init_temp_workspace_descriptor = __esm(() => {
@@ -2486,7 +3454,7 @@ var init_temp_workspace_descriptor = __esm(() => {
 });
 
 // node_modules/@openclaw/fs-safe/dist/native-noreplace.js
-import fs15 from "node:fs";
+import fs16 from "node:fs";
 function unavailable(operation, detail, cause) {
   const error = new FsSafeError("helper-unavailable", `native no-replace ${operation} is unsupported on this filesystem (${detail})`, { cause, details: { capability: "rename-noreplace" } });
   capabilityErrors.set(error, detail);
@@ -2508,7 +3476,7 @@ function rememberNoReplaceUnavailable(binding, parentFd, error) {
   const detail = capabilityErrors.get(error);
   if (!detail)
     return;
-  const device = fs15.fstatSync(parentFd, { bigint: true }).dev;
+  const device = fs16.fstatSync(parentFd, { bigint: true }).dev;
   let devices = unsupported.get(binding);
   if (!devices)
     unsupported.set(binding, devices = new Map);
@@ -2519,7 +3487,7 @@ function rememberNoReplaceUnavailable(binding, parentFd, error) {
 function cachedNoReplaceUnavailable(binding, parentFd, operation = "publication") {
   if (!unsupported.has(binding))
     return;
-  return cachedNoReplaceDevice(binding, fs15.fstatSync(parentFd, { bigint: true }).dev, operation);
+  return cachedNoReplaceDevice(binding, fs16.fstatSync(parentFd, { bigint: true }).dev, operation);
 }
 function cachedNoReplaceDevice(binding, device, operation) {
   const devices = unsupported.get(binding);
@@ -2543,9 +3511,9 @@ __export(exports_temp_workspace_owner, {
   throwTempWorkspaceCreationFailure: () => throwTempWorkspaceCreationFailure
 });
 import { randomUUID } from "node:crypto";
-import fsSync7 from "node:fs";
-import fs16 from "node:fs/promises";
-import path14 from "node:path";
+import fsSync8 from "node:fs";
+import fs17 from "node:fs/promises";
+import path15 from "node:path";
 function isNativeCleanupBinding(binding) {
   return typeof binding?.renameNoReplace === "function" && typeof binding.removeOwnedTree === "function" && typeof binding.removeOwnedTreeSync === "function" && typeof binding.ownedTreeRemovalAvailable === "function";
 }
@@ -2595,7 +3563,7 @@ class TempWorkspaceCleanupCapability {
         probeReady = true;
       } catch (error) {
         try {
-          fsSync7.closeSync(parent.fd);
+          fsSync8.closeSync(parent.fd);
         } catch (closeError) {
           throw new AggregateError([error, closeError], "temp workspace cleanup parent probe admission and close failed");
         }
@@ -2667,7 +3635,7 @@ class TempWorkspaceCleanupCapability {
       return;
     this.#phase = "closed";
     if (this.parent)
-      fsSync7.closeSync(this.parent.fd);
+      fsSync8.closeSync(this.parent.fd);
   }
 }
 function throwTempWorkspaceCreationFailure(error, retainedChild, capability, owner, label = "temp workspace") {
@@ -2727,7 +3695,7 @@ class TempWorkspaceCleanupOwner {
     const errors = [];
     if (this.#directory) {
       try {
-        fsSync7.closeSync(this.#directory.fd);
+        fsSync8.closeSync(this.#directory.fd);
       } catch (error) {
         errors.push(error);
       }
@@ -2754,7 +3722,7 @@ class TempWorkspaceCleanupOwner {
   }
   #fallbackResult() {
     try {
-      const current = fsSync7.lstatSync(this.#dir, { bigint: true });
+      const current = fsSync8.lstatSync(this.#dir, { bigint: true });
       return current.isDirectory() && !current.isSymbolicLink() && sameFileIdentityForCleanup(current, this.#identity) ? "indeterminate" : "identity-mismatch";
     } catch (error) {
       return error.code === "ENOENT" ? "missing" : "indeterminate";
@@ -2768,7 +3736,7 @@ class TempWorkspaceCleanupOwner {
       this.#capability.assertCurrent();
       let current;
       try {
-        current = fsSync7.lstatSync(this.#dir, { bigint: true });
+        current = fsSync8.lstatSync(this.#dir, { bigint: true });
       } catch (error) {
         this.#capability.assertCurrent();
         return error.code === "ENOENT" ? "missing" : "indeterminate";
@@ -2778,7 +3746,7 @@ class TempWorkspaceCleanupOwner {
         return "identity-mismatch";
       }
       const name = `.fs-safe-workspace-cleanup-${randomUUID()}`;
-      const quarantinePath = path14.join(parent.receipt.path, name);
+      const quarantinePath = path15.join(parent.receipt.path, name);
       let nativeRemoval = this.#capability.canRemoveOwnedTree && this.#directory !== undefined;
       if (nativeRemoval) {
         const binding = this.#capability.binding;
@@ -2786,7 +3754,7 @@ class TempWorkspaceCleanupOwner {
           const cached = cachedNoReplaceUnavailable(binding, parent.fd, "workspace quarantine");
           if (cached)
             throw cached;
-          binding.renameNoReplace(parent.fd, path14.basename(this.#dir), parent.fd, name);
+          binding.renameNoReplace(parent.fd, path15.basename(this.#dir), parent.fd, name);
         } catch (error) {
           const unavailable = error instanceof FsSafeError && error.code === "helper-unavailable" ? error : noReplaceUnavailable(error, "workspace quarantine", true);
           if (!unavailable)
@@ -2799,10 +3767,10 @@ class TempWorkspaceCleanupOwner {
       }
       if (!nativeRemoval) {
         this.#capability.assertCurrent();
-        fsSync7.renameSync(this.#dir, quarantinePath);
+        fsSync8.renameSync(this.#dir, quarantinePath);
       }
       this.#capability.assertCurrent();
-      const quarantined = fsSync7.lstatSync(quarantinePath, { bigint: true });
+      const quarantined = fsSync8.lstatSync(quarantinePath, { bigint: true });
       this.#capability.assertCurrent();
       if (!quarantined.isDirectory() || quarantined.isSymbolicLink() || !sameFileIdentityForCleanup(quarantined, this.#identity)) {
         return "indeterminate";
@@ -2816,7 +3784,7 @@ class TempWorkspaceCleanupOwner {
     }
   }
   #assertQuarantine(quarantine) {
-    const current = fsSync7.lstatSync(quarantine.path, { bigint: true });
+    const current = fsSync8.lstatSync(quarantine.path, { bigint: true });
     if (!current.isDirectory() || current.isSymbolicLink() || !sameFileIdentityForCleanup(current, this.#identity)) {
       throw new FsSafeError("path-mismatch", "temp workspace quarantine changed");
     }
@@ -2842,41 +3810,54 @@ class TempWorkspaceCleanupOwner {
       return;
     return this.#mapRemoval(result);
   }
-  async#remove(quarantine) {
+  *#remove(quarantine, asynchronous) {
     if (quarantine.nativeRemoval) {
-      const beforeNativeRemoval = getFsSafeTestHooks()?.beforeTempWorkspaceNativeRemoval;
-      if (beforeNativeRemoval)
-        await beforeNativeRemoval(quarantine.path);
+      if (asynchronous) {
+        const before = getFsSafeTestHooks()?.beforeTempWorkspaceNativeRemoval;
+        if (before)
+          yield* wait(before(quarantine.path));
+      } else {
+        getFsSafeTestHooks()?.beforeTempWorkspaceNativeRemovalSync?.(quarantine.path);
+      }
       const emptyResult = this.#tryRemoveEmptyNative(quarantine);
       if (emptyResult !== undefined)
         return emptyResult;
-      return this.#mapRemoval(await this.#capability.binding.removeOwnedTree(this.#capability.parent.fd, quarantine.name, this.#directory.fd));
+      const binding = this.#capability.binding;
+      const parentFd = this.#capability.parent.fd;
+      const directoryFd = this.#directory.fd;
+      return this.#mapRemoval(asynchronous ? yield* wait(binding.removeOwnedTree(parentFd, quarantine.name, directoryFd)) : binding.removeOwnedTreeSync(parentFd, quarantine.name, directoryFd));
     }
     try {
       this.#assertQuarantine(quarantine);
     } catch {
       return "indeterminate";
     }
-    const tryEmpty = quarantine.tryEmpty && process.platform !== "win32";
-    try {
-      if (tryEmpty)
-        await fs16.rmdir(quarantine.path);
-      else
-        await fs16.rm(quarantine.path, { recursive: true, force: true });
-    } catch (error) {
-      if (!tryEmpty)
-        throw error;
-      const code = error?.code;
-      if (code !== "ENOENT") {
-        if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "EPERM")
-          throw error;
-        try {
-          this.#assertQuarantine(quarantine);
-        } catch {
-          return "indeterminate";
+    let recursive = !quarantine.tryEmpty || process.platform === "win32";
+    if (!recursive) {
+      try {
+        if (asynchronous)
+          yield* wait(fs17.rmdir(quarantine.path));
+        else
+          fsSync8.rmdirSync(quarantine.path);
+      } catch (error) {
+        const code = error?.code;
+        if (code !== "ENOENT") {
+          if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "EPERM")
+            throw error;
+          try {
+            this.#assertQuarantine(quarantine);
+          } catch {
+            return "indeterminate";
+          }
+          recursive = true;
         }
-        await fs16.rm(quarantine.path, { recursive: true, force: true });
       }
+    }
+    if (recursive) {
+      if (asynchronous)
+        yield* wait(removePath(quarantine.path, { recursive: true, force: true }));
+      else
+        removePathSync(quarantine.path, { recursive: true, force: true });
     }
     try {
       this.#capability.assertCurrent();
@@ -2885,52 +3866,11 @@ class TempWorkspaceCleanupOwner {
       return "indeterminate";
     }
   }
-  #removeSync(quarantine) {
-    if (quarantine.nativeRemoval) {
-      getFsSafeTestHooks()?.beforeTempWorkspaceNativeRemovalSync?.(quarantine.path);
-      const emptyResult = this.#tryRemoveEmptyNative(quarantine);
-      if (emptyResult !== undefined)
-        return emptyResult;
-      return this.#mapRemoval(this.#capability.binding.removeOwnedTreeSync(this.#capability.parent.fd, quarantine.name, this.#directory.fd));
-    }
-    try {
-      this.#assertQuarantine(quarantine);
-    } catch {
-      return "indeterminate";
-    }
-    const tryEmpty = quarantine.tryEmpty && process.platform !== "win32";
-    try {
-      if (tryEmpty)
-        fsSync7.rmdirSync(quarantine.path);
-      else
-        fsSync7.rmSync(quarantine.path, { recursive: true, force: true });
-    } catch (error) {
-      if (!tryEmpty)
-        throw error;
-      const code = error?.code;
-      if (code !== "ENOENT") {
-        if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "EPERM")
-          throw error;
-        try {
-          this.#assertQuarantine(quarantine);
-        } catch {
-          return "indeterminate";
-        }
-        fsSync7.rmSync(quarantine.path, { recursive: true, force: true });
-      }
-    }
-    try {
-      this.#capability.assertCurrent();
-      return "removed";
-    } catch {
-      return "indeterminate";
-    }
-  }
-  async#run() {
+  async #run() {
     let result = "indeterminate";
     try {
       const prepared = this.#prepare();
-      result = typeof prepared === "string" ? prepared : await this.#remove(prepared);
+      result = typeof prepared === "string" ? prepared : await runAsync(this.#remove(prepared, true));
       return this.#finish(result);
     } finally {
       if (!this.#closed)
@@ -2957,7 +3897,7 @@ class TempWorkspaceCleanupOwner {
     let result = "indeterminate";
     try {
       const prepared = this.#prepare();
-      result = typeof prepared === "string" ? prepared : this.#removeSync(prepared);
+      result = typeof prepared === "string" ? prepared : runSync(this.#remove(prepared, false));
       return this.#finish(result);
     } finally {
       if (!this.#closed)
@@ -2966,6 +3906,8 @@ class TempWorkspaceCleanupOwner {
   }
 }
 var init_temp_workspace_owner = __esm(() => {
+  init_atomic_io();
+  init_remove_path();
   init_errors();
   init_windows_path_alias();
   init_file_identity();
@@ -2981,8 +3923,8 @@ var exports_temp_workspace_admission = {};
 __export(exports_temp_workspace_admission, {
   admitExistingTempWorkspaceRoot: () => admitExistingTempWorkspaceRoot
 });
-import fsSync8 from "node:fs";
-import path15 from "node:path";
+import fsSync9 from "node:fs";
+import path16 from "node:path";
 function effectiveOwner() {
   if (WINDOWS2)
     return;
@@ -3082,9 +4024,9 @@ function assertChain(chain, uid) {
 }
 function canonicalAncestry(root) {
   const ancestry = [];
-  for (let current = root;; current = path15.dirname(current)) {
+  for (let current = root;; current = path16.dirname(current)) {
     ancestry.push(current);
-    if (path15.dirname(current) === current)
+    if (path16.dirname(current) === current)
       break;
   }
   return ancestry.reverse();
@@ -3101,20 +4043,20 @@ function associateTempWorkspaceRoot(entry, ownerUid, descriptorFd) {
   assertTrustedTempWorkspaceDirectory(stat, ownerUid, entry.privateDirectory, entry.dir, entry.allowWritableAncestor);
 }
 function discoverMissingTempWorkspaceAncestor(ancestor, missing, missingError) {
-  const initialParent = path15.dirname(ancestor);
+  const initialParent = path16.dirname(ancestor);
   if (initialParent === ancestor)
     throw missingError;
-  missing.push(path15.basename(ancestor));
+  missing.push(path16.basename(ancestor));
   ancestor = initialParent;
   for (;; ) {
     try {
-      const parent = path15.dirname(ancestor);
+      const parent = path16.dirname(ancestor);
       const allowMissing = parent !== ancestor;
       assertNoWindowsPathAlias(ancestor, "filesystem");
       const operationPath = pathForWindowsFilesystem(ancestor);
-      const stat = allowMissing ? fsSync8.lstatSync(operationPath, { bigint: true, throwIfNoEntry: false }) : fsSync8.lstatSync(operationPath, { bigint: true });
+      const stat = allowMissing ? fsSync9.lstatSync(operationPath, { bigint: true, throwIfNoEntry: false }) : fsSync9.lstatSync(operationPath, { bigint: true });
       if (allowMissing && stat === undefined) {
-        missing.push(path15.basename(ancestor));
+        missing.push(path16.basename(ancestor));
         ancestor = parent;
         continue;
       }
@@ -3122,10 +4064,10 @@ function discoverMissingTempWorkspaceAncestor(ancestor, missing, missingError) {
     } catch (error) {
       if (error.code !== "ENOENT")
         throw error;
-      const parent = path15.dirname(ancestor);
+      const parent = path16.dirname(ancestor);
       if (parent === ancestor)
         throw error;
-      missing.push(path15.basename(ancestor));
+      missing.push(path16.basename(ancestor));
       ancestor = parent;
     }
   }
@@ -3137,7 +4079,7 @@ function trustedAncestorPaths(values) {
     throw new TypeError("trustedWritableAncestors must be an array of canonical absolute paths");
   const paths = new Set;
   for (const value of values) {
-    if (typeof value !== "string" || !path15.isAbsolute(value) || path15.normalize(value) !== value || canonicalTempWorkspacePath(value) !== value) {
+    if (typeof value !== "string" || !path16.isAbsolute(value) || path16.normalize(value) !== value || canonicalTempWorkspacePath(value) !== value) {
       throw new TypeError("trustedWritableAncestors must contain canonical absolute paths");
     }
     paths.add(value);
@@ -3153,7 +4095,7 @@ function rootPlan(rootDir, trustedWritableAncestors) {
   const missing = [];
   let initial;
   try {
-    initial = copyExactDirectoryObservation(fsSync8.lstatSync(pathForWindowsFilesystem(ancestor), { bigint: true }));
+    initial = copyExactDirectoryObservation(fsSync9.lstatSync(pathForWindowsFilesystem(ancestor), { bigint: true }));
   } catch (error) {
     if (error.code !== "ENOENT")
       throw error;
@@ -3165,16 +4107,12 @@ function rootPlan(rootDir, trustedWritableAncestors) {
   const existingCanonicalRoot = missing.length === 0 && observedAncestor === ancestor && !initial.symbolicLink && initial.directory && hasCompleteExactIdentity(initial);
   if (existingCanonicalRoot) {
     const discovery = snapshotFromExactObservation(ancestor, ownerUid, ancestor, initial, true);
-    return {
-      admission: canonicalRootAdmission(discovery, ownerUid, trusted),
-      missing,
-      ownerUid
-    };
+    return { admission: canonicalRootAdmission(discovery, ownerUid, trusted) };
   }
   const chain = canonicalAncestry(ancestor).map((dir) => snapshot(dir, ownerUid, dir, missing.length === 0 && dir === ancestor, trusted.has(dir)).entry);
   if (missing.length > 0)
     assertChain(chain, ownerUid);
-  return { chain, missing, ownerUid };
+  return { admission: undefined, chain, missing, ownerUid };
 }
 function rootAdmission(chain, ownerUid) {
   const current = chain[chain.length - 1];
@@ -3260,11 +4198,13 @@ function canonicalRootAdmission(discovery, ownerUid, trusted) {
   };
 }
 function admitExistingTempWorkspaceRoot(rootDir) {
-  const { admission, chain, missing, ownerUid } = rootPlan(rootDir);
-  if (missing.length > 0) {
+  const plan = rootPlan(rootDir);
+  if (plan.admission)
+    return plan.admission;
+  if (plan.missing.length > 0) {
     throw new FsSafeError("helper-unavailable", "temp file cleanup parent is unavailable");
   }
-  return admission ?? rootAdmission(chain, ownerUid);
+  return rootAdmission(plan.chain, plan.ownerUid);
 }
 var WINDOWS2;
 var init_temp_workspace_admission = __esm(() => {
@@ -3279,20 +4219,20 @@ var init_temp_workspace_admission = __esm(() => {
 
 // plugin/src/index.ts
 import { existsSync as existsSync4 } from "node:fs";
-import path77 from "node:path";
+import path79 from "node:path";
 import { fileURLToPath as fileURLToPath5 } from "node:url";
 
 // src/plugin/manager.ts
 import { randomBytes as randomBytes2, randomUUID as randomUUID12 } from "node:crypto";
 import http from "node:http";
-import os8 from "node:os";
-import path76 from "node:path";
+import os9 from "node:os";
+import path78 from "node:path";
 
-// node_modules/acpx/dist/agent-registry-CxpAF3nI.js
+// node_modules/acpx/dist/agent-registry-a37d3da6.js
 import fs from "node:fs";
-import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { execFile, spawn } from "node:child_process";
 function readWindowsEnvValue(env, key) {
   const matchedKey = Object.keys(env).find((entry) => entry.toUpperCase() === key);
   return matchedKey ? env[matchedKey] : undefined;
@@ -3445,6 +4385,23 @@ function buildTerminalShellSpawnCommand(command, platform = process.platform) {
     killProcessGroup: true
   };
 }
+function resolvePreferredExecutable(command, { env, cwd } = {
+  env: { ...process.env },
+  cwd: process.cwd()
+}) {
+  if (process.platform !== "win32") {
+    if (env.PATH === undefined)
+      return;
+    const searchPath = env.PATH.split(":").filter(Boolean).join(":");
+    env.PATH = searchPath || "/usr/bin:/bin";
+    if (!searchPath)
+      return;
+  }
+  return resolveInstalledExecutable(command, {
+    env,
+    cwd
+  });
+}
 function resolveInstalledExecutable(command, { env, cwd } = {
   env: process.env,
   cwd: process.cwd()
@@ -3462,6 +4419,7 @@ function resolveInstalledExecutable(command, { env, cwd } = {
     }
   });
 }
+var launchLocalProcess = (...args) => spawn(...args);
 var PROCESS_HELPER_TIMEOUT_MS = 8000;
 var PROCESS_HELPER_MAX_BUFFER_BYTES = 33554432;
 async function runTimedExecFile(command, args, options = {}) {
@@ -3491,17 +4449,47 @@ async function runTimedExecFile(command, args, options = {}) {
       if (settled)
         return;
       settled = true;
-      const killed = child.kill("SIGKILL");
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      child.unref();
-      reject(Object.assign(/* @__PURE__ */ new Error(`${command} timed out after ${timeoutMs}ms`), {
+      const { killed, errorOptions } = releaseTimedOutChild(child);
+      reject(Object.assign(new Error(`${command} timed out after ${timeoutMs}ms`, errorOptions), {
         code: "ETIMEDOUT",
         killed,
         signal: "SIGKILL"
       }));
     }, timeoutMs);
   });
+}
+function releaseTimedOutChild(child) {
+  let killed = false;
+  const errors = [];
+  const steps = [
+    () => {
+      killed = child.kill("SIGKILL");
+    },
+    () => child.stdout?.destroy(),
+    () => child.stderr?.destroy()
+  ];
+  for (const step of steps)
+    try {
+      step();
+    } catch (error) {
+      errors.push(error);
+    }
+  try {
+    child.unref();
+  } catch (error) {
+    if (!isReleasedChildHandle(error))
+      errors.push(error);
+  }
+  if (errors.length === 0)
+    return { killed };
+  const cause = errors.length === 1 ? errors[0] : new AggregateError(errors, "Timeout cleanup failed");
+  return {
+    killed,
+    errorOptions: { cause }
+  };
+}
+function isReleasedChildHandle(error) {
+  return error instanceof Error && error.name === "BadResource";
 }
 function normalizeAgentCommandInput(value) {
   if (typeof value === "string")
@@ -3680,10 +4668,10 @@ function basenameToken(value) {
   return path.basename(value).toLowerCase().replace(/\.(cmd|exe|bat)$/u, "");
 }
 var ACP_ADAPTER_PACKAGE_RANGES = {
-  pi: "^0.0.33",
-  codex: "^1.1.5",
-  claude: "^0.95.0",
-  mux: "^0.28.0"
+  pi: "^0.0.36",
+  codex: "^2.16.0",
+  claude: "^0.100.0",
+  mux: "^0.32.5"
 };
 var AGENT_DEFINITIONS = {
   pi: {
@@ -3720,7 +4708,11 @@ var AGENT_DEFINITIONS = {
       packageName: "@agentclientprotocol/codex-acp",
       packageRange: ACP_ADAPTER_PACKAGE_RANGES.codex,
       preferredBinName: "codex-acp",
-      legacyFallbackCommands: [`npx -y @agentclientprotocol/codex-acp@${ACP_ADAPTER_PACKAGE_RANGES.codex}`]
+      legacyFallbackCommands: [
+        `npx -y @agentclientprotocol/codex-acp@${ACP_ADAPTER_PACKAGE_RANGES.codex}`,
+        "npx -y @agentclientprotocol/codex-acp@^2.14.1",
+        "npx -y --package=@agentclientprotocol/codex-acp@^2.14.1 -- codex-acp"
+      ]
     },
     packageExecFallback: true
   },
@@ -3873,7 +4865,8 @@ var AGENT_DEFINITIONS = {
       "opencode",
       "acp"
     ],
-    installedArgv: ["opencode", "acp"]
+    installedArgv: ["opencode", "acp"],
+    preferInstalled: true
   },
   pool: {
     name: "Poolside",
@@ -3894,6 +4887,10 @@ var AGENT_DEFINITIONS = {
       "acp",
       "serve"
     ]
+  },
+  vibe: {
+    name: "Mistral Vibe",
+    argv: ["vibe-acp"]
   },
   zeroclaw: {
     name: "ZeroClaw",
@@ -3952,7 +4949,7 @@ function inspectAgent(agentId, override, options = {}) {
   const launch = inspectLaunch(argv, definition.package ? {
     ...definition.package,
     fallbackCommand: definition.argv.join(" ")
-  } : undefined, options);
+  } : undefined, options, definition.preferInstalled);
   return {
     id,
     name: definition.name,
@@ -3972,8 +4969,8 @@ function inspectPrerequisites(launch, requiredCommands, options) {
     requirements: [...launch.kind === "missing" ? launch.requirements : [], ...missingCommands]
   };
 }
-function inspectLaunch(argv, spec, options) {
-  const command = (options.resolveExecutable ?? resolveInstalledExecutable)(argv[0]);
+function inspectLaunch(argv, spec, options, preferInstalled) {
+  const command = (options.resolveExecutable ?? (preferInstalled ? resolvePreferredExecutable : resolveInstalledExecutable))(argv[0]);
   if (command)
     return {
       kind: "installed",
@@ -4149,6 +5146,18 @@ function resolvePackageExecBuiltInAgentLaunch(agentCommand, options = {}) {
 function resolveBuiltInAgentLaunch(agentCommand, options = {}) {
   return resolveInstalledBuiltInAgentLaunch(agentCommand, options) ?? resolvePackageExecBuiltInAgentLaunch(agentCommand, options);
 }
+function resolvePreferredInstalledAgentCommand(configured, resolveExecutable) {
+  const configuredArgv = [configured.command, ...configured.args].join("\x00");
+  const definition = Object.values(AGENT_DEFINITIONS).find((candidate) => candidate.preferInstalled && candidate.argv.join("\x00") === configuredArgv);
+  if (!definition?.installedArgv)
+    return;
+  const [command, ...args] = definition.installedArgv;
+  const executable = resolveExecutable(command);
+  return executable ? {
+    command: executable,
+    args
+  } : undefined;
+}
 function listBuiltInAgents(overrides) {
   return [.../* @__PURE__ */ new Set([...Object.keys(AGENT_REGISTRY), ...Object.keys(overrides ?? {})])];
 }
@@ -4184,11 +5193,13 @@ function normalizeRegistryOverride(value) {
   return value.length > 0 && value[0]?.length ? [...value] : undefined;
 }
 
-// node_modules/acpx/dist/ipc-CyhxsuDZ.js
-import fs71, { statSync } from "node:fs";
-import path70 from "node:path";
+// node_modules/acpx/dist/queue-owner-runtime-516db15c.js
+import fs73, { readFileSync, realpathSync as realpathSync2, statSync } from "node:fs";
+import { fileURLToPath as fileURLToPath4, pathToFileURL } from "node:url";
+import path72 from "node:path";
 import fs$1 from "node:fs/promises";
 import os4 from "node:os";
+import { isDeepStrictEqual } from "node:util";
 // node_modules/@openclaw/fs-safe/dist/exact-identity.js
 init_errors();
 import fs2 from "node:fs";
@@ -4215,160 +5226,23 @@ function numberStats(stat) {
   return result;
 }
 
-// node_modules/@openclaw/fs-safe/dist/bounded-read.js
-import fs3 from "node:fs";
-
-// node_modules/@openclaw/fs-safe/dist/byte-budget.js
-function normalizeMaxBytes(value, options = {}) {
-  const selected = value === undefined ? options.defaultValue : value;
-  if (selected === undefined || selected === Number.POSITIVE_INFINITY)
-    return selected;
-  if (!Number.isSafeInteger(selected) || selected < 0) {
-    throw new RangeError("maxBytes must be a non-negative safe integer or Infinity");
-  }
-  return selected;
-}
-
-// node_modules/@openclaw/fs-safe/dist/bounded-read.js
-init_errors();
-var READ_CHUNK_BYTES = 64 * 1024;
-var MAX_INITIAL_READ_BYTES = 16 * 1024 * 1024;
-function createInitialBuffer(maxBytes, size, allocate = Buffer.allocUnsafe) {
-  return allocate(Math.min(maxBytes, size, MAX_INITIAL_READ_BYTES) + 1);
-}
-function createScratchBuffer(maxBytes, allocate = Buffer.allocUnsafe) {
-  return allocate(Math.min(READ_CHUNK_BYTES, maxBytes + 1));
-}
-function growReadBuffer(buffer, maxBytes, allocate = Buffer.allocUnsafe) {
-  const capacity = Math.min(maxBytes + 1, Math.max(READ_CHUNK_BYTES, buffer.length * 2));
-  const grown = allocate(capacity);
-  buffer.copy(grown);
-  return grown;
-}
-function finishReadBuffer(buffer, total, allocate) {
-  if (total === 0)
-    return Buffer.alloc(0);
-  const result = buffer.subarray(0, total);
-  if (total >= buffer.length / 2)
-    return result;
-  if (!allocate)
-    return Buffer.from(result);
-  const compact = allocate(total);
-  result.copy(compact);
-  return compact;
-}
-function addReadBytes(total, bytesRead, maxBytes, createLimitError) {
-  const next = total + bytesRead;
-  if (next > maxBytes) {
-    if (createLimitError)
-      throw createLimitError();
-    throw new FsSafeError("too-large", `file exceeds limit of ${maxBytes} bytes (got at least ${next})`);
-  }
-  return next;
-}
-async function readBoundedAsync(maxBytes, readChunk, options = {}) {
-  normalizeMaxBytes(maxBytes);
-  let total = 0;
-  const { observeRegularFileSize, createLimitError } = options;
-  const allocate = options.unpooled ? Buffer.allocUnsafeSlow : undefined;
-  const size = options.initialSize ?? await observeRegularFileSize?.();
-  let buffer = size === undefined ? createScratchBuffer(maxBytes, allocate) : createInitialBuffer(maxBytes, size, allocate);
-  if (size !== undefined) {
-    const bytesRead = await readChunk(buffer, buffer.length);
-    if (bytesRead === 0)
-      return finishReadBuffer(buffer, 0, allocate);
-    const currentSize = bytesRead < buffer.length ? await observeRegularFileSize?.() : undefined;
-    total = addReadBytes(total, bytesRead, maxBytes, createLimitError);
-    if (currentSize !== undefined && currentSize > 0 && bytesRead >= currentSize)
-      return finishReadBuffer(buffer, total, allocate);
-  }
-  while (true) {
-    if (total === buffer.length)
-      buffer = growReadBuffer(buffer, maxBytes, allocate);
-    const remaining = buffer.subarray(total);
-    const bytesRead = await readChunk(remaining, remaining.length);
-    if (bytesRead === 0)
-      return finishReadBuffer(buffer, total, allocate);
-    total = addReadBytes(total, bytesRead, maxBytes, createLimitError);
-  }
-}
-async function readFileHandleBounded(handle, maxBytes) {
-  return await readFileHandleBoundedWithSize(handle, maxBytes);
-}
-function readFileHandleBoundedWithSize(handle, maxBytes, initialSize) {
-  normalizeMaxBytes(maxBytes);
-  const fd = "fd" in handle && typeof handle.fd === "number" ? handle.fd : undefined;
-  return readBoundedAsync(maxBytes, async (scratch, length) => {
-    return (await handle.read(scratch, 0, length, null)).bytesRead;
-  }, {
-    initialSize,
-    observeRegularFileSize: fd === undefined ? undefined : () => regularFileSizeAsync(fd)
-  });
-}
-function regularFileSize(fd) {
-  try {
-    const stat = fs3.fstatSync(fd);
-    return stat.isFile() && Number.isSafeInteger(stat.size) && stat.size >= 0 ? stat.size : undefined;
-  } catch {
-    return;
-  }
-}
-async function regularFileSizeAsync(fd) {
-  try {
-    const stat = await new Promise((resolve, reject) => {
-      fs3.fstat(fd, (error, value) => error ? reject(error) : resolve(value));
-    });
-    return stat.isFile() && Number.isSafeInteger(stat.size) && stat.size >= 0 ? stat.size : undefined;
-  } catch {
-    return;
-  }
-}
-function readBoundedSync(maxBytes, readChunk, options = {}) {
-  normalizeMaxBytes(maxBytes);
-  let total = 0;
-  const { observeRegularFileSize, createLimitError } = options;
-  const size = options.initialSize ?? observeRegularFileSize?.();
-  let buffer = size === undefined ? createScratchBuffer(maxBytes) : createInitialBuffer(maxBytes, size);
-  if (size !== undefined) {
-    const bytesRead = readChunk(buffer, buffer.length);
-    if (bytesRead === 0)
-      return finishReadBuffer(buffer, 0);
-    const currentSize = bytesRead < buffer.length ? observeRegularFileSize?.() : undefined;
-    total = addReadBytes(total, bytesRead, maxBytes, createLimitError);
-    if (currentSize !== undefined && currentSize > 0 && bytesRead >= currentSize)
-      return finishReadBuffer(buffer, total);
-  }
-  while (true) {
-    if (total === buffer.length)
-      buffer = growReadBuffer(buffer, maxBytes);
-    const remaining = buffer.subarray(total);
-    const bytesRead = readChunk(remaining, remaining.length);
-    if (bytesRead === 0)
-      return finishReadBuffer(buffer, total);
-    total = addReadBytes(total, bytesRead, maxBytes, createLimitError);
-  }
-}
-function readFileDescriptorBoundedSync(fd, maxBytes) {
-  return readBoundedSync(maxBytes, (buffer, length) => fs3.readSync(fd, buffer, 0, length, null), {
-    initialSize: maxBytes <= READ_CHUNK_BYTES ? maxBytes : undefined,
-    observeRegularFileSize: () => regularFileSize(fd)
-  });
-}
-
 // node_modules/@openclaw/fs-safe/dist/read-open-flags.js
 import fs5 from "node:fs";
 function resolveReadOpenFlags(options) {
   const constants = options?.constants ?? fs5.constants;
-  const noFollow = process.platform !== "win32" && options?.followSymlinks !== true && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
-  const nonBlocking = process.platform !== "win32" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
-  return constants.O_RDONLY | noFollow | nonBlocking;
+  const noFollow = process.platform !== "win32" && options?.followSymlinks !== true ? constants.O_NOFOLLOW : undefined;
+  const nonBlocking = process.platform !== "win32" ? constants.O_NONBLOCK : undefined;
+  return constants.O_RDONLY | (typeof noFollow === "number" ? noFollow : 0) | (typeof nonBlocking === "number" ? nonBlocking : 0);
 }
 
 // node_modules/@openclaw/fs-safe/dist/write-open-flags.js
 init_path();
 import fsSync from "node:fs";
 function resolveNonblockingWriteFlag(constants = fsSync.constants) {
-  return process.platform !== "win32" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
+  if (process.platform === "win32")
+    return 0;
+  const nonBlocking = constants.O_NONBLOCK;
+  return typeof nonBlocking === "number" ? nonBlocking : 0;
 }
 function isNonblockingWriteEnxio(error, flags) {
   return hasNodeErrorCode(error, "ENXIO") && (flags & (fsSync.constants.O_WRONLY | fsSync.constants.O_RDWR)) === fsSync.constants.O_WRONLY && (flags & resolveNonblockingWriteFlag()) !== 0;
@@ -4387,13 +5261,14 @@ function isNonRegularWriteOpenErrorSync(error, filePath, flags) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/temp-target.js
-import fsSync9 from "node:fs";
-import fs17 from "node:fs/promises";
-import path16 from "node:path";
+init_remove_path();
+import fsSync10 from "node:fs";
+import fs18 from "node:fs/promises";
+import path17 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/filename.js
 init_device_path();
-import path6 from "node:path";
+import path12 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/unicode-path.js
 var NON_ASCII = /[^\x00-\x7f]/;
@@ -4448,7 +5323,7 @@ function fitFileNameToPortableComponent(params) {
   if (normalizedFileNameBytes(`${params.prefix}${params.suffix}`) > PORTABLE_FILE_NAME_BYTES) {
     return params.fileName;
   }
-  const extension = path6.extname(params.fileName);
+  const extension = path12.extname(params.fileName);
   const preserveExtension = normalizedFileNameBytes(`${params.prefix}${extension}${params.suffix}`) <= PORTABLE_FILE_NAME_BYTES;
   const tailSuffix = preserveExtension ? extension : "";
   const stem = preserveExtension ? params.fileName.slice(0, params.fileName.length - extension.length) : params.fileName;
@@ -4473,654 +5348,22 @@ init_safe_path_segment();
 
 // node_modules/@openclaw/fs-safe/dist/secure-temp-dir.js
 init_directory_entry_path();
-import fs11 from "node:fs";
-import { tmpdir as getOsTmpDir } from "node:os";
-import path12 from "node:path";
-
-// node_modules/@openclaw/fs-safe/dist/recursive-mkdir-path.js
-import { platform as platform2 } from "node:os";
-
-// node_modules/@openclaw/fs-safe/dist/root-path-existing.js
-import fs9 from "node:fs";
-import asyncFs2 from "node:fs/promises";
-import path11 from "node:path";
-
-// node_modules/@openclaw/fs-safe/dist/atomic-io.js
-import syncFs from "node:fs";
-import fs7 from "node:fs/promises";
-init_strict_file_identity();
-
-// node_modules/@openclaw/fs-safe/dist/timing.js
-var MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
-function scheduleTimeout(callback, ms) {
-  let timer;
-  if (Number.isFinite(ms) && ms > MAX_TIMER_DELAY_MS) {
-    const startedAt = performance.now();
-    const tick = () => {
-      const remaining = ms - (performance.now() - startedAt);
-      if (remaining <= 0)
-        callback();
-      else
-        timer = setTimeout(tick, Math.min(remaining, MAX_TIMER_DELAY_MS));
-    };
-    timer = setTimeout(tick, MAX_TIMER_DELAY_MS);
-  } else {
-    timer = setTimeout(callback, ms);
-  }
-  return () => clearTimeout(timer);
-}
-function sleep(ms) {
-  return new Promise((resolve) => {
-    scheduleTimeout(resolve, ms);
-  });
-}
-function sleepSync(ms) {
-  if (ms <= 0) {
-    return;
-  }
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-// node_modules/@openclaw/fs-safe/dist/exclusive-create.js
-init_path();
-import fs6 from "node:fs";
-function assertExclusiveCreateStat(pathname, stat) {
-  if (stat.isSymbolicLink()) {
-    throw Object.assign(new Error("exclusive creation target already exists"), {
-      code: "EEXIST",
-      syscall: "open",
-      path: pathname
-    });
-  }
-}
-function assertExclusiveCreateLeaf(pathname) {
-  if (process.platform !== "win32")
-    return;
-  try {
-    assertExclusiveCreateStat(pathname, fs6.lstatSync(pathname));
-  } catch (error) {
-    if (!hasNodeErrorCode(error, "ENOENT"))
-      throw error;
-  }
-}
-
-// node_modules/@openclaw/fs-safe/dist/atomic-io.js
-init_path();
-function* wait(value) {
-  return yield value;
-}
-async function runAsync(procedure) {
-  let step = procedure.next();
-  while (!step.done) {
-    let value;
-    try {
-      value = await step.value;
-    } catch (error) {
-      step = procedure.throw(error);
-      continue;
-    }
-    step = procedure.next(value);
-  }
-  return step.value;
-}
-function runSync(procedure) {
-  let step = procedure.next();
-  while (!step.done)
-    step = procedure.next(step.value);
-  return step.value;
-}
-function inspectAtomicIdentity(io, read, expected, synchronous = false, admit) {
-  if (io.asynchronous && !synchronous) {
-    const inspect = admit ? async () => {
-      const stat = await read();
-      admit(stat);
-      return stat;
-    } : read;
-    return inspectFileIdentity(inspect, expected);
-  }
-  const inspect = admit ? () => {
-    const stat = read();
-    admit(stat);
-    return stat;
-  } : read;
-  return inspectFileIdentitySync(inspect, expected);
-}
-
-class AtomicIo {
-  asyncFs;
-  syncFs;
-  fchmodSync;
-  asynchronous;
-  constructor(asyncFs, syncFs2, fchmodSync) {
-    this.asyncFs = asyncFs;
-    this.syncFs = syncFs2;
-    this.fchmodSync = fchmodSync;
-    this.asynchronous = asyncFs !== undefined;
-  }
-  static async(fsModule) {
-    return new AtomicIo(fsModule, undefined);
-  }
-  static sync(fsModule, fchmodSync) {
-    return new AtomicIo(undefined, fsModule, fchmodSync);
-  }
-  wrap(resource) {
-    return new AtomicFile(this, resource);
-  }
-  *open(pathname, flags, mode) {
-    const withMode = arguments.length > 2;
-    const exclusive = syncFs.constants.O_CREAT | syncFs.constants.O_EXCL;
-    if (process.platform === "win32" && (typeof flags === "string" ? flags.includes("x") : (flags & exclusive) === exclusive)) {
-      try {
-        assertExclusiveCreateStat(pathname, yield* this.lstat(pathname));
-      } catch (error) {
-        if (!hasNodeErrorCode(error, "ENOENT"))
-          throw error;
-      }
-    }
-    const resource = this.asyncFs ? yield* wait(withMode ? this.asyncFs.open(pathname, flags, mode) : this.asyncFs.open(pathname, flags)) : withMode ? this.syncFs.openSync(pathname, flags, mode) : this.syncFs.openSync(pathname, flags);
-    return this.wrap(resource);
-  }
-  *lstat(pathname) {
-    if (!this.asyncFs)
-      return this.syncFs.lstatSync(pathname);
-    if (this.asyncFs === fs7)
-      return syncFs.lstatSync(pathname);
-    return yield* wait(this.asyncFs.lstat(pathname));
-  }
-  lstatExact(pathname, synchronousBuiltin = true) {
-    if (!this.asyncFs)
-      return this.syncFs.lstatSync(pathname, { bigint: true });
-    if (synchronousBuiltin && this.asyncFs === fs7)
-      return syncFs.lstatSync(pathname, { bigint: true });
-    return this.asyncFs.lstat(pathname, { bigint: true });
-  }
-  *mkdir(directory, mode) {
-    if (this.asyncFs) {
-      const pathname = this.asyncFs === fs7 ? recursiveMkdirPath(directory) : directory;
-      yield* wait(this.asyncFs.mkdir(pathname, { recursive: true, mode }));
-    } else {
-      const pathname = this.syncFs === syncFs ? recursiveMkdirPath(directory) : directory;
-      this.syncFs.mkdirSync(pathname, { recursive: true, mode });
-    }
-  }
-  *mkdirExclusive(directory, mode) {
-    if (this.asyncFs)
-      yield* wait(this.asyncFs.mkdir(directory, { recursive: false, mode }));
-    else
-      this.syncFs.mkdirSync(directory, { recursive: false, mode });
-  }
-  *rename(source, destination) {
-    if (this.asyncFs)
-      yield* wait(this.asyncFs.rename(source, destination));
-    else
-      this.syncFs.renameSync(source, destination);
-  }
-  *remove(pathname) {
-    if (this.asyncFs)
-      yield* wait(this.asyncFs.rm(pathname, { force: true }));
-    else
-      this.syncFs.rmSync(pathname, { force: true });
-  }
-  *unlink(pathname) {
-    if (this.asyncFs)
-      yield* wait(this.asyncFs.unlink(pathname));
-    else
-      this.syncFs.unlinkSync(pathname);
-  }
-  *delay(milliseconds) {
-    if (this.asynchronous)
-      yield* wait(sleep(milliseconds));
-    else
-      sleepSync(milliseconds);
-  }
-}
-
-class AtomicFile {
-  io;
-  resource;
-  constructor(io, resource) {
-    this.io = io;
-    this.resource = resource;
-  }
-  get fd() {
-    return typeof this.resource === "number" ? this.resource : this.resource.fd;
-  }
-  *stat() {
-    if (typeof this.resource === "number")
-      return this.io.syncFs.fstatSync(this.resource);
-    if (this.io.asyncFs === fs7)
-      return syncFs.fstatSync(this.resource.fd);
-    return yield* wait(this.resource.stat());
-  }
-  statExact() {
-    if (typeof this.resource === "number")
-      return this.io.syncFs.fstatSync(this.resource, { bigint: true });
-    if (this.io.asyncFs === fs7)
-      return syncFs.fstatSync(this.resource.fd, { bigint: true });
-    return this.resource.stat({ bigint: true });
-  }
-  close() {
-    if (typeof this.resource === "number")
-      this.io.syncFs.closeSync(this.resource);
-    else
-      return this.resource.close();
-  }
-  *sync() {
-    if (typeof this.resource === "number")
-      this.io.syncFs.fsyncSync(this.resource);
-    else
-      yield* wait(this.resource.sync());
-  }
-  *syncBestEffort() {
-    try {
-      yield* this.sync();
-    } catch (error) {
-      if (error?.code !== "EPERM")
-        throw error;
-    }
-  }
-  chmod(mode) {
-    if (typeof this.resource === "number") {
-      const chmod = this.io.fchmodSync;
-      chmod?.(this.resource, mode);
-    } else {
-      return this.resource.chmod(mode);
-    }
-  }
-  writeFile(data, throughModule = false) {
-    if (typeof this.resource === "number") {
-      this.io.syncFs.writeFileSync(this.resource, data);
-    } else if (throughModule) {
-      return this.io.asyncFs.writeFile(this.resource, data);
-    } else {
-      return this.resource.writeFile(data);
-    }
-  }
-  *readFileBounded(maxBytes) {
-    if (typeof this.resource !== "number")
-      return yield* wait(readFileHandleBounded(this.resource, maxBytes));
-    let position = 0;
-    return readBoundedSync(maxBytes, (buffer, length) => {
-      const bytes = this.io.syncFs.readSync(this.resource, buffer, 0, length, position);
-      position += bytes;
-      return bytes;
-    });
-  }
-  *readFile(sizeHint) {
-    if (typeof this.resource !== "number")
-      return yield* wait(readFileHandleBounded(this.resource, Infinity));
-    if (sizeHint === undefined)
-      return this.io.syncFs.readFileSync(this.resource);
-    const fd = this.resource;
-    let position = 0;
-    return readBoundedSync(Infinity, (buffer, length) => {
-      const bytesRead = this.io.syncFs.readSync(fd, buffer, 0, length, position);
-      position += bytesRead;
-      return bytesRead;
-    }, { initialSize: Number.isSafeInteger(sizeHint) && sizeHint >= 0 ? sizeHint : undefined });
-  }
-  read(buffer, offset, length, position) {
-    if (typeof this.resource === "number") {
-      return this.io.syncFs.readSync(this.resource, buffer, offset, length, position);
-    }
-    return this.resource.read(buffer, offset, length, position);
-  }
-  write(buffer, offset, length, position) {
-    if (typeof this.resource === "number") {
-      const written = this.io.syncFs.writeSync(this.resource, buffer, offset, length, position);
-      if (written === 0)
-        throw new Error("Copy fallback write made no progress");
-      return written;
-    }
-    return this.resource.write(buffer, offset, length, position);
-  }
-  *truncate(length) {
-    if (typeof this.resource === "number")
-      this.io.syncFs.ftruncateSync(this.resource, length);
-    else
-      yield* wait(this.resource.truncate(length));
-  }
-}
-
-// node_modules/@openclaw/fs-safe/dist/root-path-existing.js
-init_errors();
-
-// node_modules/@openclaw/fs-safe/dist/error-detail.js
-import os from "node:os";
-import path8 from "node:path";
-var UNSAFE_ERROR_DETAIL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu;
-function formatErrorDetail(value) {
-  return value.replace(UNSAFE_ERROR_DETAIL_CHARACTERS, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
-}
-function shortPath(value) {
-  const home = os.homedir();
-  const prefix = home.endsWith(path8.sep) ? home : `${home}${path8.sep}`;
-  const shortened = value === home ? "~" : value.startsWith(prefix) ? `~${path8.sep}${value.slice(prefix.length)}` : value;
-  return formatErrorDetail(shortened);
-}
-
-// node_modules/@openclaw/fs-safe/dist/root-path-existing.js
-init_path();
-init_realpath();
-init_windows_path_alias();
-
-// node_modules/@openclaw/fs-safe/dist/root-boundary.js
-init_directory_guard();
-init_path();
-init_realpath();
-import path10 from "node:path";
-function sameNormalizedPathSpelling(left, right) {
-  return path10.resolve(left) === path10.resolve(right);
-}
-function windowsComparisonSpelling(original) {
-  if (/^\\\\\?\\UNC\\/i.test(original)) {
-    return `\\\\${original.slice(8)}`;
-  }
-  if (original.startsWith("\\\\?\\")) {
-    return original.slice(4);
-  }
-  return original;
-}
-function trimWindowsTrailingSeparators(value) {
-  const rootLength = path10.win32.parse(value).root.length;
-  let end = value.length;
-  while (end > rootLength && value[end - 1] === "\\")
-    end -= 1;
-  return value.slice(0, end);
-}
-function trimWindowsLeadingSeparators(value) {
-  let start = 0;
-  while (value[start] === "\\")
-    start += 1;
-  return value.slice(start);
-}
-function exactWindowsRootPrefix(rootPath, candidatePath) {
-  const root = trimWindowsTrailingSeparators(rootPath.replaceAll("/", "\\"));
-  const candidate = candidatePath.replaceAll("/", "\\");
-  let relativePath;
-  if (candidate === root) {
-    relativePath = "";
-  } else {
-    const rootWithSep = root.endsWith("\\") ? root : `${root}\\`;
-    if (!candidate.startsWith(rootWithSep))
-      return;
-    relativePath = trimWindowsLeadingSeparators(candidate.slice(rootWithSep.length));
-  }
-  return {
-    admission: "exact",
-    candidateRootPath: root,
-    path: relativePath === "" ? root : `${root}${root.endsWith("\\") ? "" : "\\"}${relativePath}`,
-    relativePath
-  };
-}
-function windowsRootPrefix(rootPath, candidatePath) {
-  const exact = exactWindowsRootPrefix(rootPath, candidatePath);
-  if (exact)
-    return exact;
-  const trusted = path10.win32.normalize(rootPath.replaceAll("/", "\\"));
-  const trustedComparison = windowsComparisonSpelling(trusted);
-  const supplied = candidatePath.replaceAll("/", "\\");
-  const candidate = windowsComparisonSpelling(supplied);
-  const root = trimWindowsTrailingSeparators(trusted);
-  const rootComparison = trimWindowsTrailingSeparators(trustedComparison);
-  if (!path10.win32.isAbsolute(supplied))
-    return;
-  let relativePath;
-  let candidateRootPath;
-  let admission;
-  if (candidate === rootComparison) {
-    relativePath = "";
-    candidateRootPath = supplied;
-    admission = "exact";
-  } else if (candidate.toLowerCase() === rootComparison.toLowerCase()) {
-    relativePath = "";
-    candidateRootPath = supplied;
-    admission = "identity";
-  } else {
-    const rootWithSep = rootComparison.endsWith("\\") ? rootComparison : `${rootComparison}\\`;
-    const candidatePrefix = candidate.slice(0, rootWithSep.length);
-    if (candidatePrefix === rootWithSep) {
-      admission = "exact";
-    } else if (candidatePrefix.toLowerCase() === rootWithSep.toLowerCase()) {
-      admission = "identity";
-    } else {
-      return;
-    }
-    relativePath = trimWindowsLeadingSeparators(candidate.slice(rootWithSep.length));
-    candidateRootPath = supplied.slice(0, rootComparison.length + (supplied.length - candidate.length));
-  }
-  const rebasedPath = relativePath === "" ? root : `${root}${root.endsWith("\\") ? "" : "\\"}${relativePath}`;
-  return { candidateRootPath, path: rebasedPath, relativePath, admission };
-}
-function exactRootIdentity(rootPath, expected) {
-  if (typeof expected?.dev === "bigint" && typeof expected.ino === "bigint") {
-    return { dev: expected.dev, ino: expected.ino };
-  }
-  const observed = inspectDirectoryIdentitySync(rootPath);
-  return { dev: observed.dev, ino: observed.ino };
-}
-function admitPathInsideRoot(params) {
-  const usesPosixBoundary = process.platform !== "win32" || path10.sep === "/" && params.rootPath.startsWith("/") && params.rootPath[1] !== "/" && params.rootPath[1] !== "\\";
-  if (usesPosixBoundary) {
-    if (params.rootPath.startsWith("/") && params.candidatePath.startsWith("/") && !params.candidatePath.includes("/..") && (params.candidatePath === params.rootPath || params.candidatePath.startsWith(params.rootPath) && (params.rootPath.endsWith("/") || params.candidatePath[params.rootPath.length] === "/"))) {
-      const relativeStart = params.rootPath.endsWith("/") ? params.rootPath.length : params.rootPath.length + 1;
-      return {
-        admission: "exact",
-        path: params.candidatePath,
-        relativePath: params.candidatePath === params.rootPath ? "" : params.candidatePath.slice(relativeStart)
-      };
-    }
-    const root = path10.resolve(params.rootPath);
-    const candidate = path10.resolve(params.candidatePath);
-    const relativePath = path10.relative(root, candidate);
-    if (isPathRelativeEscape(relativePath))
-      return;
-    return { path: candidate, relativePath: relativePath === "." ? "" : relativePath, admission: "exact" };
-  }
-  const match = windowsRootPrefix(params.rootPath, params.candidatePath);
-  if (!match)
-    return;
-  const admitted = () => ({
-    admission: match.admission,
-    path: match.path,
-    relativePath: match.relativePath
-  });
-  if (match.admission === "exact")
-    return admitted();
-  const cached = params.identityCache?.get(match.candidateRootPath);
-  if (cached !== undefined)
-    return cached ? admitted() : undefined;
-  try {
-    const expected = exactRootIdentity(params.rootPath, params.rootIdentity);
-    const candidateRootPath = params.resolveCandidateRoot ? realpathSync.native(match.candidateRootPath) : match.candidateRootPath;
-    if (params.inspectCandidateRoot) {
-      params.inspectCandidateRoot(candidateRootPath, expected);
-    } else {
-      inspectDirectoryIdentitySync(candidateRootPath, expected);
-    }
-    params.identityCache?.set(match.candidateRootPath, true);
-    return admitted();
-  } catch {
-    params.identityCache?.set(match.candidateRootPath, false);
-    return;
-  }
-}
-
-// node_modules/@openclaw/fs-safe/dist/root-path-existing.js
-init_root_errors();
-var synchronousRootTraversal = process.platform === "win32";
-var runRootTraversal = synchronousRootTraversal ? runSync : runAsync;
-function absolutePathWithRawSegments(candidate) {
-  if (path11.sep !== "\\") {
-    if (path11.isAbsolute(candidate))
-      return candidate;
-    const base = process.cwd();
-    return `${base}${base.endsWith(path11.sep) ? "" : path11.sep}${candidate}`;
-  }
-  const raw = path11.sep === "\\" ? candidate.replaceAll("/", "\\") : candidate;
-  const absolute = path11.isAbsolute(raw);
-  if (absolute && raw[0] !== "\\")
-    return raw;
-  const drive = path11.parse(raw).root;
-  if (absolute && drive !== "\\")
-    return raw;
-  const base = drive ? path11.resolve(drive) : process.cwd();
-  return `${base}${base.endsWith(path11.sep) ? "" : path11.sep}${raw.slice(drive.length)}`;
-}
-function* rawPathRelativeToCanonicalRoot(candidate, rootCanonicalPath, options = {}, synchronous = true) {
-  assertNoWindowsPathAlias(candidate);
-  assertNoWindowsPathAlias(rootCanonicalPath);
-  const absolute = absolutePathWithRawSegments(candidate);
-  const raw = process.platform === "win32" ? absolute.replaceAll("/", path11.sep) : absolute;
-  if (isForeignWindowsShareOrDevicePath(raw, [rootCanonicalPath]))
-    return;
-  const filesystemRoot = path11.parse(raw).root;
-  const segments = raw.slice(filesystemRoot.length).split(path11.sep);
-  const finalComponentIndex = segments.findLastIndex((segment) => segment !== "" && segment !== ".");
-  let prefix = filesystemRoot;
-  let traversedSymlink = false;
-  const identityCache = process.platform === "win32" ? new Map : undefined;
-  for (let index = 0;index < segments.length; index += 1) {
-    prefix += `${prefix.endsWith(path11.sep) ? "" : path11.sep}${segments[index]}`;
-    let canonical;
-    let isSymlink = false;
-    try {
-      const operationPath = pathForWindowsFilesystem(prefix);
-      const stat = synchronous ? fs9.lstatSync(operationPath) : yield* wait(asyncFs2.lstat(operationPath));
-      isSymlink = stat.isSymbolicLink();
-      if (isSymlink && options.rejectFinalSymlink && index === finalComponentIndex) {
-        throw new FsSafeError("symlink", "final symlink not allowed");
-      }
-      if (!isSymlink && !stat.isDirectory() && index < segments.length - 1)
-        return;
-      traversedSymlink ||= isSymlink;
-      canonical = synchronous ? realpathSync.native(operationPath) : yield* wait(realpathNative(operationPath));
-      assertNoWindowsPathAlias(canonical);
-      if (isSymlink && index < segments.length - 1 && !(synchronous ? fs9.statSync(pathForWindowsFilesystem(canonical)) : yield* wait(asyncFs2.stat(pathForWindowsFilesystem(canonical)))).isDirectory())
-        return;
-      if (isSymlink && !isPathInside(rootCanonicalPath, canonical) && !isPathInside(canonical, rootCanonicalPath)) {
-        throw new FsSafeError("outside-workspace", `symlink prefix resolves outside the root ancestry: ${formatErrorDetail(candidate)}`);
-      }
-    } catch (error) {
-      if (error instanceof FsSafeError)
-        throw error;
-      if (isSymlink)
-        return;
-      continue;
-    }
-    const admitted = admitPathInsideRoot({
-      rootPath: rootCanonicalPath,
-      candidatePath: canonical,
-      rootIdentity: options.rootIdentity,
-      identityCache
-    });
-    if (!admitted)
-      continue;
-    if (options.rejectSymlinks && traversedSymlink) {
-      throw new FsSafeError("symlink", "symlink path component not allowed");
-    }
-    return [admitted.relativePath, ...segments.slice(index + 1)].filter(Boolean).join(path11.sep);
-  }
-  return;
-}
-function* pathExists(targetPath, synchronous) {
-  try {
-    return (synchronous ? fs9.lstatSync(pathForWindowsFilesystem(targetPath), { throwIfNoEntry: false }) : yield* wait(asyncFs2.lstat(pathForWindowsFilesystem(targetPath)))) !== undefined;
-  } catch (error) {
-    if (isNotFoundPathError(error)) {
-      return false;
-    }
-    throw error;
-  }
-}
-async function resolvePathViaExistingAncestor(targetPath) {
-  return runRootTraversal(resolveExistingAncestorProcedure(targetPath, "native", synchronousRootTraversal));
-}
-function* ordinaryExists(targetPath) {
-  return fs9.existsSync(pathForWindowsFilesystem(targetPath));
-}
-function resolveExistingAncestor(targetPath, mode, preserveRawSegments = false, remainingHops = 64) {
-  return runSync(resolveExistingAncestorProcedure(targetPath, mode, true, preserveRawSegments, remainingHops));
-}
-function* resolveExistingAncestorProcedure(targetPath, mode, synchronous, preserveRawSegments = false, remainingHops = 64) {
-  const exists = (pathname) => mode === "native" || preserveRawSegments ? pathExists(pathname, synchronous) : ordinaryExists(pathname);
-  assertNoWindowsPathAlias(targetPath);
-  const normalized = resolvePathPreservingWindowsRoot(targetPath);
-  assertNoWindowsPathAlias(normalized);
-  const candidate = preserveRawSegments ? absolutePathWithRawSegments(targetPath) : normalized;
-  let cursor = candidate;
-  const filesystemRoot = path11.parse(candidate).root;
-  while (cursor !== filesystemRoot && !(yield* exists(cursor))) {
-    cursor = path11.dirname(cursor);
-  }
-  if (!(yield* exists(cursor))) {
-    return normalized;
-  }
-  let rawResolvedAncestor;
-  try {
-    rawResolvedAncestor = synchronous ? realpathSync.native(pathForWindowsFilesystem(cursor)) : yield* wait(realpathNative(pathForWindowsFilesystem(cursor)));
-  } catch (error) {
-    if (!preserveRawSegments)
-      return normalized;
-    if (!isNotFoundPathError(error))
-      throw error;
-    rawResolvedAncestor = yield* resolveSymlinkHopPath(cursor, mode, false, remainingHops, synchronous);
-  }
-  assertNoWindowsPathAlias(rawResolvedAncestor);
-  const resolvedAncestor = resolvePathPreservingWindowsRoot(rawResolvedAncestor);
-  assertNoWindowsPathAlias(resolvedAncestor);
-  const suffix = candidate.slice(cursor.length);
-  if (preserveRawSegments && suffix.split(path11.sep).includes("..")) {
-    throw new FsSafeError("symlink", "symlink target has an unresolved parent component");
-  }
-  const resolved = cursor === candidate ? resolvedAncestor : path11.resolve(resolvedAncestor, `.${path11.sep}${suffix}`);
-  assertNoWindowsPathAlias(resolved);
-  return resolved;
-}
-function* resolveSymlinkHopPath(symlinkPath, mode, rejectUnresolved, remainingHops = 64, synchronous = true) {
-  try {
-    const rawRealPath = synchronous ? realpathSync.native(symlinkPath) : yield* wait(realpathNative(symlinkPath));
-    assertNoWindowsPathAlias(rawRealPath, "filesystem", "resolved symlink path uses a Windows filesystem namespace alias");
-    const realPath = resolvePathPreservingWindowsRoot(rawRealPath);
-    assertNoWindowsPathAlias(realPath, "filesystem", "resolved symlink path uses a Windows filesystem namespace alias");
-    return realPath;
-  } catch (error) {
-    if (isSymlinkOpenError(error) || rejectUnresolved && isNotFoundPathError(error)) {
-      throw new FsSafeError("symlink", "symlink path could not be resolved", errorCauseOptions(error));
-    }
-    if (!isNotFoundPathError(error))
-      throw error;
-    if (remainingHops <= 0)
-      throw new FsSafeError("symlink", "too many unresolved symlink hops");
-    const linkTarget = synchronous ? fs9.readlinkSync(symlinkPath) : yield* wait(asyncFs2.readlink(symlinkPath));
-    assertNoWindowsPathAlias(linkTarget, "filesystem", "symlink target uses a Windows filesystem namespace alias");
-    const linkDir = resolvePathPreservingWindowsRoot(path11.dirname(symlinkPath));
-    const targetPath = path11.isAbsolute(linkTarget) ? linkTarget : path11.parse(linkTarget).root ? resolvePathFromBasePreservingWindowsRoot(linkDir, linkTarget) : `${linkDir}${path11.sep}${linkTarget}`;
-    const resolved = yield* resolveExistingAncestorProcedure(targetPath, mode, synchronous, true, remainingHops - 1);
-    assertNoWindowsPathAlias(resolved, "filesystem", "resolved symlink path uses a Windows filesystem namespace alias");
-    return resolved;
-  }
-}
-
-// node_modules/@openclaw/fs-safe/dist/recursive-mkdir-path.js
-var needsAbsolutePath = Boolean(process.versions.bun) && platform2() === "win32";
-function recursiveMkdirPath(directory) {
-  return needsAbsolutePath ? absolutePathWithRawSegments(directory) : directory;
-}
-
-// node_modules/@openclaw/fs-safe/dist/secure-temp-dir.js
+init_recursive_mkdir_path();
 init_path();
 init_safe_path_segment();
 init_windows_path_alias();
+import fs12 from "node:fs";
+import { tmpdir as getOsTmpDir } from "node:os";
+import path13 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/secure-temp-repair.js
-import fs10 from "node:fs";
+import fs11 from "node:fs";
 function captureSecureTempRepairAdapter(supplied, hasLegacyFsHooks) {
   if (supplied === undefined && hasLegacyFsHooks)
     return;
   if (supplied !== undefined && (supplied === null || typeof supplied !== "object" && typeof supplied !== "function"))
     return;
-  const source = supplied === undefined ? fs10 : supplied;
+  const source = supplied === undefined ? fs11 : supplied;
   const { lstatSync, fstatSync, openSync, fchmodSync, closeSync, constants } = source;
   const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK } = constants ?? {};
   if ([lstatSync, fstatSync, openSync, fchmodSync, closeSync].some((fn) => typeof fn !== "function") || O_RDONLY !== 0 || [O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK].some((flag) => !Number.isSafeInteger(flag) || flag <= 0 || flag > 2147483647) || (O_DIRECTORY & O_NOFOLLOW) !== 0 || (O_DIRECTORY & O_NONBLOCK) !== 0 || (O_NOFOLLOW & O_NONBLOCK) !== 0) {
@@ -5219,9 +5462,9 @@ function resolveSecureTempRoot(options) {
   const admissionPlatform = process.platform === "win32" ? process.platform : platform;
   const capturedDescriptor = captureSecureTempRepairAdapter(suppliedDescriptor, suppliedAccess !== undefined || suppliedLstat !== undefined || suppliedMkdir !== undefined);
   const descriptor = windows ? undefined : capturedDescriptor;
-  const hostLstat = fs11.lstatSync;
-  const hostAccess = fs11.accessSync;
-  const hostMkdir = fs11.mkdirSync;
+  const hostLstat = fs12.lstatSync;
+  const hostAccess = fs12.accessSync;
+  const hostMkdir = fs12.mkdirSync;
   const hostGetuid = process.getuid;
   const accessSync = suppliedAccess ?? (process.platform === "win32" ? (candidate, mode) => hostAccess(pathForWindowsFilesystem(candidate), mode) : hostAccess);
   const lstatSync = descriptor ? (candidate) => descriptor.lstatSync(candidate, { bigint: true }) : suppliedLstat ?? ((candidate) => windows ? hostLstat(pathForWindowsFilesystem(candidate)) : hostLstat(candidate, { bigint: true }));
@@ -5241,7 +5484,7 @@ function resolveSecureTempRoot(options) {
     allowDotPrefix: true,
     label: "fallback temp prefix"
   });
-  const TMP_DIR_ACCESS_MODE = fs11.constants.W_OK | fs11.constants.X_OK;
+  const TMP_DIR_ACCESS_MODE = fs12.constants.W_OK | fs12.constants.X_OK;
   const uid = getuid();
   if (uid !== undefined && (!Number.isSafeInteger(uid) || uid < 0)) {
     throw new Error("Secure temp directory user identity is invalid.");
@@ -5263,7 +5506,7 @@ function resolveSecureTempRoot(options) {
     const base = tmpdir();
     assertNoWindowsPathAlias(base, "filesystem", "system temp directory uses a Windows filesystem namespace alias", admissionPlatform);
     const suffix = uid === undefined ? fallbackPrefix : `${fallbackPrefix}-${uid}`;
-    const joiner = platform === "win32" ? path12.win32.join : path12.join;
+    const joiner = platform === "win32" ? path13.win32.join : path13.join;
     const fallbackPath = joiner(base, suffix);
     assertNoWindowsPathAlias(fallbackPath, "filesystem", "fallback temp directory uses a Windows filesystem namespace alias", admissionPlatform);
     return fallbackPath;
@@ -5367,7 +5610,7 @@ function resolveSecureTempRoot(options) {
   }
   let preferredAvailable = false;
   try {
-    const preferredParentDir = (windows ? path12.win32 : path12).dirname(entryPath);
+    const preferredParentDir = (windows ? path13.win32 : path13).dirname(entryPath);
     accessSync(preferredParentDir, TMP_DIR_ACCESS_MODE);
     if (mkdirSync) {
       const created = mkdirSync(entryPath, { recursive: true, mode: 448 });
@@ -5383,8 +5626,9 @@ function resolveSecureTempRoot(options) {
 init_path();
 
 // node_modules/@openclaw/fs-safe/dist/temp-cleanup.js
+init_remove_path();
 init_file_identity();
-import fsSync3 from "node:fs";
+import fsSync4 from "node:fs";
 var tempCleanupEntries = new Map;
 var cleanupRegistered = false;
 function pathStillMatchesReceipt(entry) {
@@ -5392,7 +5636,7 @@ function pathStillMatchesReceipt(entry) {
     return false;
   }
   try {
-    const current = fsSync3.lstatSync(entry.path, { bigint: true });
+    const current = fsSync4.lstatSync(entry.path, { bigint: true });
     return (!entry.singleLinkFile || current.isFile() && current.nlink === 1n) && sameFileIdentityForCleanup(current, entry.identity);
   } catch {
     return false;
@@ -5400,9 +5644,9 @@ function pathStillMatchesReceipt(entry) {
 }
 function removeRegisteredPathSync(entry) {
   if (entry.singleLinkFile)
-    fsSync3.unlinkSync(entry.path);
+    fsSync4.unlinkSync(entry.path);
   else
-    fsSync3.rmSync(entry.path, { force: true, recursive: entry.recursive });
+    removePathSync(entry.path, { force: true, recursive: entry.recursive });
 }
 function cleanupEntrySync(entry) {
   if (entry.cleanupSync) {
@@ -5449,7 +5693,7 @@ function sanitizePrefix(prefix) {
   return normalized || "tmp";
 }
 function sanitizeTempFileName(fileName) {
-  const normalized = trimHyphenEdges(path16.basename(fileName).trim().replace(/\0/g, "").replace(/[\u0080-\u{10ffff}]/gu, (character) => /[<>:"/\\|?*]/u.test(character.normalize("NFD")) ? "-" : character).replace(/(?:[^A-Za-z0-9._\-\u0080-\u{10ffff}]|[\p{Cc}\p{Cf}\p{Cs}\s])+/gu, "-"));
+  const normalized = trimHyphenEdges(path17.basename(fileName).trim().replace(/\0/g, "").replace(/[\u0080-\u{10ffff}]/gu, (character) => /[<>:"/\\|?*]/u.test(character.normalize("NFD")) ? "-" : character).replace(/(?:[^A-Za-z0-9._\-\u0080-\u{10ffff}]|[\p{Cc}\p{Cf}\p{Cs}\s])+/gu, "-"));
   if (!normalized || normalized === "." || normalized === "..")
     return "download.bin";
   const fitted = trimHyphenEdges(fitFileNameToPortableComponent({
@@ -5460,16 +5704,20 @@ function sanitizeTempFileName(fileName) {
   return fitted && fitted !== "." && fitted !== ".." && suffixWindowsReservedDeviceName(fitted) === fitted ? fitted : "download.bin";
 }
 async function cleanupTempDir(dir, identity, onCleanupError) {
+  let observed = false;
   try {
-    const current = fsSync9.lstatSync(dir, { bigint: true });
+    const current = fsSync10.lstatSync(dir, { bigint: true });
+    observed = true;
     if (!current || !sameFileIdentityForCleanup(current, identity)) {
-      return;
+      return false;
     }
-    await fs17.rm(dir, { recursive: true, force: true });
+    await removePath(dir, { recursive: true, force: true });
+    return true;
   } catch (err) {
-    if (!hasNodeErrorCode(err, "ENOENT")) {
-      onCleanupError?.(err);
-    }
+    if (hasNodeErrorCode(err, "ENOENT"))
+      return !observed;
+    onCleanupError?.(err);
+    return false;
   }
 }
 function resolveTempRoot(rootDir) {
@@ -5490,8 +5738,8 @@ function resolveTempFileCleanupSafety(value) {
   throw new TypeError("cleanupSafety must be compatible or require-bounded");
 }
 async function makeTempDirectory(prefix) {
-  const created = await fs17.mkdtemp(path16.toNamespacedPath(prefix));
-  return path16.join(path16.dirname(prefix), path16.basename(created));
+  const created = await fs18.mkdtemp(path17.toNamespacedPath(prefix));
+  return path17.join(path17.dirname(prefix), path17.basename(created));
 }
 async function createOwnedTempFile(params) {
   const cleanupSafety = resolveTempFileCleanupSafety(params.cleanupSafety);
@@ -5507,7 +5755,7 @@ async function createOwnedTempFile(params) {
       Promise.resolve().then(() => (init_directory_guard(), exports_directory_guard))
     ]);
     const admission = admitExistingTempWorkspaceRoot(rootDir);
-    const childPrefix = path16.join(admission.dir, prefix);
+    const childPrefix = path17.join(admission.dir, prefix);
     assertNoWindowsPathAlias(childPrefix, "filesystem", "temp directory uses a Windows filesystem namespace alias");
     const capability = new TempWorkspaceCleanupCapability(admission.dir, cleanupSafety, admission, 448);
     let dir;
@@ -5520,7 +5768,7 @@ async function createOwnedTempFile(params) {
       capability.prepareChildCreation();
       dir = await makeTempDirectory(childPrefix);
       assertNoWindowsPathAlias(dir, "filesystem", "temp directory uses a Windows filesystem namespace alias");
-      initialPath = path16.join(dir, initialFileName);
+      initialPath = path17.join(dir, initialFileName);
       assertNoWindowsPathAlias(initialPath, "filesystem", "temp file path uses a Windows filesystem namespace alias");
       capability.assertCurrent();
       const initial = inspectDirectoryIdentitySync(dir);
@@ -5543,7 +5791,7 @@ async function createOwnedTempFile(params) {
     }
     const owner = cleanupOwner;
     const file = (fileName) => {
-      const filePath = path16.join(dir, sanitizeTempFileName(fileName ?? params.fileName ?? "download.bin"));
+      const filePath = path17.join(dir, sanitizeTempFileName(fileName ?? params.fileName ?? "download.bin"));
       assertNoWindowsPathAlias(filePath, "filesystem", "temp file path uses a Windows filesystem namespace alias");
       return filePath;
     };
@@ -5571,12 +5819,12 @@ async function createOwnedTempFile(params) {
       identity
     };
   }
-  const dir = await makeTempDirectory(path16.join(rootDir, prefix));
+  const dir = await makeTempDirectory(path17.join(rootDir, prefix));
   assertNoWindowsPathAlias(dir, "filesystem", "temp directory uses a Windows filesystem namespace alias");
-  const identity = fsSync9.lstatSync(dir, { bigint: true });
+  const identity = fsSync10.lstatSync(dir, { bigint: true });
   const unregisterTempDir = registerTempPathForExit(dir, { recursive: true, identity });
   const file = (fileName) => {
-    const filePath = path16.join(dir, sanitizeTempFileName(fileName ?? params.fileName ?? "download.bin"));
+    const filePath = path17.join(dir, sanitizeTempFileName(fileName ?? params.fileName ?? "download.bin"));
     assertNoWindowsPathAlias(filePath, "filesystem", "temp file path uses a Windows filesystem namespace alias");
     return filePath;
   };
@@ -5587,10 +5835,18 @@ async function createOwnedTempFile(params) {
       unregisterTempDir();
     }
   };
+  let initialPath;
+  try {
+    initialPath = file();
+  } catch (error) {
+    if (await cleanupTempDir(dir, identity).catch(() => false))
+      unregisterTempDir();
+    throw error;
+  }
   return {
     target: {
       dir,
-      path: file(),
+      path: initialPath,
       file,
       cleanup,
       [Symbol.asyncDispose]: cleanup
@@ -5601,36 +5857,18 @@ async function createOwnedTempFile(params) {
 async function tempFile(params) {
   return (await createOwnedTempFile(params)).target;
 }
-// node_modules/acpx/dist/ipc-CyhxsuDZ.js
+// node_modules/acpx/dist/queue-owner-runtime-516db15c.js
 import { setTimeout as setTimeout$1 } from "node:timers/promises";
 
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-write.js
 init_directory_guard();
-import fs38 from "node:fs";
-import promises from "node:fs/promises";
-import path33 from "node:path";
-
-// node_modules/@openclaw/fs-safe/dist/suppressed-error.js
-function createSuppressedError(error, suppressed, message) {
-  const constructor = globalThis.SuppressedError;
-  if (constructor) {
-    return new constructor(error, suppressed, message);
-  }
-  const combined = new Error(message, {
-    cause: error instanceof Error ? error : undefined
-  });
-  combined.name = "SuppressedError";
-  Object.defineProperties(combined, {
-    error: { configurable: true, value: error },
-    suppressed: { configurable: true, value: suppressed }
-  });
-  return combined;
-}
-
-// node_modules/@openclaw/fs-safe/dist/sidecar-lock-write.js
 init_errors();
+import fs40 from "node:fs";
+import promises from "node:fs/promises";
+import path35 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/file-open-error.js
+init_error_detail();
 function annotateReadOnlyOpenError(error, filePath) {
   if (!(error instanceof Error) || error.code !== "EROFS")
     return;
@@ -5650,23 +5888,23 @@ init_native_binding();
 init_file_identity();
 init_native();
 init_native_binding();
-import fsSync10 from "node:fs";
-import path17 from "node:path";
+import fsSync11 from "node:fs";
+import path18 from "node:path";
 function nativeOpenFlags(flags) {
-  const closeOnExec = fsSync10.constants.O_CLOEXEC;
-  return flags | (closeOnExec ?? 0) | (typeof fsSync10.constants.O_NOFOLLOW === "number" ? fsSync10.constants.O_NOFOLLOW : 0);
+  const closeOnExec = fsSync11.constants.O_CLOEXEC;
+  return flags | (closeOnExec ?? 0) | (typeof fsSync11.constants.O_NOFOLLOW === "number" ? fsSync11.constants.O_NOFOLLOW : 0);
 }
 function removeNativeCreatedFileIfStillPinned(params) {
   if (!params.created) {
     return;
   }
   try {
-    const parentPathStat = fsSync10.lstatSync(params.parentPath, { bigint: true });
-    const parentFdStat = fsSync10.fstatSync(params.parentFd, { bigint: true });
-    const targetPath = path17.join(params.parentPath, params.basename);
-    const target = fsSync10.lstatSync(targetPath, { bigint: true });
+    const parentPathStat = fsSync11.lstatSync(params.parentPath, { bigint: true });
+    const parentFdStat = fsSync11.fstatSync(params.parentFd, { bigint: true });
+    const targetPath = path18.join(params.parentPath, params.basename);
+    const target = fsSync11.lstatSync(targetPath, { bigint: true });
     if (!parentPathStat.isSymbolicLink() && parentPathStat.isDirectory() && sameFileIdentityForCleanup(parentPathStat, parentFdStat) && !target.isSymbolicLink() && target.isFile() && sameFileIdentityForCleanup(target, params.created)) {
-      fsSync10.rmSync(targetPath);
+      fsSync11.rmSync(targetPath);
     }
   } catch {}
 }
@@ -5676,15 +5914,15 @@ async function createNativeExclusiveFile(targetPath, mode) {
     return;
   }
   const closeFd = captureNativeFdClose(binding);
-  const parentPath = path17.dirname(targetPath);
-  const basename = path17.basename(targetPath);
-  const parentFd = fsSync10.openSync(parentPath, fsSync10.constants.O_RDONLY | (typeof fsSync10.constants.O_DIRECTORY === "number" ? fsSync10.constants.O_DIRECTORY : 0));
+  const parentPath = path18.dirname(targetPath);
+  const basename = path18.basename(targetPath);
+  const parentFd = fsSync11.openSync(parentPath, fsSync11.constants.O_RDONLY | (typeof fsSync11.constants.O_DIRECTORY === "number" ? fsSync11.constants.O_DIRECTORY : 0));
   let fd;
   let created;
   try {
     let opened;
     try {
-      opened = binding.openBeneath(parentFd, basename, nativeOpenFlags(fsSync10.constants.O_WRONLY | fsSync10.constants.O_CREAT | fsSync10.constants.O_EXCL));
+      opened = binding.openBeneath(parentFd, basename, nativeOpenFlags(fsSync11.constants.O_WRONLY | fsSync11.constants.O_CREAT | fsSync11.constants.O_EXCL));
     } catch (error) {
       const openError = error;
       if (process.platform === "win32" && openError.code === "EPERM") {
@@ -5694,8 +5932,8 @@ async function createNativeExclusiveFile(targetPath, mode) {
       throw error;
     }
     fd = opened.fd;
-    fsSync10.fchmodSync(fd, mode);
-    created = fsSync10.fstatSync(fd, { bigint: true });
+    fsSync11.fchmodSync(fd, mode);
+    created = fsSync11.fstatSync(fd, { bigint: true });
     const ownedFd = fd;
     let open = true;
     return {
@@ -5710,7 +5948,7 @@ async function createNativeExclusiveFile(targetPath, mode) {
         const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data, encoding ?? "utf8");
         let offset = 0;
         while (offset < buffer.byteLength) {
-          const written = fsSync10.writeSync(ownedFd, buffer, offset, buffer.byteLength - offset);
+          const written = fsSync11.writeSync(ownedFd, buffer, offset, buffer.byteLength - offset);
           if (written <= 0) {
             throw Object.assign(new Error("native file write made no progress"), { code: "EIO" });
           }
@@ -5733,7 +5971,7 @@ async function createNativeExclusiveFile(targetPath, mode) {
     throw error;
   } finally {
     try {
-      fsSync10.closeSync(parentFd);
+      fsSync11.closeSync(parentFd);
     } catch {}
   }
 }
@@ -5756,7 +5994,7 @@ function snapshotByteView(bytes) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/copy-file-input.js
-import fs19 from "node:fs";
+import fs20 from "node:fs";
 
 // node_modules/@openclaw/fs-safe/dist/copy-policy.js
 init_errors();
@@ -5825,9 +6063,17 @@ function rethrowMutationAuthorityError(error) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/write-file-handle.js
-import fs18 from "node:fs";
+import fs19 from "node:fs";
 init_errors();
 var WRITE_CHUNK_BYTES = 512 * 1024;
+function assertFileWriteProgress(written, requested, noProgressMessage = "file write made no progress") {
+  if (typeof written === "number" && written <= 0) {
+    throw new FsSafeError("helper-failed", noProgressMessage);
+  }
+  if (!Number.isSafeInteger(written) || written > requested) {
+    throw new FsSafeError("helper-failed", "invalid file write byte count");
+  }
+}
 async function writeAllToFile(target, data, options = {}) {
   const buffer = typeof data === "string" ? Buffer.from(data, options.encoding ?? "utf8") : data;
   let offset = 0;
@@ -5836,16 +6082,14 @@ async function writeAllToFile(target, data, options = {}) {
     const position = options.position === undefined ? null : options.position + offset;
     options.assertBeforeMutation?.();
     const written = typeof target === "number" ? await new Promise((resolve, reject) => {
-      fs18.write(target, buffer, offset, length, position, (error, bytesWritten) => {
+      fs19.write(target, buffer, offset, length, position, (error, bytesWritten) => {
         if (error)
           reject(error);
         else
           resolve(bytesWritten);
       });
     }) : (await target.write(buffer, offset, length, position)).bytesWritten;
-    if (written <= 0) {
-      throw new FsSafeError("helper-failed", "file write made no progress");
-    }
+    assertFileWriteProgress(written, length);
     offset += written;
   }
 }
@@ -5909,9 +6153,9 @@ function resolveFileCopyCloneMode(mode) {
   return clone;
 }
 function assertCopySourceCurrent(source, identity) {
-  inspectFileIdentitySync(() => fs19.fstatSync(source.handle.fd, { bigint: true }), identity);
+  inspectFileIdentitySync(() => fs20.fstatSync(source.handle.fd, { bigint: true }), identity);
   inspectFileIdentitySync(() => {
-    const current = fs19.lstatSync(source.realPath, { bigint: true });
+    const current = fs20.lstatSync(source.realPath, { bigint: true });
     if (current.isSymbolicLink() || !current.isFile()) {
       throw new FsSafeError("path-mismatch", "copy source path changed");
     }
@@ -6022,7 +6266,7 @@ init_directory_guard();
 init_errors();
 init_file_identity();
 import syncFs2 from "node:fs";
-import fs20 from "node:fs/promises";
+import fs21 from "node:fs/promises";
 function readErrorCode(error) {
   if ((typeof error !== "object" || error === null) && typeof error !== "function") {
     return;
@@ -6044,7 +6288,7 @@ async function removeOwnedPath(params) {
     if (current.isSymbolicLink() || !current.isFile() || current.nlink !== 1n || !sameFileIdentityForCleanup(current, params.identity)) {
       return "preserved";
     }
-    await fs20.unlink(params.pathname);
+    await fs21.unlink(params.pathname);
     return "removed";
   } catch (error) {
     if (hasErrorCode(error, "ENOENT"))
@@ -6084,20 +6328,20 @@ async function cleanupPinnedFilePath(params) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-publication.js
-import fs37 from "node:fs";
-import path32 from "node:path";
+import fs39 from "node:fs";
+import path34 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-staging.js
 init_file_identity();
-import fs21 from "node:fs";
-import path18 from "node:path";
+import fs22 from "node:fs";
+import path19 from "node:path";
 import os2 from "node:os";
 import { randomUUID as randomUUID2 } from "node:crypto";
 function stagingPrefix(target) {
-  return `.fs-safe-lock-${sha256Hex(`${os2.hostname()}\x00${path18.basename(target)}`).slice(0, 16)}-`;
+  return `.fs-safe-lock-${sha256Hex(`${os2.hostname()}\x00${path19.basename(target)}`).slice(0, 16)}-`;
 }
 function sidecarStagingPath(target) {
-  return path18.join(path18.dirname(target), `${stagingPrefix(target)}${process.pid}-${randomUUID2()}.tmp`);
+  return path19.join(path19.dirname(target), `${stagingPrefix(target)}${process.pid}-${randomUUID2()}.tmp`);
 }
 function ownerAbsent(pid) {
   try {
@@ -6108,7 +6352,7 @@ function ownerAbsent(pid) {
   return false;
 }
 function cleanupSidecarStages(target, assertCurrent, native, onlyStage) {
-  const directory = path18.dirname(target), prefix = stagingPrefix(target);
+  const directory = path19.dirname(target), prefix = stagingPrefix(target);
   let entries;
   let authorityFailure;
   const assertAuthority = (candidate) => {
@@ -6122,7 +6366,7 @@ function cleanupSidecarStages(target, assertCurrent, native, onlyStage) {
   try {
     assertAuthority();
     if (!onlyStage)
-      entries = fs21.opendirSync(directory);
+      entries = fs22.opendirSync(directory);
     for (let count = 0;count < (onlyStage ? 1 : 64); count++) {
       const entry = onlyStage ?? entries.readSync();
       if (!entry)
@@ -6136,34 +6380,34 @@ function cleanupSidecarStages(target, assertCurrent, native, onlyStage) {
       const pid = Number(match[1]);
       if (!Number.isSafeInteger(pid) || !ownerAbsent(pid))
         continue;
-      const candidate = path18.join(directory, entry.name);
+      const candidate = path19.join(directory, entry.name);
       let fd;
       try {
         assertAuthority(candidate);
-        const before = fs21.lstatSync(candidate, { bigint: true });
+        const before = fs22.lstatSync(candidate, { bigint: true });
         if (onlyStage && !sameFileIdentityForCleanup(before, onlyStage.identity))
           continue;
         if (!before.isFile() || before.isSymbolicLink() || before.nlink > 2n || process.getuid && before.uid !== BigInt(process.getuid()))
           continue;
-        fd = fs21.openSync(candidate, fs21.constants.O_RDONLY | (fs21.constants.O_NOFOLLOW ?? 0) | (fs21.constants.O_NONBLOCK ?? 0));
-        const held = fs21.fstatSync(fd, { bigint: true });
+        fd = fs22.openSync(candidate, fs22.constants.O_RDONLY | (fs22.constants.O_NOFOLLOW ?? 0) | (fs22.constants.O_NONBLOCK ?? 0));
+        const held = fs22.fstatSync(fd, { bigint: true });
         if (!sameFileIdentityForCleanup(before, held))
           continue;
         assertAuthority(candidate);
-        const current = fs21.lstatSync(candidate, { bigint: true });
+        const current = fs22.lstatSync(candidate, { bigint: true });
         if (!sameFileIdentityForCleanup(current, held) || !ownerAbsent(pid))
           continue;
         if (native?.binding.removeStagedFile)
           native.binding.removeStagedFile(native.fd, entry.name, fd);
         else
-          fs21.unlinkSync(candidate);
+          fs22.unlinkSync(candidate);
       } catch {
         if (authorityFailure)
           throw authorityFailure.error;
       } finally {
         if (fd !== undefined)
           try {
-            fs21.closeSync(fd);
+            fs22.closeSync(fd);
           } catch {}
       }
     }
@@ -6182,7 +6426,7 @@ function sidecarPublicationPending(target, onStage, options = {}) {
   let entries;
   let callbackFailure;
   try {
-    const current = fs21.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    const current = fs22.lstatSync(target, { bigint: true, throwIfNoEntry: false });
     if (!current)
       return !options.requireStage;
     if (options.identity && !sameFileIdentityForCleanup(current, options.identity))
@@ -6194,14 +6438,14 @@ function sidecarPublicationPending(target, onStage, options = {}) {
     if (current.nlink !== 2n)
       return false;
     const prefix = stagingPrefix(target);
-    entries = fs21.opendirSync(path18.dirname(target));
+    entries = fs22.opendirSync(path19.dirname(target));
     for (;; ) {
       const entry = entries.readSync();
       if (!entry)
         break;
       if (!entry.name.startsWith(prefix) || !/^[1-9]\d*-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/.test(entry.name.slice(prefix.length)))
         continue;
-      const stage = fs21.lstatSync(path18.join(path18.dirname(target), entry.name), { bigint: true, throwIfNoEntry: false });
+      const stage = fs22.lstatSync(path19.join(path19.dirname(target), entry.name), { bigint: true, throwIfNoEntry: false });
       if (stage?.isFile() && !stage.isSymbolicLink() && sameFileIdentityForCleanup(stage, current)) {
         try {
           onStage?.(entry.name, current);
@@ -6212,7 +6456,7 @@ function sidecarPublicationPending(target, onStage, options = {}) {
         return true;
       }
     }
-    const after = fs21.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    const after = fs22.lstatSync(target, { bigint: true, throwIfNoEntry: false });
     return !options.requireStage && (!after || !sameFileIdentityForCleanup(after, current) || after.nlink === 1n);
   } catch {
     if (callbackFailure)
@@ -6230,27 +6474,28 @@ init_errors();
 init_file_identity();
 
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-reclaim.js
-import { randomBytes } from "node:crypto";
-import fsSync11 from "node:fs";
-import fs36 from "node:fs/promises";
-import path31 from "node:path";
+init_bounded_read();
 init_errors();
 init_file_identity();
+import { randomBytes } from "node:crypto";
+import fsSync12 from "node:fs";
+import fs37 from "node:fs/promises";
+import path32 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-root.js
-import path30 from "node:path";
+import path31 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/file-lock-sync-root.js
-import fs35 from "node:fs";
-import path29 from "node:path";
+import fs36 from "node:fs";
+import path30 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/deny-mutations.js
-import fs30 from "node:fs";
-import path24 from "node:path";
+import fs31 from "node:fs";
+import path25 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/deny-mutation-match.js
 init_path();
-import path23 from "node:path";
+import path24 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/path-case.js
 init_directory_guard();
@@ -6258,20 +6503,22 @@ init_file_identity();
 init_path();
 init_realpath();
 import { randomUUID as randomUUID3 } from "node:crypto";
-import fs29 from "node:fs";
-import path22 from "node:path";
+import fs30 from "node:fs";
+import path23 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/replace-file-descriptor.js
 init_errors();
 init_strict_file_identity();
 init_directory_mode_node();
 import syncFs3 from "node:fs";
-import fs23 from "node:fs/promises";
+import fs24 from "node:fs/promises";
 
 // node_modules/@openclaw/fs-safe/dist/publication-recovery.js
-import fs22 from "node:fs";
+import fs23 from "node:fs";
+init_bounded_read();
 init_errors();
 init_test_hooks();
+init_timing();
 init_native();
 var non9pDevices = new Set;
 function shouldPrepareDrvfsRecovery(enabled, dev) {
@@ -6308,12 +6555,12 @@ function admitsDrvfsRenameRecoveryAtFd(parentFd) {
     if (!Number.isInteger(parentFd) || parentFd < 0)
       return false;
     const observation = hook ? hook(parentFd) : (() => {
-      if (fs22.statfsSync("/proc/self/fd", { bigint: true }).type !== 0x9fa0n)
+      if (fs23.statfsSync("/proc/self/fd", { bigint: true }).type !== 0x9fa0n)
         return;
       return {
-        magic: fs22.statfsSync(`/proc/self/fd/${parentFd}`, { bigint: true }).type,
-        fdinfo: fs22.readFileSync(`/proc/self/fdinfo/${parentFd}`, "utf8"),
-        mountinfo: fs22.readFileSync("/proc/self/mountinfo", "utf8")
+        magic: fs23.statfsSync(`/proc/self/fd/${parentFd}`, { bigint: true }).type,
+        fdinfo: fs23.readFileSync(`/proc/self/fdinfo/${parentFd}`, "utf8"),
+        mountinfo: fs23.readFileSync("/proc/self/mountinfo", "utf8")
       };
     })();
     if (!observation || observation.magic !== 0x01021997n)
@@ -6381,17 +6628,17 @@ function recoverAfterHiddenRenameSync(params) {
   }
 }
 function assertRecoveredFile(fd, expected, content) {
-  assertRecoveredPublication(fs22.fstatSync(fd, { bigint: true }), expected);
+  assertRecoveredPublication(fs23.fstatSync(fd, { bigint: true }), expected);
   if (content && !readFileDescriptorBoundedSync(fd, content.byteLength).equals(content)) {
     throw new FsSafeError("path-mismatch", "published content changed during DrvFS recovery");
   }
-  assertRecoveredPublication(fs22.fstatSync(fd, { bigint: true }), expected);
+  assertRecoveredPublication(fs23.fstatSync(fd, { bigint: true }), expected);
 }
 function reopenRecoveredNativeFile(binding, parentFd, basename, expected, content) {
   if (!binding.openBeneath || !binding.closeOwnedFd || !binding.stagedFileMatches) {
     throw new FsSafeError("helper-unavailable", "native DrvFS recovery requires descriptor-relative verification");
   }
-  const fd = binding.openBeneath(parentFd, basename, nativeOpenFlags(fs22.constants.O_RDONLY | fs22.constants.O_NONBLOCK)).fd;
+  const fd = binding.openBeneath(parentFd, basename, nativeOpenFlags(fs23.constants.O_RDONLY | fs23.constants.O_NONBLOCK)).fd;
   try {
     assertRecoveredFile(fd, expected, content);
     if (!binding.stagedFileMatches(parentFd, basename, fd)) {
@@ -6405,6 +6652,7 @@ function reopenRecoveredNativeFile(binding, parentFd, basename, expected, conten
 }
 
 // node_modules/@openclaw/fs-safe/dist/replace-file-descriptor.js
+init_atomic_io();
 function parentCloseFailure(primary, closeError) {
   return primary ? new AggregateError([primary.error, closeError], "Atomic parent preparation and close failed") : closeError;
 }
@@ -6421,12 +6669,12 @@ async function pinDirectoryForMode(params) {
   if (process.platform === "win32") {
     return;
   }
-  const expected = params.expectedIdentity ?? (params.fsModule === fs23 ? inspectFileIdentitySync(() => assertDirectory(syncFs3.lstatSync(params.dirPath, { bigint: true }), params.dirPath)) : await inspectFileIdentity(async () => assertDirectory(await params.fsModule.lstat(params.dirPath, { bigint: true }), params.dirPath)));
+  const expected = params.expectedIdentity ?? (params.fsModule === fs24 ? inspectFileIdentitySync(() => assertDirectory(syncFs3.lstatSync(params.dirPath, { bigint: true }), params.dirPath)) : await inspectFileIdentity(async () => assertDirectory(await params.fsModule.lstat(params.dirPath, { bigint: true }), params.dirPath)));
   const handle = await params.fsModule.open(params.dirPath, directoryOpenFlags());
   try {
     const owner = ownDirectoryMode({
       async inspect() {
-        const opened = params.fsModule === fs23 ? inspectFileIdentitySync(() => assertDirectory(syncFs3.fstatSync(handle.fd, { bigint: true }), params.dirPath), expected) : await inspectFileIdentity(async () => assertDirectory(await handle.stat({ bigint: true }), params.dirPath), expected);
+        const opened = params.fsModule === fs24 ? inspectFileIdentitySync(() => assertDirectory(syncFs3.fstatSync(handle.fd, { bigint: true }), params.dirPath), expected) : await inspectFileIdentity(async () => assertDirectory(await handle.stat({ bigint: true }), params.dirPath), expected);
         return Number(opened.mode & 4095n);
       },
       chmod: (mode) => {
@@ -6508,7 +6756,7 @@ function* writeTempFile(io, params) {
     const writing = file.writeFile(params.content, true);
     if (io.asynchronous)
       yield writing;
-    if ((io.asyncFs === fs23 || process.platform === "win32" && io.syncFs === syncFs3) && !params.sync) {
+    if ((io.asyncFs === fs24 || process.platform === "win32" && io.syncFs === syncFs3) && !params.sync) {
       const current = inspectAtomicIdentity(io, () => file.statExact(), identity, true);
       const modeMask = process.platform === "win32" ? 128 : 4095;
       if (Number(current.mode & BigInt(modeMask)) === (params.mode & modeMask))
@@ -6535,11 +6783,14 @@ function* writeTempFile(io, params) {
   }
 }
 
+// node_modules/@openclaw/fs-safe/dist/path-case.js
+init_atomic_io();
+
 // node_modules/@openclaw/fs-safe/dist/replace-file-temp-owner.js
 init_directory_guard();
 import syncFs4 from "node:fs";
-import fs28 from "node:fs/promises";
-import path21 from "node:path";
+import fs29 from "node:fs/promises";
+import path22 from "node:path";
 init_errors();
 init_file_identity();
 
@@ -6567,13 +6818,16 @@ async function withAsyncDirectoryGuards(guards, mutate, options = {}) {
   return result;
 }
 
+// node_modules/@openclaw/fs-safe/dist/replace-file-temp-owner.js
+init_atomic_io();
+
 // node_modules/@openclaw/fs-safe/dist/drvfs-parent.js
 init_directory_guard();
-import fs27 from "node:fs";
+import fs28 from "node:fs";
 
 // node_modules/@openclaw/fs-safe/dist/staged-directory.js
-import fs26 from "node:fs";
-import path20 from "node:path";
+import fs27 from "node:fs";
+import path21 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/directory-receipt.js
 init_directory_guard();
@@ -6581,7 +6835,7 @@ init_errors();
 init_file_identity();
 init_realpath();
 init_windows_path_alias();
-import fs24 from "node:fs";
+import fs25 from "node:fs";
 var numericFields = ["dev", "mode", "nlink", "uid", "gid", "rdev", "blksize", "ino", "size", "blocks"];
 var timeFields = ["atime", "mtime", "ctime", "birthtime"];
 var authorities = new WeakMap;
@@ -6658,7 +6912,7 @@ function receiptFromAuthority(authority) {
     exactIdentity: authority.identity,
     path: authority.path,
     realPath: authority.realPath,
-    identity: Object.assign(Object.create(fs24.Stats.prototype), authority.metadata)
+    identity: Object.assign(Object.create(fs25.Stats.prototype), authority.metadata)
   };
   authorities.set(receipt, authority);
   identities.set(receipt.identity, authority);
@@ -6704,22 +6958,22 @@ init_native_policy_directory_observation();
 init_path();
 init_realpath();
 init_strict_file_identity();
-import fs25 from "node:fs";
-import path19 from "node:path";
-var checkedDirectoryObservation = Symbol("checked mutation directory observation");
+import fs26 from "node:fs";
+import path20 from "node:path";
+var checkedDirectoryObservation = /* @__PURE__ */ Symbol("checked mutation directory observation");
 var directoryObservers = new WeakMap;
 function identity(stat) {
   return Object.freeze({ dev: stat.dev, ino: stat.ino, mode: stat.mode, nlink: stat.nlink });
 }
-function sameIdentity(left, right, directory = false) {
-  return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode && (directory || left.nlink === right.nlink);
+function sameMutationIdentity(left, right, ignoreDirectoryLinkCount = false) {
+  return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode && (ignoreDirectoryLinkCount || left.nlink === right.nlink);
 }
 function directoryMode(mode) {
   return (mode & 61440n) === 16384n;
 }
 function absent(pathname) {
   try {
-    return fs25.lstatSync(pathname, { throwIfNoEntry: false }) === undefined;
+    return fs26.lstatSync(pathname, { throwIfNoEntry: false }) === undefined;
   } catch (error) {
     return isNotFoundPathError(error) && error.code === "ENOENT";
   }
@@ -6729,7 +6983,7 @@ function missingMutationSegments(observation) {
 }
 function nextMissingMutationPath(observation) {
   const segment = observation.missingSegments[observation.missingOffset];
-  return segment === undefined ? undefined : path19.join(observation.ancestor, segment);
+  return segment === undefined ? undefined : path20.join(observation.ancestor, segment);
 }
 function checkedMutationDirectory(pathname, canonicalPath, stat, observeCurrent) {
   if (!directoryMode(stat.mode)) {
@@ -6746,34 +7000,34 @@ function checkedMutationDirectory(pathname, canonicalPath, stat, observeCurrent)
   return observation;
 }
 function checkedDirectory(observation) {
-  return observation[checkedDirectoryObservation] === true && path19.isAbsolute(observation.path) && path19.isAbsolute(observation.canonicalPath) && directoryMode(observation.identity.mode);
+  return observation[checkedDirectoryObservation] === true && path20.isAbsolute(observation.path) && path20.isAbsolute(observation.canonicalPath) && directoryMode(observation.identity.mode);
 }
 function mutationObservationUsesDirectory(observation, directory) {
-  return checkedDirectory(directory) && observation.ancestor === directory.path && observation.canonicalAncestor === directory.canonicalPath && sameIdentity(observation.entry, directory.identity) && sameIdentity(observation.identity, directory.identity);
+  return checkedDirectory(directory) && observation.ancestor === directory.path && observation.canonicalAncestor === directory.canonicalPath && sameMutationIdentity(observation.entry, directory.identity) && sameMutationIdentity(observation.identity, directory.identity);
 }
 function observeMutationPath(pathname) {
   try {
     let ancestor = pathname;
     const reversedMissing = [];
     while (absent(ancestor)) {
-      const parent = path19.dirname(ancestor);
+      const parent = path20.dirname(ancestor);
       if (parent === ancestor)
         return;
-      reversedMissing.push(path19.basename(ancestor));
+      reversedMissing.push(path20.basename(ancestor));
       ancestor = parent;
     }
     reversedMissing.reverse();
     const missingSegments = Object.freeze(reversedMissing);
-    const entry = inspectFileIdentitySync(() => fs25.lstatSync(ancestor, { bigint: true }));
+    const entry = inspectFileIdentitySync(() => fs26.lstatSync(ancestor, { bigint: true }));
     const canonicalAncestor = realpathSync.native(ancestor);
-    const stat = canonicalAncestor === ancestor ? entry : inspectFileIdentitySync(() => fs25.lstatSync(canonicalAncestor, { bigint: true }));
+    const stat = canonicalAncestor === ancestor ? entry : inspectFileIdentitySync(() => fs26.lstatSync(canonicalAncestor, { bigint: true }));
     if (stat.isSymbolicLink() || missingSegments.length > 0 && !stat.isDirectory())
       return;
     const observation = Object.freeze({
       path: pathname,
       ancestor,
       canonicalAncestor,
-      canonicalPath: path19.join(canonicalAncestor, ...missingSegments),
+      canonicalPath: path20.join(canonicalAncestor, ...missingSegments),
       entry: identity(entry),
       identity: identity(stat),
       missingSegments,
@@ -6786,11 +7040,11 @@ function observeMutationPath(pathname) {
 }
 function mutationObservationCurrent(observation) {
   try {
-    const entry = inspectFileIdentitySync(() => fs25.lstatSync(observation.ancestor, { bigint: true }));
-    if (!sameIdentity(observation.entry, entry, entry.isDirectory()) || realpathSync.native(observation.ancestor) !== observation.canonicalAncestor)
+    const entry = inspectFileIdentitySync(() => fs26.lstatSync(observation.ancestor, { bigint: true }));
+    if (!sameMutationIdentity(observation.entry, entry, entry.isDirectory()) || realpathSync.native(observation.ancestor) !== observation.canonicalAncestor)
       return false;
-    const stat = observation.canonicalAncestor === observation.ancestor ? entry : inspectFileIdentitySync(() => fs25.lstatSync(observation.canonicalAncestor, { bigint: true }));
-    return sameIdentity(observation.identity, stat, stat.isDirectory()) && (missingMutationSegments(observation) === 0 || stat.isDirectory() && absent(nextMissingMutationPath(observation)));
+    const stat = observation.canonicalAncestor === observation.ancestor ? entry : inspectFileIdentitySync(() => fs26.lstatSync(observation.canonicalAncestor, { bigint: true }));
+    return sameMutationIdentity(observation.identity, stat, stat.isDirectory()) && (missingMutationSegments(observation) === 0 || stat.isDirectory() && absent(nextMissingMutationPath(observation)));
   } catch {
     return false;
   }
@@ -6827,12 +7081,12 @@ function mutationObservationsCurrent(observations, directories) {
       if (group.directories.length && ![...missing].every(absent))
         return false;
       const observed = group.directories.length ? directoryObservers.get(group.directories[0])?.() : undefined;
-      const stat = observed?.identity ?? inspectFileIdentitySync(() => fs25.lstatSync(pathname, { bigint: true }));
+      const stat = observed?.identity ?? inspectFileIdentitySync(() => fs26.lstatSync(pathname, { bigint: true }));
       const canonical = observed?.canonicalPath ?? realpathSync.native(pathname);
       const isDirectory = directoryMode(stat.mode);
-      if (!group.observations.every((observation) => canonical === observation.canonicalAncestor && sameIdentity(observation.entry, stat, isDirectory) && sameIdentity(observation.identity, stat, isDirectory) && (missingMutationSegments(observation) === 0 || isDirectory)))
+      if (!group.observations.every((observation) => canonical === observation.canonicalAncestor && sameMutationIdentity(observation.entry, stat, isDirectory) && sameMutationIdentity(observation.identity, stat, isDirectory) && (missingMutationSegments(observation) === 0 || isDirectory)))
         return false;
-      if (!group.directories.every((directory) => isDirectory && sameIdentity(directory.identity, stat) && canonical === directory.canonicalPath))
+      if (!group.directories.every((directory) => isDirectory && sameMutationIdentity(directory.identity, stat) && canonical === directory.canonicalPath))
         return false;
       return group.directories.length > 0 || [...missing].every(absent);
     };
@@ -6857,7 +7111,7 @@ function advanceMutationObservation(observation, parent, child) {
   const nextMissingPath = nextMissingMutationPath(observation);
   if (nextMissingPath === undefined || nextMissingPath !== child.path)
     return observation;
-  if (!checkedDirectory(parent) || !checkedDirectory(child) || observation.ancestor !== parent.path || observation.canonicalAncestor !== parent.canonicalPath || !sameIdentity(observation.entry, parent.identity, true) || !sameIdentity(observation.identity, parent.identity, true) || parent.path !== parent.canonicalPath || child.path !== child.canonicalPath || path19.dirname(child.path) !== parent.path)
+  if (!checkedDirectory(parent) || !checkedDirectory(child) || observation.ancestor !== parent.path || observation.canonicalAncestor !== parent.canonicalPath || !sameMutationIdentity(observation.entry, parent.identity, true) || !sameMutationIdentity(observation.identity, parent.identity, true) || parent.path !== parent.canonicalPath || child.path !== child.canonicalPath || path20.dirname(child.path) !== parent.path)
     return;
   return Object.freeze({
     ...observation,
@@ -6879,7 +7133,7 @@ function exactIdentityMatches2(expected, actual) {
   });
 }
 function describeStagedDirectory(fd, pathname) {
-  const identity = fs26.fstatSync(fd, { bigint: true });
+  const identity = fs27.fstatSync(fd, { bigint: true });
   if (!identity.isDirectory()) {
     throw new FsSafeError("not-file", "staging parent must be a directory");
   }
@@ -6892,7 +7146,7 @@ function describeStagedDirectory(fd, pathname) {
   return receipt;
 }
 function assertStagedDirectoryCurrent(receipt) {
-  const current = fs26.lstatSync(receipt.path, { bigint: true });
+  const current = fs27.lstatSync(receipt.path, { bigint: true });
   if (!current.isDirectory() || !exactIdentityMatches2(receipt.identity, current) || realpathSync(receipt.path) !== receipt.realPath) {
     throw new FsSafeError("path-mismatch", "staging directory pathname changed");
   }
@@ -6913,7 +7167,7 @@ function assertNativeStagedDirectoryCurrent(binding, fd, directory) {
   assertStagedDirectoryCurrent(directory);
 }
 function describeNativeStagedDirectory(binding, fd, canonicalPath) {
-  const stat = fs26.fstatSync(fd, { bigint: true });
+  const stat = fs27.fstatSync(fd, { bigint: true });
   if (!stat.isDirectory())
     throw new FsSafeError("not-file", "staging parent must be a directory");
   const pathname = resolvePathPreservingWindowsRoot(canonicalPath);
@@ -6925,19 +7179,16 @@ function describeNativeStagedDirectory(binding, fd, canonicalPath) {
   assertNativeStagedDirectoryCurrent(binding, fd, directory);
   return { directory, stat };
 }
-function sameDirectoryMetadata(left, right) {
-  return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode && left.nlink === right.nlink;
-}
 function describePolicyStagedDirectory(fd, pathname, binding) {
-  const resolved = path20.resolve(pathname);
-  const descriptor = fs26.fstatSync(fd, { bigint: true });
+  const resolved = path21.resolve(pathname);
+  const descriptor = fs27.fstatSync(fd, { bigint: true });
   if (!descriptor.isDirectory()) {
     throw new FsSafeError("not-file", "staging parent must be a directory");
   }
   const observeCurrent = nativePolicyDirectoryObserver(binding, fd, resolved);
   const observed = observeCurrent?.();
   if (observed) {
-    if (!sameDirectoryMetadata(descriptor, observed.identity)) {
+    if (!sameMutationIdentity(descriptor, observed.identity)) {
       throw new NativePolicyDirectoryMismatch;
     }
     const directory = Object.freeze({
@@ -6954,9 +7205,9 @@ function describePolicyStagedDirectory(fd, pathname, binding) {
     });
   }
   const before = inspectDirectoryIdentitySync(resolved);
-  const canonicalPath = path20.resolve(realpathSync.native(resolved));
+  const canonicalPath = path21.resolve(realpathSync.native(resolved));
   const after = inspectDirectoryIdentitySync(resolved, descriptor);
-  if (canonicalPath !== resolved || !sameDirectoryMetadata(descriptor, before) || !sameDirectoryMetadata(descriptor, after) || path20.resolve(realpathSync.native(resolved)) !== canonicalPath) {
+  if (canonicalPath !== resolved || !sameMutationIdentity(descriptor, before) || !sameMutationIdentity(descriptor, after) || path21.resolve(realpathSync.native(resolved)) !== canonicalPath) {
     throw new FsSafeError("path-mismatch", "staging directory pathname changed");
   }
   const directory = Object.freeze({
@@ -6973,13 +7224,13 @@ function describePolicyStagedDirectory(fd, pathname, binding) {
 function assertPolicyStagedDirectoryCurrent(captured) {
   const observed = captured.observeCurrent?.();
   if (observed) {
-    if (!sameDirectoryMetadata(captured.stat, observed.identity) || observed.canonicalPath !== captured.directory.realPath) {
+    if (!sameMutationIdentity(captured.stat, observed.identity) || observed.canonicalPath !== captured.directory.realPath) {
       throw new FsSafeError("path-mismatch", "staging directory pathname changed");
     }
     return captured.stat;
   }
   const current = inspectDirectoryIdentitySync(captured.directory.path, captured.directory.identity);
-  if (!sameDirectoryMetadata(captured.stat, current) || path20.resolve(realpathSync.native(captured.directory.path)) !== captured.directory.realPath) {
+  if (!sameMutationIdentity(captured.stat, current) || path21.resolve(realpathSync.native(captured.directory.path)) !== captured.directory.realPath) {
     throw new FsSafeError("path-mismatch", "staging directory pathname changed");
   }
   return current;
@@ -6993,7 +7244,7 @@ function refreshPolicyStagedDirectoryObservation(captured) {
     return checkedMutationDirectory(captured.directory.path, observed.canonicalPath, observed.identity, captured.observeCurrent);
   }
   const current = inspectDirectoryIdentitySync(captured.directory.path, captured.directory.identity);
-  const canonicalPath = path20.resolve(realpathSync.native(captured.directory.path));
+  const canonicalPath = path21.resolve(realpathSync.native(captured.directory.path));
   if (canonicalPath !== captured.directory.realPath) {
     throw new FsSafeError("path-mismatch", "staging directory pathname changed");
   }
@@ -7002,14 +7253,14 @@ function refreshPolicyStagedDirectoryObservation(captured) {
 function openStagedDirectory(directory) {
   const expected = typeof directory === "string" ? undefined : directoryReceiptAuthority(ownDirectoryReceipt(directory));
   const pathname = resolvePathPreservingWindowsRoot(typeof directory === "string" ? directory : expected.path);
-  const before = fs26.lstatSync(pathname, { bigint: true });
+  const before = fs27.lstatSync(pathname, { bigint: true });
   if (!before.isDirectory()) {
     throw new FsSafeError("not-file", "staging parent must be a real directory");
   }
   if (expected && (!exactIdentityMatches2(expected.identity, before) || realpathSync(pathname) !== expected.realPath)) {
     throw new FsSafeError("path-mismatch", "stale staging directory receipt");
   }
-  const fd = fs26.openSync(pathname, fs26.constants.O_RDONLY | fs26.constants.O_DIRECTORY | fs26.constants.O_NOFOLLOW | fs26.constants.O_NONBLOCK);
+  const fd = fs27.openSync(pathname, fs27.constants.O_RDONLY | fs27.constants.O_DIRECTORY | fs27.constants.O_NOFOLLOW | fs27.constants.O_NONBLOCK);
   try {
     const receipt = describeStagedDirectory(fd, pathname);
     if (!exactIdentityMatches2(before, receipt.identity)) {
@@ -7018,7 +7269,7 @@ function openStagedDirectory(directory) {
     return { fd, receipt };
   } catch (error) {
     try {
-      fs26.closeSync(fd);
+      fs27.closeSync(fd);
     } catch (closeError) {
       throw new AggregateError([error, closeError], "staging directory admission and close failed");
     }
@@ -7037,23 +7288,23 @@ function retainDrvfsParent(directory, dev, filesystemChecked = false) {
     parent = openStagedDirectory(guard.realPath);
     const retained = parent;
     const assertCurrent = () => {
-      inspectFileIdentitySync(() => fs27.fstatSync(retained.fd, { bigint: true }), guard.stat);
+      inspectFileIdentitySync(() => fs28.fstatSync(retained.fd, { bigint: true }), guard.stat);
       assertDirectoryGuard(guard, "native");
       assertStagedDirectoryCurrent(retained.receipt);
     };
     assertCurrent();
     if (!filesystemChecked && !mayPrepareDrvfsRecoveryAtFd(retained.fd, retained.receipt.identity.dev)) {
       parent = undefined;
-      fs27.closeSync(retained.fd);
+      fs28.closeSync(retained.fd);
       return;
     }
     return { fd: retained.fd, assertCurrent, close() {
-      fs27.closeSync(retained.fd);
+      fs28.closeSync(retained.fd);
     } };
   } catch {
     if (parent)
       try {
-        fs27.closeSync(parent.fd);
+        fs28.closeSync(parent.fd);
       } catch {}
     return;
   }
@@ -7076,12 +7327,12 @@ function isErrorValue(error) {
   }
 }
 async function removePathIfIdentityUnchanged(targetPath, identity) {
-  const parentGuard = await createAsyncDirectoryGuard(path21.dirname(targetPath), { bigint: true });
+  const parentGuard = await createAsyncDirectoryGuard(path22.dirname(targetPath), { bigint: true });
   await withAsyncDirectoryGuards([parentGuard], async () => {
     const current = syncFs4.lstatSync(targetPath, { bigint: true });
     if (current.isSymbolicLink() || !current.isFile() || !sameFileIdentityForCleanup(current, identity))
       return;
-    await fs28.unlink(targetPath);
+    await fs29.unlink(targetPath);
   });
 }
 function assertOwnedFile(stat, pathname, pathnameEntry) {
@@ -7148,7 +7399,7 @@ class AtomicTempOwner {
       throw new Error("Atomic temp owner has no descriptor");
     return this.resource.fd;
   }
-  *prepareRecovery(content, directory = path21.dirname(this.pathname), filesystemChecked = false) {
+  *prepareRecovery(content, directory = path22.dirname(this.pathname), filesystemChecked = false) {
     if (!shouldPrepareDrvfsRecovery(true))
       return;
     this.recoveryParent = retainDrvfsParent(directory, this.identity.dev, filesystemChecked);
@@ -7284,7 +7535,7 @@ class AtomicTempOwner {
       return true;
     try {
       const observation = this.io.lstatExact(this.pathname);
-      const current = this.io.asyncFs && this.io.asyncFs !== fs28 ? yield* wait(observation) : observation;
+      const current = this.io.asyncFs && this.io.asyncFs !== fs29 ? yield* wait(observation) : observation;
       if (!current.isSymbolicLink() && current.isFile() && current.nlink === 1n && sameFileIdentityForCleanup(current, identity)) {
         yield* this.io.unlink(this.pathname);
       }
@@ -7342,16 +7593,16 @@ function probeEntry(directory, name, names) {
   if (alternate === name)
     return;
   const bothListed = names.has(name) && names.has(alternate);
-  const originalPath = path22.join(directory, name);
+  const originalPath = path23.join(directory, name);
   let original;
   let observed;
   try {
-    original = inspectFileIdentitySync(() => fs29.lstatSync(originalPath, { bigint: true }));
+    original = inspectFileIdentitySync(() => fs30.lstatSync(originalPath, { bigint: true }));
     try {
-      const other = inspectFileIdentitySync(() => fs29.lstatSync(path22.join(directory, alternate), { bigint: true }));
+      const other = inspectFileIdentitySync(() => fs30.lstatSync(path23.join(directory, alternate), { bigint: true }));
       const sameIdentity = sameFileIdentityForCleanup(original, other);
       if (sameIdentity || bothListed) {
-        const currentNames = new Set(fs29.readdirSync(directory));
+        const currentNames = new Set(fs30.readdirSync(directory));
         const bothCurrent = currentNames.has(name) && currentNames.has(alternate);
         if (bothListed && !bothCurrent)
           return;
@@ -7367,13 +7618,13 @@ function probeEntry(directory, name, names) {
   } catch {
     return;
   }
-  inspectFileIdentitySync(() => fs29.lstatSync(originalPath, { bigint: true }), original);
+  inspectFileIdentitySync(() => fs30.lstatSync(originalPath, { bigint: true }), original);
   return observed;
 }
 function probeTemporaryEntry(directory) {
   const name = `.fs-safe-case-probe-${randomUUID3()}`;
-  const io = AtomicIo.sync(fs29);
-  const owner = new AtomicTempOwner(path22.join(directory, name), io);
+  const io = AtomicIo.sync(fs30);
+  const owner = new AtomicTempOwner(path23.join(directory, name), io);
   try {
     owner.start();
     owner.adopt(runSync(writeTempFile(io, {
@@ -7384,7 +7635,7 @@ function probeTemporaryEntry(directory) {
       onIdentity: owner.onIdentity
     })));
     runSync(owner.assertCurrent());
-    const observed = probeEntry(directory, name, new Set(fs29.readdirSync(directory)));
+    const observed = probeEntry(directory, name, new Set(fs30.readdirSync(directory)));
     runSync(owner.assertCurrent());
     return observed;
   } finally {
@@ -7394,7 +7645,7 @@ function probeTemporaryEntry(directory) {
 function probeDirectory(directory, allowTemporaryProbe, preferredName) {
   const canonical = realpathSync.native(directory);
   const identity = inspectDirectoryIdentitySync(canonical);
-  const names = new Set(fs29.readdirSync(canonical));
+  const names = new Set(fs30.readdirSync(canonical));
   let observed = preferredName === undefined ? undefined : probeEntry(canonical, preferredName, names);
   for (const name of names) {
     if (observed !== undefined)
@@ -7407,11 +7658,11 @@ function probeDirectory(directory, allowTemporaryProbe, preferredName) {
   return realpathSync.native(directory) === canonical ? observed : undefined;
 }
 function probePathCaseInsensitiveSync2(targetPath, options = {}) {
-  const resolved = path22.resolve(targetPath);
+  const resolved = path23.resolve(targetPath);
   const allowTemporaryProbe = options.allowTemporaryProbe !== false;
   let targetExists = true;
   try {
-    fs29.lstatSync(resolved);
+    fs30.lstatSync(resolved);
   } catch (error) {
     if (!isNotFoundPathError(error))
       return;
@@ -7419,16 +7670,16 @@ function probePathCaseInsensitiveSync2(targetPath, options = {}) {
   }
   if (targetExists) {
     try {
-      return probeDirectory(path22.dirname(resolved), allowTemporaryProbe, path22.basename(resolved));
+      return probeDirectory(path23.dirname(resolved), allowTemporaryProbe, path23.basename(resolved));
     } catch {
       return;
     }
   }
-  let directory = path22.dirname(resolved);
+  let directory = path23.dirname(resolved);
   for (;; ) {
     let exists = false;
     try {
-      exists = fs29.statSync(directory).isDirectory();
+      exists = fs30.statSync(directory).isDirectory();
     } catch {}
     if (exists) {
       try {
@@ -7437,7 +7688,7 @@ function probePathCaseInsensitiveSync2(targetPath, options = {}) {
         return;
       }
     }
-    const parent = path22.dirname(directory);
+    const parent = path23.dirname(directory);
     if (parent === directory)
       return;
     directory = parent;
@@ -7460,17 +7711,17 @@ function createMutationDenyMatcher() {
     return observations.get(pathname);
   };
   const prospectiveInside = (parent, child) => {
-    const root = path23.parse(parent).root;
-    if (root !== path23.parse(child).root)
+    const root = path24.parse(parent).root;
+    if (root !== path24.parse(child).root)
       return false;
-    const left = parent.slice(root.length).split(path23.sep);
-    const right = child.slice(root.length).split(path23.sep).slice(0, left.length);
+    const left = parent.slice(root.length).split(path24.sep);
+    const right = child.slice(root.length).split(path24.sep).slice(0, left.length);
     if (left.length !== right.length || !left.every((name, i) => foldedName(name) === foldedName(right[i]))) {
       return false;
     }
     if (left.every((name, i) => name === right[i]))
       return false;
-    const alignedChild = path23.join(root, ...right);
+    const alignedChild = path24.join(root, ...right);
     const a = observe(parent);
     const b = observe(alignedChild);
     if (!a || !b)
@@ -7486,7 +7737,7 @@ function createMutationDenyMatcher() {
       return true;
     if (difference === 0 && asciiCasePair(missingLeft[0], missingRight[0])) {
       if (!caseObservations.has(a.canonicalAncestor)) {
-        caseObservations.set(a.canonicalAncestor, probePathCaseInsensitiveSync2(path23.join(a.canonicalAncestor, missingLeft[0]), { allowTemporaryProbe: false }));
+        caseObservations.set(a.canonicalAncestor, probePathCaseInsensitiveSync2(path24.join(a.canonicalAncestor, missingLeft[0]), { allowTemporaryProbe: false }));
       }
       if (caseObservations.get(a.canonicalAncestor) === false)
         return false;
@@ -7496,7 +7747,7 @@ function createMutationDenyMatcher() {
   return (target, denied, prefix, protectAncestors = false) => {
     if (isPathInside(denied, target) && (prefix || isPathInside(target, denied)) || protectAncestors && isPathInside(target, denied))
       return true;
-    return (prefix || target.split(path23.sep).length === denied.split(path23.sep).length) && prospectiveInside(denied, target) || protectAncestors && prospectiveInside(target, denied);
+    return (prefix || target.split(path24.sep).length === denied.split(path24.sep).length) && prospectiveInside(denied, target) || protectAncestors && prospectiveInside(target, denied);
   };
 }
 
@@ -7504,6 +7755,7 @@ function createMutationDenyMatcher() {
 init_errors();
 init_path();
 init_realpath();
+init_root_path_existing();
 init_windows_path_alias();
 function resolveMutationComparablePaths(rawPath) {
   assertNoNulPathInput(rawPath, "path contains a NUL byte");
@@ -7518,27 +7770,27 @@ function strictMutationComparablePaths(pathname) {
   const resolved = resolvePathPreservingWindowsRoot(pathname);
   assertNoWindowsPathAlias(resolved, "filesystem", "mutation path uses a Windows filesystem namespace alias");
   let cursor = resolved;
-  const filesystemRoot = path24.parse(resolved).root;
+  const filesystemRoot = path25.parse(resolved).root;
   while (cursor !== filesystemRoot) {
     try {
-      fs30.lstatSync(pathForWindowsFilesystem(cursor));
+      fs31.lstatSync(pathForWindowsFilesystem(cursor));
       break;
     } catch (error) {
       if (!isNotFoundPathError(error))
         throw error;
-      cursor = path24.dirname(cursor);
+      cursor = path25.dirname(cursor);
     }
   }
   const canonicalAncestor = realpathSync.native(pathForWindowsFilesystem(cursor));
   assertNoWindowsPathAlias(canonicalAncestor, "filesystem", "mutation path uses a Windows filesystem namespace alias");
-  const canonical = cursor === resolved ? canonicalAncestor : path24.resolve(canonicalAncestor, `.${path24.sep}${resolved.slice(cursor.length)}`);
+  const canonical = cursor === resolved ? canonicalAncestor : path25.resolve(canonicalAncestor, `.${path25.sep}${resolved.slice(cursor.length)}`);
   assertNoWindowsPathAlias(canonical, "filesystem", "mutation path uses a Windows filesystem namespace alias");
-  return path24.relative(path24.resolve(resolved), path24.resolve(canonical)) === "" ? [resolved] : [resolved, canonical];
+  return path25.relative(path25.resolve(resolved), path25.resolve(canonical)) === "" ? [resolved] : [resolved, canonical];
 }
 function policyPathEntries(entries, strict) {
   const paths = [];
   for (const entry of entries ?? []) {
-    if (strict && (!entry || !path24.isAbsolute(entry))) {
+    if (strict && (!entry || !path25.isAbsolute(entry))) {
       throw new FsSafeError("invalid-path", "deny mutation paths must be non-empty absolute paths");
     }
     if (entry.length === 0) {
@@ -7546,7 +7798,7 @@ function policyPathEntries(entries, strict) {
     }
     assertNoNulPathInput(entry, "deny mutation path contains a NUL byte");
     assertNoWindowsPathAlias(entry, "filesystem", "deny mutation path uses a Windows filesystem namespace alias");
-    if (!strict && !path24.isAbsolute(entry)) {
+    if (!strict && !path25.isAbsolute(entry)) {
       throw new FsSafeError("invalid-path", "deny mutation paths must be absolute");
     }
     paths.push(strict ? resolvePathPreservingWindowsRoot(entry) : entry);
@@ -7591,9 +7843,9 @@ init_errors();
 init_path();
 
 // node_modules/@openclaw/fs-safe/dist/path-segment-route.js
-import path25 from "node:path";
+import path26 from "node:path";
 function sameAbsolutePath(left, right) {
-  return path25.relative(path25.resolve(left), path25.resolve(right)) === "";
+  return path26.relative(path26.resolve(left), path26.resolve(right)) === "";
 }
 function createPathSegmentRoute(segments) {
   const offsets = new Array(segments.length + 1);
@@ -7602,10 +7854,10 @@ function createPathSegmentRoute(segments) {
     offsets[index] = cursor;
     cursor += segments[index].length;
     if (index + 1 < segments.length)
-      cursor += path25.sep.length;
+      cursor += path26.sep.length;
   }
   offsets[segments.length] = cursor;
-  return Object.freeze({ joined: segments.join(path25.sep), offsets: Object.freeze(offsets) });
+  return Object.freeze({ joined: segments.join(path26.sep), offsets: Object.freeze(offsets) });
 }
 function joinPathSegmentRoute(base, route, offset, tail) {
   const start = route.offsets[offset];
@@ -7613,16 +7865,19 @@ function joinPathSegmentRoute(base, route, offset, tail) {
     throw new RangeError("path segment offset is outside the route");
   const suffix = route.joined.slice(start);
   if (suffix)
-    return tail === undefined ? path25.join(base, suffix) : path25.join(base, suffix, tail);
-  return tail === undefined ? base : path25.join(base, tail);
+    return tail === undefined ? path26.join(base, suffix) : path26.join(base, suffix, tail);
+  return tail === undefined ? base : path26.join(base, tail);
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-path.js
-import fs32 from "node:fs";
+init_atomic_io();
+init_error_detail();
+import fs33 from "node:fs";
 import asyncFs3 from "node:fs/promises";
-import path27 from "node:path";
+import path28 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/root-path-errors.js
+init_error_detail();
 var rootPathEscapeErrors = new WeakSet;
 function rootPathEscapeError(message) {
   const error = new Error(message);
@@ -7652,7 +7907,7 @@ init_errors();
 init_errors();
 init_native();
 init_strict_file_identity();
-import path26 from "node:path";
+import path27 from "node:path";
 function getNativeDirectoryObservationBackend(enabled = true) {
   if (!enabled)
     return;
@@ -7660,7 +7915,7 @@ function getNativeDirectoryObservationBackend(enabled = true) {
   return binding && typeof binding.observeDirectory === "function" ? binding : undefined;
 }
 function validateNativeDirectoryObservation(observation) {
-  if (!observation || !isNativeStatIdentity(observation.dev) || !isNativeStatIdentity(observation.ino) || typeof observation.realPath !== "string" || observation.realPath.includes("\x00") || !path26.isAbsolute(observation.realPath) && !path26.win32.isAbsolute(observation.realPath)) {
+  if (!observation || !isNativeStatIdentity(observation.dev) || !isNativeStatIdentity(observation.ino) || typeof observation.realPath !== "string" || observation.realPath.includes("\x00") || !path27.isAbsolute(observation.realPath) && !path27.win32.isAbsolute(observation.realPath)) {
     throw new FsSafeError("path-mismatch", "native directory observation is invalid");
   }
   const dev = statIdentityFromNative(observation.dev), ino = statIdentityFromNative(observation.ino);
@@ -7682,11 +7937,14 @@ function isNativeDirectoryObservationGuard(guard) {
 
 // node_modules/@openclaw/fs-safe/dist/root-path.js
 init_path();
+init_root_path_existing();
+init_root_boundary();
 
 // node_modules/@openclaw/fs-safe/dist/root-path-observation.js
 init_directory_guard();
 init_errors();
-import fs31 from "node:fs";
+import fs32 from "node:fs";
+init_root_boundary();
 init_realpath();
 init_stat_observation();
 
@@ -7793,11 +8051,11 @@ function inspectRootPathTraversalEntry(pathname, directorySlot, observation) {
       observation.directoryObserver = undefined;
     }
   }
-  const first = process.platform === "win32" ? fs31.lstatSync(pathname, { bigint: true }) : fs31.lstatSync(pathname);
+  const first = process.platform === "win32" ? fs32.lstatSync(pathname, { bigint: true }) : fs32.lstatSync(pathname);
   if (first.isSymbolicLink() || directorySlot && !first.isDirectory())
     return { stat: first };
   try {
-    return inspectStatObservationSync((bigint) => bigint ? fs31.lstatSync(pathname, { bigint: true }) : fs31.lstatSync(pathname), undefined, first);
+    return inspectStatObservationSync((bigint) => bigint ? fs32.lstatSync(pathname, { bigint: true }) : fs32.lstatSync(pathname), undefined, first);
   } catch (error) {
     if (error instanceof FsSafeError && error.code === "path-mismatch") {
       throw new RootPathObservationError(error);
@@ -7883,7 +8141,7 @@ function* prepareRootTraversal(params, rootPath, rootCanonicalPath, absolutePath
       throw pathEscapeError({ rootPath, absolutePath: raw, boundaryLabel: params.boundaryLabel });
     }
     trustedAbsolutePath = canonical?.admission === "identity";
-    raw = relative === "" ? rootPath : `${rootPath}${path27.sep}${relative}`;
+    raw = relative === "" ? rootPath : `${rootPath}${path28.sep}${relative}`;
   }
   return {
     params,
@@ -7929,7 +8187,7 @@ function assertNoEmbeddedDriveRelativeSegment(filePath, label) {
   if (process.platform !== "win32") {
     return;
   }
-  const root = path27.parse(filePath).root;
+  const root = path28.parse(filePath).root;
   assertNoDriveRelativePathSegments(filePath.slice(root.length).replaceAll("\\", "/"), label);
 }
 function createLexicalTraversalContext(params) {
@@ -7970,18 +8228,18 @@ function splitTraversalSegments(value) {
   return segments;
 }
 function admitRawPathInsideRoot(rootPath, candidatePath, rootIdentity) {
-  if (!path27.isAbsolute(candidatePath)) {
+  if (!path28.isAbsolute(candidatePath)) {
     return;
   }
   const root = rootPath;
-  const candidate = process.platform === "win32" ? candidatePath.replaceAll("/", path27.sep) : candidatePath;
+  const candidate = process.platform === "win32" ? candidatePath.replaceAll("/", path28.sep) : candidatePath;
   if (process.platform === "win32") {
     return admitPathInsideRoot({ rootPath: root, candidatePath: candidate, rootIdentity });
   }
   if (candidate === root) {
     return { admission: "exact", path: candidate, relativePath: "" };
   }
-  const rootWithSep = root.endsWith(path27.sep) ? root : `${root}${path27.sep}`;
+  const rootWithSep = root.endsWith(path28.sep) ? root : `${root}${path28.sep}`;
   const candidatePrefix = candidate.slice(0, rootWithSep.length);
   return candidatePrefix === rootWithSep ? {
     admission: "exact",
@@ -8046,7 +8304,7 @@ function assertDirectoryBeforeMoreSegments(stat, pathname, isLast) {
 function* assertResolvedLinkDirectory(pathname, isLast, synchronous) {
   if (isLast)
     return;
-  const stat = synchronous ? fs32.statSync(pathForWindowsFilesystem(pathname)) : yield* wait(asyncFs3.stat(pathForWindowsFilesystem(pathname)));
+  const stat = synchronous ? fs33.statSync(pathForWindowsFilesystem(pathname)) : yield* wait(asyncFs3.stat(pathForWindowsFilesystem(pathname)));
   assertDirectoryBeforeMoreSegments(stat, pathname, isLast);
 }
 function* traverseRootPath(params, { mode = "native", observation: observationOutput, observeRoot, removalReceipts }, synchronous) {
@@ -8072,7 +8330,7 @@ function* traverseRootPath(params, { mode = "native", observation: observationOu
       applyParentTraversalStep(context);
       continue;
     }
-    state.lexicalCursor = path27.join(state.lexicalCursor, segment);
+    state.lexicalCursor = path28.join(state.lexicalCursor, segment);
     if (state.missingDepth > 0) {
       advanceCanonicalCursorForSegment(context, segment);
       state.missingDepth += 1;
@@ -8082,7 +8340,7 @@ function* traverseRootPath(params, { mode = "native", observation: observationOu
     let observed;
     try {
       if (removalReceipts && !isLast) {
-        const directoryStat = fs32.lstatSync(pathForWindowsFilesystem(state.lexicalCursor), { bigint: true });
+        const directoryStat = fs33.lstatSync(pathForWindowsFilesystem(state.lexicalCursor), { bigint: true });
         if (directoryStat.isDirectory() && !directoryStat.isSymbolicLink()) {
           removalReceipts.observeDirectory(state.lexicalCursor, directoryStat);
         }
@@ -8094,7 +8352,7 @@ function* traverseRootPath(params, { mode = "native", observation: observationOu
         if (observeExactly) {
           observed = inspectRootPathTraversalEntry(state.lexicalCursor, directorySlot, observation);
         }
-        stat = isNativeDirectoryObservationGuard(observed) ? undefined : observed?.stat ?? (synchronous ? fs32.lstatSync(state.lexicalCursor) : yield* wait(asyncFs3.lstat(state.lexicalCursor)));
+        stat = isNativeDirectoryObservationGuard(observed) ? undefined : observed?.stat ?? (synchronous ? fs33.lstatSync(state.lexicalCursor) : yield* wait(asyncFs3.lstat(state.lexicalCursor)));
       }
     } catch (error) {
       if (observation?.enabled && observation.request.kind === "stat" && idx === observation.targetIndex && observation.directoryGuard) {
@@ -8176,7 +8434,7 @@ function* traverseRootPath(params, { mode = "native", observation: observationOu
 function* getPathKind(absolutePath, preserveFinalSymlink, synchronous) {
   try {
     const operationPath = pathForWindowsFilesystem(absolutePath);
-    const stat = preserveFinalSymlink ? synchronous ? fs32.lstatSync(operationPath) : yield* wait(asyncFs3.lstat(operationPath)) : synchronous ? fs32.statSync(operationPath) : yield* wait(asyncFs3.stat(operationPath));
+    const stat = preserveFinalSymlink ? synchronous ? fs33.lstatSync(operationPath) : yield* wait(asyncFs3.lstat(operationPath)) : synchronous ? fs33.statSync(operationPath) : yield* wait(asyncFs3.stat(operationPath));
     return toResolvedKind(stat);
   } catch (error) {
     if (isNotFoundPathError(error)) {
@@ -8198,7 +8456,7 @@ function toResolvedKind(stat) {
   return "other";
 }
 function relativeInsideRoot(rootPath, targetPath) {
-  const relative = path27.relative(resolvePathPreservingWindowsRoot(rootPath), resolvePathPreservingWindowsRoot(targetPath));
+  const relative = path28.relative(resolvePathPreservingWindowsRoot(rootPath), resolvePathPreservingWindowsRoot(targetPath));
   if (!relative || relative === ".") {
     return "";
   }
@@ -8219,20 +8477,25 @@ function assertInsideBoundary(params) {
   throw new Error(`Path resolves outside ${params.boundaryLabel} (${shortPath(params.rootCanonicalPath)}): ${shortPath(params.absolutePath)}`);
 }
 
+// node_modules/@openclaw/fs-safe/dist/file-lock-sync-root.js
+init_root_boundary();
+
 // node_modules/@openclaw/fs-safe/dist/root-context.js
 init_directory_guard();
 init_errors();
 init_path();
-import fs33 from "node:fs";
+import fs34 from "node:fs";
 import asyncFs4 from "node:fs/promises";
 import os3 from "node:os";
-import path28 from "node:path";
+import path29 from "node:path";
+init_root_boundary();
 init_root_errors();
 init_safe_path_segment();
 init_realpath();
+init_root_path_existing();
 init_strict_file_identity();
 init_windows_path_alias();
-var ensureTrailingSep = (value) => value.endsWith(path28.sep) ? value : value + path28.sep;
+var ensureTrailingSep = (value) => value.endsWith(path29.sep) ? value : value + path29.sep;
 function assertValidRootRelativePath(relativePath) {
   assertNoNulPathInput(relativePath, "relative path contains a NUL byte");
   assertNoWindowsPathAlias(relativePath, "filesystem", "relative path uses a Windows filesystem namespace alias");
@@ -8248,7 +8511,7 @@ var POSIX_PARENT_COMPONENT = /(?:^|\/)\.\.(?:\/|$)/;
 var WINDOWS_PARENT_COMPONENT = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 async function expandRelativePathWithHome(relativePath) {
   const homeOnly = relativePath === "~";
-  const homePrefix = relativePath.startsWith("~/") || path28.sep === "\\" && relativePath.startsWith("~\\");
+  const homePrefix = relativePath.startsWith("~/") || path29.sep === "\\" && relativePath.startsWith("~\\");
   if (!homeOnly && !homePrefix) {
     assertNoWindowsPathAlias(relativePath, "filesystem", "relative path uses a Windows filesystem namespace alias");
     return relativePath;
@@ -8290,7 +8553,7 @@ async function resolveRootContext(rootDir) {
         throw new FsSafeError("invalid-path", "root dir is not a directory");
       return stat;
     };
-    rootStat = await inspectFileIdentity(() => process.platform === "win32" ? inspect(fs33.statSync(rootReal, { bigint: true })) : asyncFs4.stat(rootReal, { bigint: true }).then(inspect));
+    rootStat = await inspectFileIdentity(() => process.platform === "win32" ? inspect(fs34.statSync(rootReal, { bigint: true })) : asyncFs4.stat(rootReal, { bigint: true }).then(inspect));
     rootIdentity = { dev: rootStat.dev, ino: rootStat.ino };
   } catch (err) {
     if (err instanceof FsSafeError) {
@@ -8310,10 +8573,10 @@ async function resolveRootContext(rootDir) {
   };
 }
 function rootRelativeReadPath(root, filePath) {
-  const absoluteInput = path28.isAbsolute(filePath);
+  const absoluteInput = path29.isAbsolute(filePath);
   if (!absoluteInput)
     return filePath;
-  const raw = process.platform === "win32" ? filePath.replaceAll("/", path28.sep) : filePath;
+  const raw = process.platform === "win32" ? filePath.replaceAll("/", path29.sep) : filePath;
   const bases = root.rootDir === root.rootReal ? [root.rootReal] : [root.rootDir, root.rootReal];
   for (const base of bases) {
     if (process.platform === "win32") {
@@ -8324,16 +8587,16 @@ function rootRelativeReadPath(root, filePath) {
         resolveCandidateRoot: base === root.rootDir && root.rootDir !== root.rootReal
       });
       if (admitted)
-        return `.${path28.sep}${admitted.relativePath}`;
+        return `.${path29.sep}${admitted.relativePath}`;
       continue;
     }
     const prefix = ensureTrailingSep(base);
     const matches = raw.startsWith(prefix);
     if (matches) {
       let start = prefix.length;
-      while (raw[start] === path28.sep)
+      while (raw[start] === path29.sep)
         start += 1;
-      return `.${path28.sep}${raw.slice(start)}`;
+      return `.${path29.sep}${raw.slice(start)}`;
     }
   }
   return raw;
@@ -8381,7 +8644,7 @@ async function resolvePathInRoot(root, relativePath, options) {
   if (options?.rejectUnsafeDeviceReads === true) {
     assertNoUnsafeDeviceReadPath(resolved);
   }
-  const rawAbsolutePath = path28.isAbsolute(expanded) ? expanded : `${root.rootWithSep}${expanded}`;
+  const rawAbsolutePath = path29.isAbsolute(expanded) ? expanded : `${root.rootWithSep}${expanded}`;
   assertNoWindowsPathAlias(rawAbsolutePath, "filesystem", "resolved path uses a Windows filesystem namespace alias");
   try {
     const resolution = {
@@ -8396,9 +8659,9 @@ async function resolvePathInRoot(root, relativePath, options) {
     };
     const checked = await resolveRootPath2(resolution);
     const parentComponent = process.platform === "win32" ? WINDOWS_PARENT_COMPONENT : POSIX_PARENT_COMPONENT;
-    if (options?.rejectAmbiguousParents && parentComponent.test(expanded) && path28.relative(checked.canonicalPath, resolved) !== "") {
+    if (options?.rejectAmbiguousParents && parentComponent.test(expanded) && path29.relative(checked.canonicalPath, resolved) !== "") {
       const normalized = await resolveRootPath2({ ...resolution, absolutePath: resolved });
-      if (path28.relative(checked.canonicalPath, normalized.canonicalPath) !== "") {
+      if (path29.relative(checked.canonicalPath, normalized.canonicalPath) !== "") {
         throw new FsSafeError("path-alias", "parent traversal resolves differently through a symlink");
       }
     }
@@ -8436,7 +8699,7 @@ init_root_errors();
 // node_modules/@openclaw/fs-safe/dist/root-symlink-policy.js
 init_errors();
 init_path();
-import fs34 from "node:fs";
+import fs35 from "node:fs";
 function readSymlinkResolution(symlinks) {
   return {
     rejectSymlinks: symlinks !== "follow-within-root" && symlinks !== "follow-parents-within-root",
@@ -8457,7 +8720,7 @@ function assertFinalSymlinkRejected(targetPath, reject, details) {
   if (!reject)
     return;
   try {
-    if (fs34.lstatSync(targetPath).isSymbolicLink()) {
+    if (fs35.lstatSync(targetPath).isSymbolicLink()) {
       throw new FsSafeError("symlink", "final symlink not allowed", { details });
     }
   } catch (error) {
@@ -8541,8 +8804,8 @@ function invokeFileLockSyncRootMutationAuthority(authority) {
   return true;
 }
 function absoluteRootPath(authority, relativePath) {
-  const segments = relativePath.split(path29.posix.sep);
-  const absolute = path29.join(authority.context.rootReal, ...segments);
+  const segments = relativePath.split(path30.posix.sep);
+  const absolute = path30.join(authority.context.rootReal, ...segments);
   assertNoWindowsPathAlias(absolute, "filesystem", "sidecar lock path uses a Windows filesystem namespace alias");
   return absolute;
 }
@@ -8577,7 +8840,7 @@ function resolveAdmittedPath(authority, absolutePath, policy, rootPath) {
   }
   return {
     path: admitted.path,
-    relativePath: admitted.relativePath.split(path29.sep).join(path29.posix.sep)
+    relativePath: admitted.relativePath.split(path30.sep).join(path30.posix.sep)
   };
 }
 function resolveBothPolicies(authority, absolutePath, rootPath) {
@@ -8638,15 +8901,15 @@ function assertFileLockSyncRootResolvedPathCurrent(pathAuthority) {
 function assertMissingParentMutationsAllowed(pathAuthority) {
   const authority = pathAuthority.authority;
   const context = authority.context;
-  const relativeParent = path29.posix.dirname(pathAuthority.relativePath);
+  const relativeParent = path30.posix.dirname(pathAuthority.relativePath);
   const relative = relativeParent === "." ? "" : relativeParent;
   let current = context.rootReal;
   let missing = false;
-  for (const segment of relative.split(path29.posix.sep).filter(Boolean)) {
-    current = path29.join(current, segment);
+  for (const segment of relative.split(path30.posix.sep).filter(Boolean)) {
+    current = path30.join(current, segment);
     if (!missing) {
       try {
-        const stat = fs35.lstatSync(pathForWindowsFilesystem(current), { bigint: true });
+        const stat = fs36.lstatSync(pathForWindowsFilesystem(current), { bigint: true });
         if (stat.isSymbolicLink() || !stat.isDirectory())
           throw directoryComponentNotDirectoryError();
       } catch (error) {
@@ -8721,11 +8984,11 @@ init_file_observation();
 init_path();
 async function rootSidecarPublicationPending(lockRoot, relative, options = {}) {
   const resolved = await lockRoot.resolve(relative);
-  const parent = path30.dirname(resolved);
+  const parent = path31.dirname(resolved);
   const identity = await inspectDirectoryIdentity(parent);
   if (options.cleanAbandoned) {
     const admitted = admitFileLockSyncRootPath(captureFileLockSyncRootAuthority(lockRoot), resolved);
-    const receipt = observeDirectory(path30.dirname(admitted.path));
+    const receipt = observeDirectory(path31.dirname(admitted.path));
     cleanupSidecarStages(admitted.path, (candidate) => {
       assertFileLockSyncRootPathsCurrent([admitted]);
       assertFileLockSyncRootResolvedPathCurrent(admitted);
@@ -8752,7 +9015,7 @@ async function openSidecarRoot(lockRoot, relative, discardObservation, onOpenFai
   const parents = [];
   let completeParents = true;
   if (discardObservation) {
-    for (let dir = path30.dirname(expectedRealPath);; dir = path30.dirname(dir)) {
+    for (let dir = path31.dirname(expectedRealPath);; dir = path31.dirname(dir)) {
       try {
         parents.push({ dir, stat: await inspectDirectoryIdentity(dir) });
       } catch (error) {
@@ -8814,9 +9077,9 @@ init_test_hooks();
 
 // node_modules/@openclaw/fs-safe/dist/root-create-input.js
 init_errors();
-var exclusiveSidecarCreate = Symbol("exclusiveSidecarCreate");
+var exclusiveSidecarCreate = /* @__PURE__ */ Symbol("exclusiveSidecarCreate");
 var sidecarExclusiveCreate = Object.freeze({ [exclusiveSidecarCreate]: true });
-var retainSidecarCreated = Symbol("retainSidecarCreated");
+var retainSidecarCreated = /* @__PURE__ */ Symbol("retainSidecarCreated");
 function sidecarRetainedCreate(retain) {
   return { ...sidecarExclusiveCreate, [retainSidecarCreated]: retain };
 }
@@ -8941,13 +9204,13 @@ ${ownershipToken}
   return { raw, ownershipToken };
 }
 function relativeSidecarLockPath(lockRoot, lockPath) {
-  const resolved = path31.resolve(lockPath);
-  const lexicalRelative = path31.relative(lockRoot.rootDir, resolved);
-  const relative = lexicalRelative !== ".." && !lexicalRelative.startsWith(`..${path31.sep}`) && !path31.isAbsolute(lexicalRelative) ? lexicalRelative : path31.relative(lockRoot.rootReal, resolved);
-  if (!relative || relative === ".." || relative.startsWith(`..${path31.sep}`) || path31.isAbsolute(relative)) {
+  const resolved = path32.resolve(lockPath);
+  const lexicalRelative = path32.relative(lockRoot.rootDir, resolved);
+  const relative = lexicalRelative !== ".." && !lexicalRelative.startsWith(`..${path32.sep}`) && !path32.isAbsolute(lexicalRelative) ? lexicalRelative : path32.relative(lockRoot.rootReal, resolved);
+  if (!relative || relative === ".." || relative.startsWith(`..${path32.sep}`) || path32.isAbsolute(relative)) {
     throw new FsSafeError("outside-workspace", "sidecar lock path is outside lockRoot");
   }
-  return relative.split(path31.sep).join(path31.posix.sep);
+  return relative.split(path32.sep).join(path32.posix.sep);
 }
 function parseSidecarLockPayload(raw, parser) {
   if (isIncompleteSidecarLockRecord(raw))
@@ -8983,7 +9246,7 @@ async function readSidecarLockRawSnapshot(lockPath, options = {}) {
         const raw = (await readFileHandleBounded(opened.handle, MAX_LOCK_PAYLOAD_BYTES)).toString("utf8");
         return {
           raw,
-          stat: fsSync11.fstatSync(opened.handle.fd, { bigint: true })
+          stat: fsSync12.fstatSync(opened.handle.fd, { bigint: true })
         };
       } finally {
         await opened.handle.close().catch(() => {
@@ -9001,9 +9264,9 @@ async function readSidecarLockRawSnapshot(lockPath, options = {}) {
       return null;
     }
     await getFsSafeTestHooks()?.beforeSidecarLockSnapshotOpen?.(lockPath);
-    const noFollow = process.platform !== "win32" && typeof fsSync11.constants.O_NOFOLLOW === "number" ? fsSync11.constants.O_NOFOLLOW : 0;
+    const noFollow = process.platform !== "win32" && typeof fsSync12.constants.O_NOFOLLOW === "number" ? fsSync12.constants.O_NOFOLLOW : 0;
     try {
-      handle = await fs36.open(lockPath, fsSync11.constants.O_RDONLY | noFollow | (typeof fsSync11.constants.O_NONBLOCK === "number" ? fsSync11.constants.O_NONBLOCK : 0));
+      handle = await fs37.open(lockPath, fsSync12.constants.O_RDONLY | noFollow | (typeof fsSync12.constants.O_NONBLOCK === "number" ? fsSync12.constants.O_NONBLOCK : 0));
     } catch (error) {
       if (error.code === "ENOENT")
         return null;
@@ -9015,7 +9278,7 @@ async function readSidecarLockRawSnapshot(lockPath, options = {}) {
       options.onOpenFailure?.(error);
       throw error;
     }
-    const opened = fsSync11.fstatSync(handle.fd, { bigint: true });
+    const opened = fsSync12.fstatSync(handle.fd, { bigint: true });
     if (!opened.isFile()) {
       if (options.rejectNonFile) {
         throw new FsSafeError("not-file", `sidecar lock is not a regular file: ${lockPath}`);
@@ -9037,7 +9300,7 @@ async function readSidecarLockRawSnapshot(lockPath, options = {}) {
 }
 function lstatSidecarLockSync(lockPath) {
   try {
-    return fsSync11.lstatSync(lockPath, { bigint: true });
+    return fsSync12.lstatSync(lockPath, { bigint: true });
   } catch (error) {
     if (error.code === "ENOENT")
       return null;
@@ -9057,14 +9320,14 @@ function readSidecarLockRawSnapshotSync(lockPath, options = {}) {
       return null;
     }
     try {
-      fd = fsSync11.openSync(lockPath, resolveReadOpenFlags());
+      fd = fsSync12.openSync(lockPath, resolveReadOpenFlags());
     } catch (error) {
       if (error.code === "ENOENT")
         return null;
       options.onOpenFailure?.(error);
       throw error;
     }
-    const opened = fsSync11.fstatSync(fd, { bigint: true });
+    const opened = fsSync12.fstatSync(fd, { bigint: true });
     if (!opened.isFile()) {
       if (options.rejectNonFile) {
         throw new FsSafeError("not-file", `sidecar lock is not a regular file: ${lockPath}`);
@@ -9081,7 +9344,7 @@ function readSidecarLockRawSnapshotSync(lockPath, options = {}) {
     };
   } finally {
     if (fd !== undefined)
-      fsSync11.closeSync(fd);
+      fsSync12.closeSync(fd);
   }
 }
 function sidecarLockSnapshotMatches(current, observed) {
@@ -9107,7 +9370,7 @@ async function removeSidecarLockIfUnchanged(lockPath, observed, options = {}) {
   if (options.lockRoot) {
     await options.lockRoot.remove(relativeSidecarLockPath(options.lockRoot, lockPath));
   } else {
-    await fs36.rm(lockPath, { force: true });
+    await fs37.rm(lockPath, { force: true });
   }
   return true;
 }
@@ -9122,7 +9385,7 @@ async function sidecarReclaimGuardExists(pathname, lockRoot) {
   try {
     if (lockRoot)
       await lockRoot.stat(relativeSidecarLockPath(lockRoot, pathname));
-    else if (fsSync11.lstatSync(pathname, { throwIfNoEntry: false }) === undefined)
+    else if (fsSync12.lstatSync(pathname, { throwIfNoEntry: false }) === undefined)
       return false;
     return true;
   } catch (error) {
@@ -9165,7 +9428,7 @@ async function tryAcquireSidecarReclaimGuard(reclaimGuards, pathname, lockRoot) 
     };
   }
   try {
-    await fs36.mkdir(pathname);
+    await fs37.mkdir(pathname);
   } catch (error) {
     if (error?.code === "EEXIST")
       return;
@@ -9176,7 +9439,7 @@ async function tryAcquireSidecarReclaimGuard(reclaimGuards, pathname, lockRoot) 
   return { async release() {
     if (released)
       return;
-    await fs36.rmdir(pathname);
+    await fs37.rmdir(pathname);
     reclaimGuards.delete(pathname);
     released = true;
   } };
@@ -9214,7 +9477,7 @@ async function removeStaleSidecarLockIfAllowed(params) {
     return "removed";
   }
   try {
-    await fs36.rm(params.lockPath);
+    await fs37.rm(params.lockPath);
     return "removed";
   } catch (err) {
     if (err.code === "ENOENT") {
@@ -9234,12 +9497,39 @@ function isHardlinkFallbackError(error) {
 init_native();
 init_native_noreplace();
 init_test_hooks();
+
+// node_modules/@openclaw/fs-safe/dist/sidecar-lock-filesystem.js
+init_test_hooks();
+import fs38 from "node:fs";
+import path33 from "node:path";
+var nonNfsDevices = new Set;
+function sidecarParentDefersUnlink(target, dev, native) {
+  const observe = getFsSafeTestHooks()?.sidecarPublicationFilesystemType;
+  if (!observe) {
+    if (process.platform !== "linux" && process.platform !== "darwin")
+      return false;
+    if (process.platform === "linux" && ((dev >> 8n & 0xfffn) !== 0n || (dev >> 32n & 0xfffff000n) !== 0n))
+      return false;
+    if (nonNfsDevices.has(dev))
+      return false;
+  }
+  try {
+    const nfs = observe ? observe(path33.dirname(target)) === 0x6969n : native?.binding.isNfsFilesystem ? native.binding.isNfsFilesystem(native.fd) : process.platform === "linux" ? fs38.statfsSync(path33.dirname(target), { bigint: true }).type === 0x6969n : undefined;
+    if (nfs === false && !observe)
+      nonNfsDevices.add(dev);
+    return nfs === true;
+  } catch {
+    return false;
+  }
+}
+
+// node_modules/@openclaw/fs-safe/dist/sidecar-lock-publication.js
 function optionalDirectoryPersistence(error) {
   return ["EACCES", "EPERM", "EINVAL", "ENOTSUP", "EOPNOTSUPP"].includes(error?.code ?? "");
 }
 function openPublicationParent(target) {
   try {
-    return fs37.openSync(path32.dirname(target), fs37.constants.O_RDONLY | (fs37.constants.O_DIRECTORY ?? 0));
+    return fs39.openSync(path34.dirname(target), fs39.constants.O_RDONLY | (fs39.constants.O_DIRECTORY ?? 0));
   } catch (error) {
     if (!optionalDirectoryPersistence(error))
       throw error;
@@ -9262,7 +9552,7 @@ class SidecarPublication {
     this.ownedParent = undefined;
     if (fd !== undefined)
       try {
-        fs37.closeSync(fd);
+        fs39.closeSync(fd);
       } catch {}
   }
   constructor(targetPath, raw, options) {
@@ -9279,7 +9569,7 @@ class SidecarPublication {
     }
     this.options = options;
     try {
-      this.parentIdentity = options.nativeParent ? fs37.fstatSync(options.nativeParent.fd, { bigint: true }) : fs37.statSync(path32.dirname(targetPath), { bigint: true });
+      this.parentIdentity = options.nativeParent ? fs39.fstatSync(options.nativeParent.fd, { bigint: true }) : fs39.statSync(path34.dirname(targetPath), { bigint: true });
       this.temporaryPath = sidecarStagingPath(targetPath);
       cleanupSidecarStages(targetPath, (candidate) => {
         this.assertParent();
@@ -9293,14 +9583,14 @@ class SidecarPublication {
   }
   assertParent() {
     this.options.assertCurrent?.();
-    const parent = fs37.statSync(path32.dirname(this.targetPath), { bigint: true });
+    const parent = fs39.statSync(path34.dirname(this.targetPath), { bigint: true });
     if (!parent.isDirectory() || !sameFileIdentityForCleanup(parent, this.parentIdentity)) {
       throw new FsSafeError("path-mismatch", "sidecar publication parent changed");
     }
   }
   remember(fd, exclusive = false) {
     this.published = exclusive;
-    this.identity = fs37.fstatSync(fd, { bigint: true });
+    this.identity = fs39.fstatSync(fd, { bigint: true });
     if (this.options.requireExactIdentity && (!this.identity.isFile() || this.identity.nlink !== 1n || !sameFileIdentityForCleanup(this.identity, this.identity))) {
       throw new FsSafeError("path-mismatch", "sidecar stage has no exact creation identity");
     }
@@ -9308,8 +9598,8 @@ class SidecarPublication {
   }
   assertNamed(name, fd, links) {
     this.assertParent();
-    const opened = fs37.fstatSync(fd, { bigint: true });
-    const named = fs37.lstatSync(name, { bigint: true });
+    const opened = fs39.fstatSync(fd, { bigint: true });
+    const named = fs39.lstatSync(name, { bigint: true });
     const previous = name === this.temporaryPath ? this.temporaryIdentity : this.publishedIdentity;
     const pathStable = !previous || sameFileIdentityForCleanup(named, previous);
     const heldMatches = this.identity && (this.options.requireExactIdentity ? sameFileIdentityForCleanup(opened, this.identity) : sameFileIdentity(opened, this.identity));
@@ -9331,7 +9621,7 @@ class SidecarPublication {
     getFsSafeTestHooks()?.beforeSidecarLockPublish?.(this.targetPath, this.temporaryPath);
     this.assertNamed(this.temporaryPath, fd, 1n);
     const native = this.options.nativeParent;
-    const source = path32.basename(this.temporaryPath), target = path32.basename(this.targetPath);
+    const source = path34.basename(this.temporaryPath), target = path34.basename(this.targetPath);
     if (native?.binding.renameNoReplace) {
       try {
         native.binding.renameNoReplace(native.fd, source, native.fd, target);
@@ -9345,11 +9635,13 @@ class SidecarPublication {
       }
     }
     if (!this.published) {
+      if (sidecarParentDefersUnlink(this.targetPath, this.parentIdentity.dev, native))
+        return false;
       try {
         if (native?.binding.linkBeneath)
           native.binding.linkBeneath(native.fd, source, native.fd, target);
         else
-          fs37.linkSync(this.temporaryPath, this.targetPath);
+          fs39.linkSync(this.temporaryPath, this.targetPath);
         this.published = true;
       } catch (error) {
         if (isHardlinkFallbackError(error))
@@ -9373,14 +9665,14 @@ class SidecarPublication {
       try {
         this.assertParent();
         try {
-          fs37.fsyncSync(parent);
+          fs39.fsyncSync(parent);
         } catch (error) {
           if (!optionalDirectoryPersistence(error))
             throw error;
         }
       } finally {
         if (!native)
-          fs37.closeSync(parent);
+          fs39.closeSync(parent);
       }
     }
     this.assertNamed(this.targetPath, fd, 1n);
@@ -9397,7 +9689,7 @@ class SidecarPublication {
     if (!this.identity)
       return;
     this.assertParent();
-    const current = fs37.lstatSync(pathname, { bigint: true, throwIfNoEntry: false });
+    const current = fs39.lstatSync(pathname, { bigint: true, throwIfNoEntry: false });
     if (!current)
       return;
     const expected = pathname === this.temporaryPath ? this.temporaryIdentity ?? this.identity : this.publishedIdentity ?? this.identity;
@@ -9406,12 +9698,12 @@ class SidecarPublication {
     }
     const native = this.options.nativeParent;
     if (native?.binding.removeStagedFile) {
-      const removed = native.binding.removeStagedFile(native.fd, path32.basename(pathname), fd);
+      const removed = native.binding.removeStagedFile(native.fd, path34.basename(pathname), fd);
       if (removed !== "removed" && removed !== "name-absent") {
         throw new FsSafeError("path-mismatch", "sidecar stage cleanup lost identity");
       }
     } else
-      fs37.unlinkSync(pathname);
+      fs39.unlinkSync(pathname);
   }
 }
 async function createSidecarFile(targetPath, raw, open, options = {}) {
@@ -9423,7 +9715,7 @@ async function createSidecarFile(targetPath, raw, open, options = {}) {
     let identity = publication.remember(handle.fd);
     options.prepare?.(handle.fd);
     await handle.writeFile(raw, "utf8");
-    fs37.fsyncSync(handle.fd);
+    fs39.fsyncSync(handle.fd);
     if (!publication.publish(handle.fd)) {
       publication.removeTemporary(handle.fd);
       const stagedHandle = handle;
@@ -9433,9 +9725,9 @@ async function createSidecarFile(targetPath, raw, open, options = {}) {
       handle = await open(targetPath);
       identity = publication.remember(handle.fd, true);
       options.prepare?.(handle.fd);
-      fs37.ftruncateSync(handle.fd, Buffer.byteLength(raw));
+      fs39.ftruncateSync(handle.fd, Buffer.byteLength(raw));
       await handle.writeFile(raw, "utf8");
-      fs37.fsyncSync(handle.fd);
+      fs39.fsyncSync(handle.fd);
       publication.finish(handle.fd);
     }
     return { handle, identity };
@@ -9567,7 +9859,7 @@ async function writeSidecarAtParent(params, parent, native) {
 async function writeAtParent(params, parent, native) {
   if (params.input.kind !== "buffer")
     throw new TypeError("sidecar payload must be buffered");
-  const target = path33.join(parent.realPath, params.basename);
+  const target = path35.join(parent.realPath, params.basename);
   const raw = Buffer.isBuffer(params.input.data) ? params.input.data.toString(params.input.encoding ?? "utf8") : params.input.data;
   const assertCurrent = () => {
     params.assertBeforeMutation?.();
@@ -9593,7 +9885,7 @@ async function writeAtParent(params, parent, native) {
     if (!native) {
       let handle;
       try {
-        handle = await promises.open(pathname, fs38.constants.O_WRONLY | fs38.constants.O_CREAT | fs38.constants.O_EXCL | (process.platform !== "win32" ? fs38.constants.O_NOFOLLOW ?? 0 : 0), params.mode);
+        handle = await promises.open(pathname, fs40.constants.O_WRONLY | fs40.constants.O_CREAT | fs40.constants.O_EXCL | (process.platform !== "win32" ? fs40.constants.O_NOFOLLOW ?? 0 : 0), params.mode);
       } catch (error) {
         return failedOpen(error);
       }
@@ -9607,7 +9899,7 @@ async function writeAtParent(params, parent, native) {
     let open = true;
     let fd;
     try {
-      fd = native.binding.createStagedFile && process.platform !== "win32" ? await native.binding.createStagedFile(native.fd, path33.basename(pathname)) : native.binding.openBeneath(native.fd, path33.basename(pathname), nativeOpenFlags(fs38.constants.O_RDWR | fs38.constants.O_CREAT | fs38.constants.O_EXCL)).fd;
+      fd = native.binding.createStagedFile && process.platform !== "win32" ? await native.binding.createStagedFile(native.fd, path35.basename(pathname)) : native.binding.openBeneath(native.fd, path35.basename(pathname), nativeOpenFlags(fs40.constants.O_RDWR | fs40.constants.O_CREAT | fs40.constants.O_EXCL)).fd;
     } catch (error) {
       const failure = error;
       if (process.platform === "win32" && failure?.code === "EPERM" && failure.path === undefined) {
@@ -9634,7 +9926,7 @@ async function writeAtParent(params, parent, native) {
     assertCurrent,
     assertCleanupCandidate: params.assertSidecarCleanupCandidate,
     onConflict,
-    prepare: (fd) => fs38.fchmodSync(fd, params.mode),
+    prepare: (fd) => fs40.fchmodSync(fd, params.mode),
     requireExactIdentity: true
   });
   const handle = created.handle;
@@ -9677,18 +9969,18 @@ function registerRootHandleContext(handle, context) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-impl.js
-import fsSync43, { constants as fsConstants } from "node:fs";
-import fs70 from "node:fs/promises";
-import path69 from "node:path";
+import fsSync44, { constants as fsConstants } from "node:fs";
+import fs72 from "node:fs/promises";
+import path71 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/root-copy.js
-import fsSync31 from "node:fs";
+import fsSync32 from "node:fs";
 
 // node_modules/@openclaw/fs-safe/dist/copy-metadata.js
 init_errors();
 init_native();
 init_native_config();
-import fs39 from "node:fs";
+import fs41 from "node:fs";
 function timestampSeconds(nanoseconds) {
   return String(Number(nanoseconds / 1000000000n) + Number(nanoseconds % 1000000000n) / 1e9);
 }
@@ -9718,7 +10010,7 @@ function restoreCopyMetadata(fd, metadata) {
   if (metadata.restoreNative)
     metadata.restoreNative(fd);
   else
-    fs39.futimesSync(fd, timestampSeconds(metadata.atimeNs), timestampSeconds(metadata.mtimeNs));
+    fs41.futimesSync(fd, timestampSeconds(metadata.atimeNs), timestampSeconds(metadata.mtimeNs));
 }
 
 // node_modules/@openclaw/fs-safe/dist/copy-link.js
@@ -9728,17 +10020,17 @@ init_native();
 init_native_config();
 init_strict_file_identity();
 import { randomUUID as randomUUID4 } from "node:crypto";
-import fs41 from "node:fs";
+import fs43 from "node:fs";
 import fsp from "node:fs/promises";
-import path35 from "node:path";
+import path37 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/directory-durability.js
-import fsSync13 from "node:fs";
-import fs40 from "node:fs/promises";
+import fsSync14 from "node:fs";
+import fs42 from "node:fs/promises";
 
 // node_modules/@openclaw/fs-safe/dist/absolute-path.js
-import fsSync12 from "node:fs";
-import path34 from "node:path";
+import fsSync13 from "node:fs";
+import path36 from "node:path";
 init_errors();
 init_realpath();
 init_windows_path_alias();
@@ -9750,10 +10042,10 @@ function assertAbsolutePathInput2(filePath) {
     throw new FsSafeError("invalid-path", "path must not contain NUL bytes");
   }
   assertNoWindowsPathAlias(filePath);
-  if (!path34.isAbsolute(filePath)) {
+  if (!path36.isAbsolute(filePath)) {
     throw new FsSafeError("invalid-path", "path must be absolute");
   }
-  const normalized = path34.normalize(filePath);
+  const normalized = path36.normalize(filePath);
   assertNoWindowsPathAlias(normalized);
   return normalized;
 }
@@ -9763,14 +10055,14 @@ async function findExistingAncestor2(filePath) {
   assertNoWindowsPathAlias(current);
   while (true) {
     try {
-      fsSync12.lstatSync(pathForWindowsFilesystem(current));
+      fsSync13.lstatSync(pathForWindowsFilesystem(current));
       return current;
     } catch (err) {
       if (err.code !== "ENOENT") {
         throw err;
       }
     }
-    const parent = path34.dirname(current);
+    const parent = path36.dirname(current);
     if (parent === current) {
       return null;
     }
@@ -9794,8 +10086,8 @@ async function canonicalPathFromExistingAncestor2(filePath) {
     assertNoWindowsPathAlias(resolvedAncestor);
     canonicalAncestor = resolvedAncestor;
   }
-  const relative = path34.relative(ancestor, filePath);
-  const canonicalPath = relative ? path34.join(canonicalAncestor, relative) : canonicalAncestor;
+  const relative = path36.relative(ancestor, filePath);
+  const canonicalPath = relative ? path36.join(canonicalAncestor, relative) : canonicalAncestor;
   assertNoWindowsPathAlias(canonicalPath);
   return canonicalPath;
 }
@@ -9809,20 +10101,20 @@ function directoryOpenFlags2() {
   if (process.platform === "win32") {
     return "r";
   }
-  return fsSync13.constants.O_RDONLY | fsSync13.constants.O_DIRECTORY | fsSync13.constants.O_NOFOLLOW | fsSync13.constants.O_NONBLOCK;
+  return fsSync14.constants.O_RDONLY | fsSync14.constants.O_DIRECTORY | fsSync14.constants.O_NOFOLLOW | fsSync14.constants.O_NONBLOCK;
 }
 function isWindowsDirectorySyncUnsupported(error) {
   if (process.platform !== "win32") {
     return false;
   }
-  const code = error.code;
+  const code = error?.code;
   return code === "EACCES" || code === "EINVAL" || code === "EISDIR" || code === "ENOSYS" || code === "ENOTSUP" || code === "EPERM";
 }
 function isWindowsDirectoryOpenUnsupported(error) {
   if (process.platform !== "win32") {
     return false;
   }
-  const code = error.code;
+  const code = error?.code;
   return code === "EINVAL" || code === "EISDIR" || code === "ENOSYS" || code === "ENOTSUP";
 }
 function unsupportedOutcome(error) {
@@ -9837,7 +10129,7 @@ async function assertDirectoryReceiptCurrent(receipt, label) {
 }
 function assertOpenDirectoryIdentity(descriptor, receipt, label) {
   inspectFileIdentitySync(() => {
-    const opened = fsSync13.fstatSync(descriptor, { bigint: true });
+    const opened = fsSync14.fstatSync(descriptor, { bigint: true });
     if (!opened.isDirectory()) {
       throw new FsSafeError("not-file", `${label} must be a real directory: ${receipt.path}`);
     }
@@ -9893,7 +10185,7 @@ async function pinDirectory(directory, options = {}) {
   const label = options.label ?? "directory";
   const receipt = typeof directory === "string" ? await createDirectoryReceipt(directory, label) : ownDirectoryReceipt(directory);
   await assertDirectoryReceiptCurrent(receipt, label);
-  const handle = await fs40.open(pathForWindowsFilesystem(receipt.path), directoryOpenFlags2());
+  const handle = await fs42.open(pathForWindowsFilesystem(receipt.path), directoryOpenFlags2());
   try {
     await assertOpenDirectoryCurrent(handle, receipt, label);
     return new PinnedDirectoryImpl(handle, receipt, label);
@@ -9947,16 +10239,16 @@ function assertCopyLinkAvailable() {
   }
 }
 async function admitCopyLink(sourcePath, preserveMetadata, signal) {
-  const parent = await createAsyncDirectoryGuard(path35.dirname(sourcePath), { bigint: true });
-  sourcePath = path35.join(parent.realPath, path35.basename(sourcePath));
-  const identity = fs41.lstatSync(sourcePath, { bigint: true });
+  const parent = await createAsyncDirectoryGuard(path37.dirname(sourcePath), { bigint: true });
+  sourcePath = path37.join(parent.realPath, path37.basename(sourcePath));
+  const identity = fs43.lstatSync(sourcePath, { bigint: true });
   if (!identity.isSymbolicLink())
     return;
   const target = process.platform === "win32" ? undefined : await readCopyLinkTarget(sourcePath);
   const verifySource = async () => {
     signal?.throwIfAborted();
     await assertAsyncDirectoryGuard(parent);
-    const current = inspectFileIdentitySync(() => fs41.lstatSync(sourcePath, { bigint: true }), identity);
+    const current = inspectFileIdentitySync(() => fs43.lstatSync(sourcePath, { bigint: true }), identity);
     if (!current.isSymbolicLink() || current.mtimeNs !== identity.mtimeNs || current.ctimeNs !== identity.ctimeNs) {
       throw new FsSafeError("path-mismatch", "copy source link changed");
     }
@@ -9966,14 +10258,14 @@ async function admitCopyLink(sourcePath, preserveMetadata, signal) {
 }
 async function copyLinkAtParent(params, input, parent, native) {
   const temporaryName = `.fs-safe-${randomUUID4()}.tmp`;
-  const temporaryPath = path35.join(parent.realPath, temporaryName);
-  const destination = path35.join(parent.realPath, params.basename);
+  const temporaryPath = path37.join(parent.realPath, temporaryName);
+  const destination = path37.join(parent.realPath, params.basename);
   let identity;
   let sourceParent;
   let failure;
   const assertStage = () => {
     assertSyncDirectoryGuard(parent);
-    const stat = inspectFileIdentitySync(() => fs41.lstatSync(temporaryPath, { bigint: true }), identity);
+    const stat = inspectFileIdentitySync(() => fs43.lstatSync(temporaryPath, { bigint: true }), identity);
     if (!stat.isSymbolicLink() || stat.nlink !== 1n)
       throw new FsSafeError("path-mismatch", "copy link stage changed");
   };
@@ -9983,13 +10275,13 @@ async function copyLinkAtParent(params, input, parent, native) {
     if (process.platform === "win32") {
       if (!native?.binding.copyLinkExclusive)
         throw new FsSafeError("helper-unavailable", "native Windows link copying is unavailable");
-      const sourceGuard = await createAsyncDirectoryGuard(path35.dirname(input.sourcePath), { bigint: true });
-      sourceParent = await fsp.open(sourceGuard.realPath, fs41.constants.O_RDONLY);
-      inspectFileIdentitySync(() => fs41.fstatSync(sourceParent.fd, { bigint: true }), sourceGuard.stat);
+      const sourceGuard = await createAsyncDirectoryGuard(path37.dirname(input.sourcePath), { bigint: true });
+      sourceParent = await fsp.open(sourceGuard.realPath, fs43.constants.O_RDONLY);
+      inspectFileIdentitySync(() => fs43.fstatSync(sourceParent.fd, { bigint: true }), sourceGuard.stat);
       await input.verifySource();
       params.assertBeforeMutation?.();
       assertSyncDirectoryGuard(parent);
-      identity = native.binding.copyLinkExclusive(sourceParent.fd, path35.basename(input.sourcePath), native.fd, temporaryName, input.identity.dev, input.identity.ino, input.preserveMetadata, params.mode);
+      identity = native.binding.copyLinkExclusive(sourceParent.fd, path37.basename(input.sourcePath), native.fd, temporaryName, input.identity.dev, input.identity.ino, input.preserveMetadata, params.mode);
     } else {
       if (native && !native.binding.createCopySymlink)
         throw new FsSafeError("helper-unavailable", "native link copying is unavailable");
@@ -10001,12 +10293,12 @@ async function copyLinkAtParent(params, input, parent, native) {
         if (created.errorCode)
           throw Object.assign(new Error(created.errorMessage), { code: created.errorCode });
       } else {
-        fs41.symlinkSync(input.target, temporaryPath);
-        identity = fs41.lstatSync(temporaryPath, { bigint: true });
+        fs43.symlinkSync(input.target, temporaryPath);
+        identity = fs43.lstatSync(temporaryPath, { bigint: true });
       }
       if (!native && input.preserveMetadata) {
         assertStage();
-        fs41.lutimesSync(temporaryPath, timestampSeconds(input.identity.atimeNs), timestampSeconds(input.identity.mtimeNs));
+        fs43.lutimesSync(temporaryPath, timestampSeconds(input.identity.atimeNs), timestampSeconds(input.identity.mtimeNs));
       }
     }
     assertStage();
@@ -10024,17 +10316,17 @@ async function copyLinkAtParent(params, input, parent, native) {
         renameNoReplace(native.fd, temporaryName, native.fd, params.basename);
       } catch (error) {
         const unavailable = noReplaceUnavailable(error, "link copy publication", true);
-        if (!unavailable || isFsSafeNativeRequired() || process.platform !== "linux")
+        if (!unavailable || isFsSafeNativeRequired() || process.platform !== "linux" && process.platform !== "android")
           throw error;
         assertStage();
-        fs41.linkSync(temporaryPath, destination);
+        fs43.linkSync(temporaryPath, destination);
       }
     } else {
-      fs41.linkSync(temporaryPath, destination);
+      fs43.linkSync(temporaryPath, destination);
     }
     params.onPublished?.(identity);
     assertSyncDirectoryGuard(parent);
-    const final = inspectFileIdentitySync(() => fs41.lstatSync(destination, { bigint: true }), identity);
+    const final = inspectFileIdentitySync(() => fs43.lstatSync(destination, { bigint: true }), identity);
     if (!final.isSymbolicLink())
       throw new FsSafeError("path-mismatch", "published copy link changed");
     if (params.sync !== false)
@@ -10049,7 +10341,7 @@ async function copyLinkAtParent(params, input, parent, native) {
     try {
       if (identity) {
         assertSyncDirectoryGuard(parent);
-        const remaining = fs41.lstatSync(temporaryPath, { bigint: true, throwIfNoEntry: false });
+        const remaining = fs43.lstatSync(temporaryPath, { bigint: true, throwIfNoEntry: false });
         if (remaining) {
           inspectFileIdentitySync(() => remaining, identity);
           if (!remaining.isSymbolicLink())
@@ -10057,7 +10349,7 @@ async function copyLinkAtParent(params, input, parent, native) {
           if (process.platform === "win32")
             native.binding.removeCopyLink(native.fd, temporaryName, identity.dev, identity.ino);
           else
-            fs41.unlinkSync(temporaryPath);
+            fs43.unlinkSync(temporaryPath);
         }
       }
     } catch (error) {
@@ -10099,21 +10391,21 @@ async function serializePathWrite(key, run) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-create-native.js
-import fs45 from "node:fs";
+import fs47 from "node:fs";
 init_directory_guard();
 init_directory_mode_node();
 import { randomUUID as randomUUID5 } from "node:crypto";
 import fsAsync2 from "node:fs/promises";
-import path44 from "node:path";
+import path46 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/creation-boundary.js
 init_directory_guard();
 init_directory_mode_node();
 init_errors();
 init_file_identity();
-import fs42 from "node:fs";
+import fs44 from "node:fs";
 import fsAsync from "node:fs/promises";
-import path37 from "node:path";
+import path39 from "node:path";
 init_native();
 init_native_config();
 
@@ -10177,12 +10469,13 @@ init_windows_path_alias();
 
 // node_modules/@openclaw/fs-safe/dist/windows-security-command.js
 init_windows_appcontainer();
-import { spawn, spawnSync } from "node:child_process";
+import { spawn as spawn2, spawnSync } from "node:child_process";
 init_errors();
 
 // node_modules/@openclaw/fs-safe/dist/permission-exec.js
+init_error_detail();
 import { execFile as execFile2 } from "node:child_process";
-import path36 from "node:path";
+import path38 from "node:path";
 import { promisify, types as utilTypes } from "node:util";
 
 // node_modules/@openclaw/fs-safe/dist/windows-security-helper.js
@@ -10296,7 +10589,7 @@ class PermissionCommandError extends Error {
   stderr;
   constructor(command, durationMs, cause, timeoutMs = DEFAULT_PERMISSION_EXEC_TIMEOUT_MS) {
     const fields = commandFailureFields(cause);
-    super(fields.timedOut ? `Windows permission inspection timed out after ${timeoutMs}ms` : `Windows permission command ${formatPermissionErrorDetail(path36.win32.basename(command))} failed (exit code ${fields.exitCode}, signal ${formatPermissionErrorDetail(fields.signal ?? "none")})`, { cause });
+    super(fields.timedOut ? `Windows permission inspection timed out after ${timeoutMs}ms` : `Windows permission command ${formatPermissionErrorDetail(path38.win32.basename(command))} failed (exit code ${fields.exitCode}, signal ${formatPermissionErrorDetail(fields.signal ?? "none")})`, { cause });
     this.name = "PermissionCommandError";
     this.command = command;
     this.durationMs = Math.round(durationMs);
@@ -10469,7 +10762,7 @@ async function execute(operation, params, request) {
   const { file, args, env, input, timeoutMs = DEFAULT_PERMISSION_EXEC_TIMEOUT_MS, maxOutputBytes = MAX_OUTPUT_BYTES } = selected;
   const startedAt = performance.now();
   return await new Promise((resolve, reject) => {
-    const child = spawn(file, args, { windowsHide: true, env, stdio: [input === undefined ? params.fd ?? "ignore" : "pipe", "pipe", "pipe"] });
+    const child = spawn2(file, args, { windowsHide: true, env, stdio: [input === undefined ? params.fd ?? "ignore" : "pipe", "pipe", "pipe"] });
     const output = [];
     const errors = [];
     let bytes = 0;
@@ -10775,7 +11068,7 @@ function assertDarwinCreationDirectoryAcl(pathname, expected, inheritanceTarget)
   assertDarwinPrivateCreationAvailable();
   let fd;
   try {
-    fd = fs42.openSync(pathname, nodeDarwinDirectoryMetadataFlags());
+    fd = fs44.openSync(pathname, nodeDarwinDirectoryMetadataFlags());
   } catch (error) {
     if (error.code !== "EACCES")
       throw error;
@@ -10783,7 +11076,7 @@ function assertDarwinCreationDirectoryAcl(pathname, expected, inheritanceTarget)
     if (!search)
       throw error;
     try {
-      fd = fs42.openSync(pathname, search.flags | fs42.constants.O_DIRECTORY | fs42.constants.O_NOFOLLOW | fs42.constants.O_NONBLOCK);
+      fd = fs44.openSync(pathname, search.flags | fs44.constants.O_DIRECTORY | fs44.constants.O_NOFOLLOW | fs44.constants.O_NONBLOCK);
     } catch (cause) {
       if (cause.code !== "EACCES")
         throw cause;
@@ -10791,18 +11084,18 @@ function assertDarwinCreationDirectoryAcl(pathname, expected, inheritanceTarget)
     }
   }
   try {
-    const opened = inspectFileIdentitySync(() => fs42.fstatSync(fd, { bigint: true }), expected);
+    const opened = inspectFileIdentitySync(() => fs44.fstatSync(fd, { bigint: true }), expected);
     if (!opened.isDirectory())
       throw new FsSafeError("path-mismatch", "ACL target is not the admitted directory");
     assertDarwinCreationAcl(fd, inheritanceTarget);
     inspectDirectoryIdentitySync(pathname, expected);
   } finally {
-    fs42.closeSync(fd);
+    fs44.closeSync(fd);
   }
 }
 function assertCreationFile(fd, pathname, expected) {
-  const opened = inspectFileIdentitySync(() => fs42.fstatSync(fd, { bigint: true }), expected);
-  const named = inspectFileIdentitySync(() => fs42.lstatSync(pathname, { bigint: true }), opened);
+  const opened = inspectFileIdentitySync(() => fs44.fstatSync(fd, { bigint: true }), expected);
+  const named = inspectFileIdentitySync(() => fs44.lstatSync(pathname, { bigint: true }), opened);
   if (!opened.isFile() || !named.isFile() || named.isSymbolicLink() || opened.nlink !== 1n || named.nlink !== 1n) {
     throw new FsSafeError("path-mismatch", "created file is not the expected single-linked regular file");
   }
@@ -10836,7 +11129,7 @@ async function removeRecordedCreationFile(pathname, identity, assertParent) {
   }
   assertParent();
   assertRecordedFile(current, identity);
-  assertRecordedFile(fs42.lstatSync(pathname, { bigint: true }), identity);
+  assertRecordedFile(fs44.lstatSync(pathname, { bigint: true }), identity);
   await fsAsync.unlink(pathname);
 }
 function creationPublicationAfterFailure(error, recorded) {
@@ -10923,7 +11216,7 @@ function prepareCreationPath(input, expectedParent) {
     throw new FsSafeError("invalid-path", "creation path contains an ambiguous Windows component");
   }
   const target = resolvePathPreservingWindowsRoot(input);
-  const directory = path37.dirname(target);
+  const directory = path39.dirname(target);
   if (target === directory || input.length === 0) {
     throw new FsSafeError("invalid-path", "creation requires a child name");
   }
@@ -10965,8 +11258,8 @@ init_native_binding();
 // node_modules/@openclaw/fs-safe/dist/native-parent-admission.js
 init_directory_guard();
 init_directory_mode_node();
-import fsSync14 from "node:fs";
-import path38 from "node:path";
+import fsSync15 from "node:fs";
+import path40 from "node:path";
 init_errors();
 init_file_identity();
 init_native();
@@ -10990,17 +11283,17 @@ function assertParentAdmissionAvailable(binding) {
 function openExactNativeRootSync(binding, params) {
   assertParentAdmissionAvailable(binding);
   assertNoWindowsPathAlias(params.rootPath, "filesystem", "native root uses a Windows filesystem namespace alias");
-  const flags = (nodeDirectorySearchOnlyFlags()?.flags ?? fsSync14.constants.O_RDONLY) | (fsSync14.constants.O_DIRECTORY ?? 0);
-  const fd = fsSync14.openSync(pathForWindowsFilesystem(params.rootPath), flags);
+  const flags = (nodeDirectorySearchOnlyFlags()?.flags ?? fsSync15.constants.O_RDONLY) | (fsSync15.constants.O_DIRECTORY ?? 0);
+  const fd = fsSync15.openSync(pathForWindowsFilesystem(params.rootPath), flags);
   let held = true;
   const close = () => {
     if (!held)
       return;
     held = false;
-    fsSync14.closeSync(fd);
+    fsSync15.closeSync(fd);
   };
   try {
-    const stat = inspectFileIdentitySync(() => fsSync14.fstatSync(fd, { bigint: true }), params.rootIdentity);
+    const stat = inspectFileIdentitySync(() => fsSync15.fstatSync(fd, { bigint: true }), params.rootIdentity);
     if (!stat.isDirectory())
       throw new FsSafeError("path-mismatch", "native root is not a directory");
     return { fd, stat, close, [Symbol.dispose]: close };
@@ -11015,7 +11308,7 @@ function openExactNativeRootSync(binding, params) {
 }
 function openExactNativeRootAdmissionSync(binding, params) {
   return {
-    directoryFlags: (nodeDirectorySearchOnlyFlags()?.flags ?? fsSync14.constants.O_RDONLY) | (fsSync14.constants.O_DIRECTORY ?? 0),
+    directoryFlags: (nodeDirectorySearchOnlyFlags()?.flags ?? fsSync15.constants.O_RDONLY) | (fsSync15.constants.O_DIRECTORY ?? 0),
     exactRoot: true,
     reportCloseErrors: params.reportCloseErrors,
     operation: params.operation,
@@ -11030,15 +11323,15 @@ function borrowNativeRootParent(admission) {
 }
 async function openNativeRootAdmission(binding, params) {
   assertParentAdmissionAvailable(binding);
-  const directoryFlags = (params.searchOnly ? nodeDirectorySearchOnlyFlags()?.flags ?? fsSync14.constants.O_RDONLY : fsSync14.constants.O_RDONLY) | (fsSync14.constants.O_DIRECTORY ?? 0);
+  const directoryFlags = (params.searchOnly ? nodeDirectorySearchOnlyFlags()?.flags ?? fsSync15.constants.O_RDONLY : fsSync15.constants.O_RDONLY) | (fsSync15.constants.O_DIRECTORY ?? 0);
   assertNoWindowsPathAlias(params.rootPath, "filesystem", "native root uses a Windows filesystem namespace alias");
-  let fd = fsSync14.openSync(pathForWindowsFilesystem(params.rootPath), directoryFlags);
+  let fd = fsSync15.openSync(pathForWindowsFilesystem(params.rootPath), directoryFlags);
   const close = async () => {
     if (fd < 0)
       return;
     const owned = fd;
     fd = -1;
-    fsSync14.closeSync(owned);
+    fsSync15.closeSync(owned);
   };
   const root = { get fd() {
     return fd;
@@ -11047,13 +11340,13 @@ async function openNativeRootAdmission(binding, params) {
     const exactRoot = typeof params.rootIdentity?.dev === "bigint" && typeof params.rootIdentity.ino === "bigint";
     let rootMatches;
     if (exactRoot) {
-      inspectFileIdentitySync(() => fsSync14.fstatSync(root.fd, { bigint: true }), params.rootIdentity);
+      inspectFileIdentitySync(() => fsSync15.fstatSync(root.fd, { bigint: true }), params.rootIdentity);
       rootMatches = true;
     } else if (process.platform === "win32") {
-      const identity = fsSync14.fstatSync(root.fd, { bigint: true });
+      const identity = fsSync15.fstatSync(root.fd, { bigint: true });
       rootMatches = !params.rootIdentity || sameNativeIdentity(params.rootIdentity, identity);
     } else {
-      const identity = fsSync14.fstatSync(root.fd, { bigint: true });
+      const identity = fsSync15.fstatSync(root.fd, { bigint: true });
       rootMatches = !params.rootIdentity || exactIdentityMatches2(params.rootIdentity, identity);
     }
     if (!rootMatches) {
@@ -11081,7 +11374,7 @@ async function openNativeRootAdmission(binding, params) {
 async function openNativeParentAdmission(binding, rootAdmission, relativeParentPath, observation) {
   assertParentAdmissionAvailable(binding);
   const closeFd = captureNativeFdClose(binding);
-  const directoryFlags = rootAdmission.directoryFlags ?? fsSync14.constants.O_RDONLY | (fsSync14.constants.O_DIRECTORY ?? 0);
+  const directoryFlags = rootAdmission.directoryFlags ?? fsSync15.constants.O_RDONLY | (fsSync15.constants.O_DIRECTORY ?? 0);
   assertNoWindowsPathAlias(relativeParentPath, "relative", "native parent uses a Windows filesystem namespace alias");
   const opened = binding.openBeneath(rootAdmission.root.fd, relativeParentPath, directoryFlags);
   if (!opened || !Number.isInteger(opened.fd) || opened.fd < 0) {
@@ -11089,9 +11382,9 @@ async function openNativeParentAdmission(binding, rootAdmission, relativeParentP
   }
   const parentFd = opened.fd;
   try {
-    const parentInput = relativeParentPath ? path38.join(rootAdmission.rootPath, ...relativeParentPath.split("/")) : rootAdmission.rootPath;
+    const parentInput = relativeParentPath ? path40.join(rootAdmission.rootPath, ...relativeParentPath.split("/")) : rootAdmission.rootPath;
     if ((observation === "native-directory" || observation === "native-publication") && process.platform === "win32" && rootAdmission.exactRoot && typeof binding.observeDirectory === "function") {
-      const stat = inspectFileIdentitySync(() => fsSync14.fstatSync(parentFd, { bigint: true }));
+      const stat = inspectFileIdentitySync(() => fsSync15.fstatSync(parentFd, { bigint: true }));
       let observed;
       try {
         observed = inspectNativeDirectoryObservation(binding, parentInput, stat);
@@ -11131,9 +11424,9 @@ async function openNativeParentAdmission(binding, rootAdmission, relativeParentP
       };
     }
     const stagedDirectory = process.platform === "win32" ? undefined : describeStagedDirectory(parentFd, parentPath);
-    const parentPathStat = rootAdmission.exactRoot ? await inspectDirectoryIdentity(parentPath, inspectFileIdentitySync(() => fsSync14.fstatSync(parentFd, { bigint: true }))) : fsSync14.lstatSync(pathForWindowsFilesystem(parentPath), { bigint: true });
+    const parentPathStat = rootAdmission.exactRoot ? await inspectDirectoryIdentity(parentPath, inspectFileIdentitySync(() => fsSync15.fstatSync(parentFd, { bigint: true }))) : fsSync15.lstatSync(pathForWindowsFilesystem(parentPath), { bigint: true });
     if (process.platform === "win32" && !rootAdmission.exactRoot) {
-      const parentIdentity = fsSync14.fstatSync(parentFd, { bigint: true });
+      const parentIdentity = fsSync15.fstatSync(parentFd, { bigint: true });
       if (parentPathStat.isSymbolicLink() || !sameNativeIdentity(parentPathStat, parentIdentity)) {
         throw new FsSafeError("path-mismatch", `${rootAdmission.operation} parent changed during resolution`);
       }
@@ -11164,17 +11457,17 @@ init_errors();
 init_native();
 init_native_binding();
 init_native_policy_directory_observation();
-import fsSync16 from "node:fs";
-import path40 from "node:path";
+import fsSync17 from "node:fs";
+import path42 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/native-policy-parent-windows.js
 init_directory_guard();
 init_errors();
-import fsSync15 from "node:fs";
+import fsSync16 from "node:fs";
 init_path();
 init_strict_file_identity();
 function assertWindowsPolicyParentCurrent(parent) {
-  inspectFileIdentitySync(() => fsSync15.fstatSync(parent.fd, { bigint: true }), parent.guard.stat);
+  inspectFileIdentitySync(() => fsSync16.fstatSync(parent.fd, { bigint: true }), parent.guard.stat);
   assertDirectoryIdentitySync(parent.guard.dir, {
     dev: parent.guard.stat.dev,
     ino: parent.guard.stat.ino,
@@ -11191,7 +11484,7 @@ function closeWindowsPolicyParentAfterFailure(closeFd, fd, failure, report = fal
 }
 function windowsParentObservation(binding, fd, guard) {
   return checkedMutationDirectory(guard.dir, guard.realPath, guard.stat, typeof binding.observeDirectory === "function" ? () => {
-    const stat = inspectFileIdentitySync(() => fsSync15.fstatSync(fd, { bigint: true }), guard.stat);
+    const stat = inspectFileIdentitySync(() => fsSync16.fstatSync(fd, { bigint: true }), guard.stat);
     let observed;
     try {
       observed = inspectNativeDirectoryObservation(binding, guard.dir, stat);
@@ -11233,9 +11526,10 @@ init_path();
 init_directory_guard();
 init_errors();
 init_path();
-import fs43 from "node:fs";
-import path39 from "node:path";
+init_root_boundary();
 init_realpath();
+import fs45 from "node:fs";
+import path41 from "node:path";
 var lockObservations = new WeakMap;
 function canReuseParentWithMutationAssertion(assertion, rootPath, targetPath) {
   if (assertion === undefined)
@@ -11258,21 +11552,21 @@ function effectiveDestination(rootPath, targetPath, rootIdentity) {
     const missing = [];
     for (;; ) {
       try {
-        fs43.lstatSync(cursor);
+        fs45.lstatSync(cursor);
         break;
       } catch (error) {
         if (!isNotFoundPathError(error) || cursor === rootPath)
           throw error;
-        const parent = path39.dirname(cursor);
+        const parent = path41.dirname(cursor);
         if (parent === cursor)
           throw error;
-        missing.unshift(path39.basename(cursor));
+        missing.unshift(path41.basename(cursor));
         cursor = parent;
       }
     }
     const canonicalParent = realpathSync.native(cursor);
-    effective = path39.join(canonicalParent, ...missing);
-    if (missing.length > 1 && path39.resolve(canonicalParent) === canonicalParent && missing.every((component) => /^[a-z0-9._-]+$/.test(component) && component !== "." && component !== ".." && !component.endsWith("."))) {
+    effective = path41.join(canonicalParent, ...missing);
+    if (missing.length > 1 && path41.resolve(canonicalParent) === canonicalParent && missing.every((component) => /^[a-z0-9._-]+$/.test(component) && component !== "." && component !== ".." && !component.endsWith("."))) {
       missingHint = Object.freeze({ parentPath: canonicalParent, parts: Object.freeze(missing), nextIndex: 0 });
     }
   }
@@ -11280,7 +11574,7 @@ function effectiveDestination(rootPath, targetPath, rootIdentity) {
   if (!admitted)
     throw unsupportedSpelling();
   const relative = admitted.relativePath;
-  if (!relative || !relative.split(path39.sep).every((component) => /^[a-z0-9._-]+$/.test(component) && !component.endsWith(".")))
+  if (!relative || !relative.split(path41.sep).every((component) => /^[a-z0-9._-]+$/.test(component) && !component.endsWith(".")))
     throw unsupportedSpelling();
   return {
     path: admitted.path,
@@ -11294,10 +11588,10 @@ function observeMissingDestination(hint) {
     let parentPath = hint.parentPath;
     let parent = inspectDirectoryIdentitySync(parentPath);
     for (let nextIndex = hint.nextIndex;nextIndex < hint.parts.length; nextIndex++) {
-      const childPath = path39.join(parentPath, hint.parts[nextIndex]);
+      const childPath = path41.join(parentPath, hint.parts[nextIndex]);
       let child;
       try {
-        child = fs43.lstatSync(childPath, { bigint: true });
+        child = fs45.lstatSync(childPath, { bigint: true });
       } catch (error) {
         if (!hasNodeErrorCode(error, "ENOENT"))
           return;
@@ -11305,7 +11599,7 @@ function observeMissingDestination(hint) {
           return;
         inspectDirectoryIdentitySync(parentPath, parent);
         try {
-          fs43.lstatSync(childPath);
+          fs45.lstatSync(childPath);
         } catch (error) {
           if (!hasNodeErrorCode(error, "ENOENT"))
             return;
@@ -11337,7 +11631,7 @@ function createRootWriteLockBinding(params) {
   const selected = effectiveDestination(rootPath, params.targetPath, rootIdentity);
   const targetPath = selected.path;
   let missingHint = selected.missing;
-  const relativePath = path39.relative(rootPath, targetPath);
+  const relativePath = path41.relative(rootPath, targetPath);
   let active = true;
   const assertCurrent = () => {
     if (!active)
@@ -11356,7 +11650,7 @@ function createRootWriteLockBinding(params) {
   return Object.freeze({
     targetPath,
     relativePath,
-    relativeLockPath: relativePath.split(path39.sep).join("/"),
+    relativeLockPath: relativePath.split(path41.sep).join("/"),
     assertCurrent,
     dispose() {
       active = false;
@@ -11367,7 +11661,7 @@ function createRootWriteLockBinding(params) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/native-policy-parent.js
-var __addDisposableResource = function(env, value, async) {
+var __addDisposableResource = (0, function(env, value, async) {
   if (value !== null && value !== undefined) {
     if (typeof value !== "object" && typeof value !== "function")
       throw new TypeError("Object expected.");
@@ -11399,8 +11693,8 @@ var __addDisposableResource = function(env, value, async) {
     env.stack.push({ async: true });
   }
   return value;
-};
-var __disposeResources = function(SuppressedError2) {
+});
+var __disposeResources = /* @__PURE__ */ function(SuppressedError2) {
   return function(env) {
     function fail(e) {
       env.error = env.hasError ? new SuppressedError2(e, env.error, "An error was suppressed during disposal.") : e;
@@ -11527,7 +11821,7 @@ async function capturePolicyAwareNativeParent(binding, params, rootAdmission, wi
     let segments = windows ? undefined : params.relativeParentPath.split("/").filter(Boolean);
     let route = segments && createPathSegmentRoute(segments);
     let initialTarget = route && joinPathSegmentRoute(params.rootPath, route, 0, params.basename);
-    const parentSpelling = segments?.length ? path40.join(params.rootPath, ...segments) : params.rootPath;
+    const parentSpelling = segments?.length ? path42.join(params.rootPath, ...segments) : params.rootPath;
     let retainedTargetPath = windows ? undefined : params.mutationAdmission?.beginParentWalk?.();
     if (retainedTargetPath && !sameAbsolutePath(retainedTargetPath, initialTarget)) {
       retainedTargetPath = undefined;
@@ -11556,7 +11850,7 @@ async function capturePolicyAwareNativeParent(binding, params, rootAdmission, wi
           retainedTargetPath = undefined;
           complete = await describePosixParent(completeFd, parentSpelling);
         }
-        const targetPath = path40.join(complete.guard.realPath, params.basename);
+        const targetPath = path42.join(complete.guard.realPath, params.basename);
         await authorize({ targetPath, mutationPath: targetPath, phase: "parent" });
         assertCurrent(complete);
         return complete;
@@ -11569,7 +11863,7 @@ async function capturePolicyAwareNativeParent(binding, params, rootAdmission, wi
     route ??= createPathSegmentRoute(segments);
     let current;
     if (windows) {
-      const rootStat = inspectDirectoryIdentitySync(params.rootPath, inspectFileIdentitySync(() => fsSync16.fstatSync(rootFd, { bigint: true })));
+      const rootStat = inspectDirectoryIdentitySync(params.rootPath, inspectFileIdentitySync(() => fsSync17.fstatSync(rootFd, { bigint: true })));
       const guard = { dir: params.rootPath, realPath: params.rootPath, stat: rootStat };
       current = { fd: rootFd, guard, observation: windowsParentObservation(binding, rootFd, guard) };
     } else {
@@ -11589,7 +11883,7 @@ async function capturePolicyAwareNativeParent(binding, params, rootAdmission, wi
         session = undefined;
       }
     }
-    const secureDirectoryFlags = directoryFlags | (fsSync16.constants.O_NOFOLLOW ?? 0);
+    const secureDirectoryFlags = directoryFlags | (fsSync17.constants.O_NOFOLLOW ?? 0);
     try {
       if (!windows) {
         const targetPath = retainedTargetPath ?? initialTarget;
@@ -11598,7 +11892,7 @@ async function capturePolicyAwareNativeParent(binding, params, rootAdmission, wi
       }
       for (let index = 0;index < segments.length; index += 1) {
         const segment = segments[index];
-        let childPath = windows ? undefined : path40.join(currentPath, segment);
+        let childPath = windows ? undefined : path42.join(currentPath, segment);
         let child;
         let childFd;
         let createdByMkdir = false;
@@ -11615,7 +11909,7 @@ async function capturePolicyAwareNativeParent(binding, params, rootAdmission, wi
           if (!missing)
             throw windows ? error : normalizePosixParentOpenError(error, params);
           const targetPath = (windows ? session?.retainedTargetPath : retainedTargetPath) ?? joinPathSegmentRoute(currentPath, route, index, params.basename);
-          childPath ??= path40.join(currentPath, segment);
+          childPath ??= path42.join(currentPath, segment);
           const request = Object.freeze({
             targetPath,
             mutationPath: childPath,
@@ -11683,7 +11977,7 @@ async function capturePolicyAwareNativeParent(binding, params, rootAdmission, wi
             try {
               const parent = windows ? windowsParentObservation(binding, current.fd, {
                 ...current.guard,
-                stat: inspectFileIdentitySync(() => fsSync16.fstatSync(current.fd, { bigint: true }), current.guard.stat)
+                stat: inspectFileIdentitySync(() => fsSync17.fstatSync(current.fd, { bigint: true }), current.guard.stat)
               }) : current.policyDirectory ? refreshPolicyStagedDirectoryObservation(current.policyDirectory) : checkedMutationDirectory(currentPath, current.stagedDirectory.realPath, assertStagedDirectoryCurrent(current.stagedDirectory));
               evidence = Object.freeze({
                 admission: createReceipt,
@@ -11750,14 +12044,16 @@ async function capturePolicyAwareNativeParent(binding, params, rootAdmission, wi
 init_path();
 
 // node_modules/@openclaw/fs-safe/dist/pinned-mutation-admission.js
-import path42 from "node:path";
+import path44 from "node:path";
 init_errors();
 init_path();
+init_root_boundary();
 
 // node_modules/@openclaw/fs-safe/dist/pinned-mutation-shared-route.js
 init_device_path();
-import path41 from "node:path";
+init_root_boundary();
 init_safe_path_segment();
+import path43 from "node:path";
 function windowsReservedDeviceSegment(segment) {
   const extension = segment.indexOf(".");
   const stem = segment.slice(0, extension < 0 ? segment.length : extension).toUpperCase();
@@ -11776,7 +12072,7 @@ function exactNonzeroRootIdentity(identity) {
   return typeof identity?.dev === "bigint" && typeof identity.ino === "bigint" && identity.dev !== 0n && identity.ino !== 0n ? Object.freeze({ dev: identity.dev, ino: identity.ino }) : undefined;
 }
 function ordinarySharedAbsoluteInsideRoot(rootReal, candidatePath, rootIdentity) {
-  if (!path41.isAbsolute(candidatePath) || candidatePath.includes("\x00") || path41.resolve(candidatePath) !== candidatePath || (process.platform === "win32" ? candidatePath.startsWith("\\\\") || candidatePath.includes("/") : candidatePath.includes("\\")))
+  if (!path43.isAbsolute(candidatePath) || candidatePath.includes("\x00") || path43.resolve(candidatePath) !== candidatePath || (process.platform === "win32" ? candidatePath.startsWith("\\\\") || candidatePath.includes("/") : candidatePath.includes("\\")))
     return false;
   const admitted = admitPathInsideRoot({
     rootPath: rootReal,
@@ -11786,24 +12082,25 @@ function ordinarySharedAbsoluteInsideRoot(rootReal, candidatePath, rootIdentity)
   return admitted?.admission === "exact" && admitted.path === candidatePath && (admitted.relativePath === "" || (process.platform === "win32" ? ordinaryWindowsSegments(admitted.relativePath) : ordinaryPosixSegments(admitted.relativePath)));
 }
 function simpleSharedRoute(params) {
-  if (process.versions.bun || params.policy.mutationSymlinks !== "reject" || !params.originalPath || params.originalPath.startsWith("~") || path41.isAbsolute(params.originalPath) || !(process.platform === "win32" ? ordinaryWindowsSegments(params.originalPath) && !params.rootReal.startsWith("\\\\") && !params.rootReal.includes("/") : ordinaryPosixSegments(params.originalPath) && !params.rootReal.includes("\\")) || path41.resolve(params.rootReal) !== params.rootReal)
+  if (process.versions.bun || params.policy.mutationSymlinks !== "reject" || !params.originalPath || params.originalPath.startsWith("~") || path43.isAbsolute(params.originalPath) || !(process.platform === "win32" ? ordinaryWindowsSegments(params.originalPath) && !params.rootReal.startsWith("\\\\") && !params.rootReal.includes("/") : ordinaryPosixSegments(params.originalPath) && !params.rootReal.includes("\\")) || path43.resolve(params.rootReal) !== params.rootReal)
     return;
   const rootIdentity = exactNonzeroRootIdentity(params.rootIdentity);
   if (!rootIdentity)
     return;
-  const route = path41.resolve(params.rootReal, params.originalPath);
+  const route = path43.resolve(params.rootReal, params.originalPath);
   if (route !== params.selectedTarget || !ordinarySharedAbsoluteInsideRoot(params.rootReal, route, rootIdentity))
     return;
   const policyEntries = [
     ...params.policy.denyMutations?.paths ?? [],
     ...params.policy.denyMutations?.prefixes ?? []
   ];
-  if (policyEntries.some((entry) => entry !== path41.resolve(entry) || !ordinarySharedAbsoluteInsideRoot(params.rootReal, entry, rootIdentity)))
+  if (policyEntries.some((entry) => entry !== path43.resolve(entry) || !ordinarySharedAbsoluteInsideRoot(params.rootReal, entry, rootIdentity)))
     return;
   return { route, rootIdentity };
 }
 
 // node_modules/@openclaw/fs-safe/dist/pinned-mutation-admission.js
+init_root_path_existing();
 init_root_errors();
 init_native_config();
 function snapshotPinnedMutationPolicy(denyMutations, mutationSymlinks) {
@@ -11816,8 +12113,8 @@ function snapshotPinnedMutationPolicy(denyMutations, mutationSymlinks) {
   return Object.freeze({ denyMutations: denySnapshot, mutationSymlinks });
 }
 async function canonicalMutationEntryPath(targetPath) {
-  const canonicalParent = await resolvePathViaExistingAncestor(path42.dirname(targetPath));
-  return path42.join(canonicalParent, path42.basename(targetPath));
+  const canonicalParent = await resolvePathViaExistingAncestor(path44.dirname(targetPath));
+  return path44.join(canonicalParent, path44.basename(targetPath));
 }
 function simplePinnedRoute(rootReal, originalPath) {
   if (!originalPath || process.platform === "win32" || process.versions.bun || originalPath.startsWith("~") || originalPath.includes("\\") || originalPath.includes("\x00"))
@@ -11825,7 +12122,7 @@ function simplePinnedRoute(rootReal, originalPath) {
   const segments = originalPath.split("/");
   if (segments.some((segment, index) => segment === "." || segment === ".." || segment === "" && index !== 0))
     return;
-  const target = path42.resolve(rootReal, originalPath);
+  const target = path44.resolve(rootReal, originalPath);
   return isPathInside(rootReal, target) && target !== rootReal ? target : undefined;
 }
 function nonzeroObservationIdentity(observation) {
@@ -11848,9 +12145,9 @@ function captureEpoch(rootReal, target, policy, session) {
     if (root.canonicalPath !== rootReal || route.canonicalPath !== target || route.ancestor !== route.canonicalAncestor || route.entry.dev !== route.identity.dev || route.entry.ino !== route.identity.ino)
       return;
     const comparables = (entries) => Object.freeze((entries ?? []).map((entry) => {
-      if (!entry || !path42.isAbsolute(entry) || entry.includes("\x00"))
+      if (!entry || !path44.isAbsolute(entry) || entry.includes("\x00"))
         throw new Error("invalid policy observation");
-      const resolved = path42.resolve(entry);
+      const resolved = path44.resolve(entry);
       if (session.kind === "shared" && (!session.rootIdentity || entry !== resolved || !ordinarySharedAbsoluteInsideRoot(rootReal, resolved, session.rootIdentity))) {
         throw new Error("ineligible shared policy observation");
       }
@@ -11941,7 +12238,7 @@ async function preparePinnedWriteMutationAdmission(params) {
   let pinnedSession;
   let epoch;
   let pending;
-  const observedCanonicalParent = await resolvePathViaExistingAncestor(path42.dirname(params.resolvedTargetPath));
+  const observedCanonicalParent = await resolvePathViaExistingAncestor(path44.dirname(params.resolvedTargetPath));
   const admittedCanonicalParent = admitPathInsideRoot({
     rootPath: params.rootReal,
     candidatePath: observedCanonicalParent,
@@ -12145,12 +12442,14 @@ async function preparePinnedWriteMutationAdmission(params) {
     } : undefined
   });
   return {
-    relativeParentPath: relativeCanonicalParent ? relativeCanonicalParent.split(path42.sep).join(path42.posix.sep) : "",
+    relativeParentPath: relativeCanonicalParent ? relativeCanonicalParent.split(path44.sep).join(path44.posix.sep) : "",
     mutationAdmission
   };
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-create-native.js
+init_root_path_existing();
+init_root_boundary();
 init_root_errors();
 init_strict_file_identity();
 init_test_hooks();
@@ -12162,17 +12461,17 @@ init_native_policy_directory_observation();
 // node_modules/@openclaw/fs-safe/dist/root-native-creation-path.js
 init_directory_guard();
 init_directory_mode_node();
-import fs44 from "node:fs";
-import path43 from "node:path";
+import fs46 from "node:fs";
+import path45 from "node:path";
 init_test_hooks();
 init_windows_path_alias();
 init_realpath();
 init_safe_path_segment();
 function existingCreationParent(params) {
-  if (params.private || params.policy || params.assertBeforeMutation !== undefined || getFsSafeTestHooks()?.beforeRootFallbackMutation || !params.originalPath || params.directory !== path43.dirname(params.target))
+  if (params.private || params.policy || params.assertBeforeMutation !== undefined || getFsSafeTestHooks()?.beforeRootFallbackMutation || !params.originalPath || params.directory !== path45.dirname(params.target))
     return;
-  const segments = params.originalPath.split(path43.sep === "\\" ? /[\\/]/ : "/");
-  if (segments.some((segment) => !isSafePathSegment(segment, { allowDotPrefix: true }) || segment.endsWith(".")) || path43.join(params.root.rootReal, ...segments) !== params.target)
+  const segments = params.originalPath.split(path45.sep === "\\" ? /[\\/]/ : "/");
+  if (segments.some((segment) => !isSafePathSegment(segment, { allowDotPrefix: true }) || segment.endsWith(".")) || path45.join(params.root.rootReal, ...segments) !== params.target)
     return;
   let rootStat;
   assertRootIdentityCurrentSync(params.root, (stat) => {
@@ -12185,8 +12484,8 @@ function existingCreationParent(params) {
     return {
       path: params.directory,
       identity,
-      relative: path43.relative(params.root.rootReal, params.directory).split(path43.sep).join("/"),
-      flags: (nodeDirectorySearchOnlyFlags()?.flags ?? fs44.constants.O_RDONLY) | (fs44.constants.O_DIRECTORY ?? 0) | (fs44.constants.O_NOFOLLOW ?? 0)
+      relative: path45.relative(params.root.rootReal, params.directory).split(path45.sep).join("/"),
+      flags: (nodeDirectorySearchOnlyFlags()?.flags ?? fs46.constants.O_RDONLY) | (fs46.constants.O_DIRECTORY ?? 0) | (fs46.constants.O_NOFOLLOW ?? 0)
     };
   } catch {
     return;
@@ -12195,13 +12494,13 @@ function existingCreationParent(params) {
 function probeNativeCreationPath(root, relativePath) {
   if (typeof relativePath !== "string")
     return;
-  const segments = relativePath.split(path43.sep === "\\" ? /[\\/]/ : "/");
+  const segments = relativePath.split(path45.sep === "\\" ? /[\\/]/ : "/");
   if (segments.some((segment) => !isSafePathSegment(segment, { allowDotPrefix: true }) || segment.endsWith(".")))
     return;
-  const target = path43.join(root.rootReal, ...segments);
+  const target = path45.join(root.rootReal, ...segments);
   assertRootIdentityCurrentSync(root);
   try {
-    if (fs44.lstatSync(pathForWindowsFilesystem(target), { throwIfNoEntry: false }))
+    if (fs46.lstatSync(pathForWindowsFilesystem(target), { throwIfNoEntry: false }))
       return;
   } catch {
     return;
@@ -12209,7 +12508,7 @@ function probeNativeCreationPath(root, relativePath) {
   const parent = existingCreationParent({
     root,
     target,
-    directory: path43.dirname(target),
+    directory: path45.dirname(target),
     mkdir: true,
     originalPath: relativePath,
     resolveCurrent: async () => target
@@ -12220,7 +12519,7 @@ function probeNativeCreationPath(root, relativePath) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-create-native.js
-var __addDisposableResource2 = function(env, value, async) {
+var __addDisposableResource2 = (0, function(env, value, async) {
   if (value !== null && value !== undefined) {
     if (typeof value !== "object" && typeof value !== "function")
       throw new TypeError("Object expected.");
@@ -12252,8 +12551,8 @@ var __addDisposableResource2 = function(env, value, async) {
     env.stack.push({ async: true });
   }
   return value;
-};
-var __disposeResources2 = function(SuppressedError2) {
+});
+var __disposeResources2 = /* @__PURE__ */ function(SuppressedError2) {
   return function(env) {
     function fail(e) {
       env.error = env.hasError ? new SuppressedError2(e, env.error, "An error was suppressed during disposal.") : e;
@@ -12293,7 +12592,7 @@ function rootWriteQueueKey(root, relativePath) {
   return `${root.rootReal}\x00${relativePath}`;
 }
 function buildAtomicWriteTempPath(targetPath) {
-  return path44.join(path44.dirname(targetPath), `.fs-safe-${randomUUID5()}.tmp`);
+  return path46.join(path46.dirname(targetPath), `.fs-safe-${randomUUID5()}.tmp`);
 }
 var nativeCreateCollisions = new WeakSet;
 function isNativeCreateCollision(error) {
@@ -12323,7 +12622,7 @@ async function withNativeDirectory(params, operation, discard) {
           if (!borrowed)
             close(fd);
         } }, false);
-        inspectFileIdentitySync(() => borrowed ? rootOwner.stat : fs45.fstatSync(fd, { bigint: true }), existing.identity);
+        inspectFileIdentitySync(() => borrowed ? rootOwner.stat : fs47.fstatSync(fd, { bigint: true }), existing.identity);
         verifyMkdirDirectory(binding, fd, existing.path);
         const guard = { dir: existing.path, realPath: existing.path, stat: existing.identity };
         const assertCurrent = () => {
@@ -12360,7 +12659,7 @@ async function withNativeDirectory(params, operation, discard) {
     }
   }
   const directoryTarget = params.directory === params.target;
-  const canonicalTarget = async (target) => directoryTarget ? await resolvePathViaExistingAncestor(target) : path44.join(await resolvePathViaExistingAncestor(path44.dirname(target)), path44.basename(target));
+  const canonicalTarget = async (target) => directoryTarget ? await resolvePathViaExistingAncestor(target) : path46.join(await resolvePathViaExistingAncestor(path46.dirname(target)), path46.basename(target));
   const resolveCurrent = params.resolveCurrent;
   params = {
     ...params,
@@ -12403,7 +12702,7 @@ async function withNativeDirectory(params, operation, discard) {
       } }, false);
       const guards = [];
       async function authorize(mutation) {
-        if (path44.relative(params.target, await params.resolveCurrent()) !== "") {
+        if (path46.relative(params.target, await params.resolveCurrent()) !== "") {
           throw new FsSafeError("path-mismatch", "creation route changed during admission");
         }
         await assertMutationNotDenied(params.target, params.policy?.denyMutations);
@@ -12412,12 +12711,12 @@ async function withNativeDirectory(params, operation, discard) {
       }
       let current = rootOwner.fd;
       let currentPath = params.root.rootReal;
-      const flags = (nodeDirectorySearchOnlyFlags()?.flags ?? fs45.constants.O_RDONLY) | (fs45.constants.O_DIRECTORY ?? 0) | (fs45.constants.O_NOFOLLOW ?? 0);
+      const flags = (nodeDirectorySearchOnlyFlags()?.flags ?? fs47.constants.O_RDONLY) | (fs47.constants.O_DIRECTORY ?? 0) | (fs47.constants.O_NOFOLLOW ?? 0);
       if (!params.private && !(directoryTarget && params.directory === params.root.rootReal)) {
         if (!admitPathInsideRoot({ rootPath: params.root.rootReal, candidatePath: params.target, rootIdentity: params.root.rootIdentity })) {
           throw new FsSafeError("outside-workspace", "creation target is outside root");
         }
-        const relativeParentPath = path44.relative(params.root.rootReal, params.directory).split(path44.sep).join("/");
+        const relativeParentPath = path46.relative(params.root.rootReal, params.directory).split(path46.sep).join("/");
         const prepared = await preparePinnedWriteMutationAdmission({
           rootReal: params.root.rootReal,
           rootIdentity: params.root.rootIdentity,
@@ -12431,7 +12730,7 @@ async function withNativeDirectory(params, operation, discard) {
           rootPath: params.root.rootReal,
           rootIdentity: params.root.rootIdentity,
           relativeParentPath,
-          basename: directoryTarget ? "" : path44.basename(params.target),
+          basename: directoryTarget ? "" : path46.basename(params.target),
           mkdir: params.mkdir,
           mode: 384,
           input: { kind: "buffer", data: "" },
@@ -12444,8 +12743,8 @@ async function withNativeDirectory(params, operation, discard) {
         pending = { value: await operation(binding, parent.fd, assertCurrent) };
         return pending.value;
       }
-      for (const segment of path44.relative(currentPath, params.directory).split(path44.sep).filter(Boolean)) {
-        const childPath = path44.join(currentPath, segment);
+      for (const segment of path46.relative(currentPath, params.directory).split(path46.sep).filter(Boolean)) {
+        const childPath = path46.join(currentPath, segment);
         let child;
         let created = false;
         try {
@@ -12469,7 +12768,7 @@ async function withNativeDirectory(params, operation, discard) {
           }
         }
         descriptors.push(child);
-        const stat = inspectFileIdentitySync(() => fs45.fstatSync(child, { bigint: true }));
+        const stat = inspectFileIdentitySync(() => fs47.fstatSync(child, { bigint: true }));
         if (!stat.isDirectory())
           throw new FsSafeError("not-file", "creation parent is not a directory");
         guards.push({ dir: childPath, realPath: childPath, stat });
@@ -12509,9 +12808,9 @@ function tryMkdirNativeDirectChild(root, relativePath, mode) {
   if (!isSafePathSegment(relativePath, { allowDotPrefix: true }) || relativePath.endsWith(".") || getFsSafeTestHooks()?.beforeRootFallbackMutation)
     return false;
   assertRootIdentityCurrentSync(root);
-  const target = path44.join(root.rootReal, relativePath);
+  const target = path46.join(root.rootReal, relativePath);
   try {
-    const entry = fs45.lstatSync(pathForWindowsFilesystem(target), { throwIfNoEntry: false });
+    const entry = fs47.lstatSync(pathForWindowsFilesystem(target), { throwIfNoEntry: false });
     if (entry && (!entry.isDirectory() || realpathSync.native(pathForWindowsFilesystem(target)) !== target))
       return false;
   } catch {
@@ -12530,7 +12829,7 @@ async function tryMkdirRootNative(params) {
   if (params.private && process.platform === "win32")
     return false;
   try {
-    if (!params.private && !params.policy && !params.assertBeforeMutation && !getFsSafeTestHooks()?.beforeRootFallbackMutation && params.originalPath === path44.basename(params.target) && path44.dirname(params.target) === params.root.rootReal && params.directory === params.target) {
+    if (!params.private && !params.policy && !params.assertBeforeMutation && !getFsSafeTestHooks()?.beforeRootFallbackMutation && params.originalPath === path46.basename(params.target) && path46.dirname(params.target) === params.root.rootReal && params.directory === params.target) {
       mkdirNativeRootChild(params);
       return true;
     }
@@ -12628,8 +12927,8 @@ function mkdirNativeRootChild(params, mode) {
       rootIdentity: params.root.rootIdentity
     }), false);
     verifyMkdirDirectory(binding, rootOwner.fd, params.root.rootReal);
-    const flags = (mode === undefined ? nodeDirectorySearchOnlyFlags()?.flags ?? fs45.constants.O_RDONLY : fs45.constants.O_RDONLY) | (fs45.constants.O_DIRECTORY ?? 0) | (fs45.constants.O_NOFOLLOW ?? 0);
-    const name = path44.basename(params.target);
+    const flags = (mode === undefined ? nodeDirectorySearchOnlyFlags()?.flags ?? fs47.constants.O_RDONLY : fs47.constants.O_RDONLY) | (fs47.constants.O_DIRECTORY ?? 0) | (fs47.constants.O_NOFOLLOW ?? 0);
+    const name = path46.basename(params.target);
     const child = binding.mkdirOpenChildBeneath ? binding.mkdirOpenChildBeneath(rootOwner.fd, name, mode ?? 511, flags) : {
       created: binding.mkdirChildBeneath(rootOwner.fd, name, mode ?? 511),
       fd: binding.openBeneath(rootOwner.fd, name, flags).fd
@@ -12658,7 +12957,7 @@ async function tryOpenCreateRootNative(params) {
   const binding = getNativeBinding("openBeneath", "mkdirChildBeneath", "removeStagedFile", "openCreateBeneath");
   if (!binding?.removeStagedFile || !binding.openCreateBeneath)
     return unavailable4();
-  const access = params.existingFlags & fs45.constants.O_RDWR ? 384 : 128;
+  const access = params.existingFlags & fs47.constants.O_RDWR ? 384 : 128;
   if (typeof params.mode !== "number")
     throw Object.assign(new TypeError("mode must be a number"), { code: "ERR_INVALID_ARG_TYPE" });
   if (!Number.isInteger(params.mode) || params.mode < 0 || params.mode > 4294967295) {
@@ -12682,7 +12981,7 @@ async function tryOpenCreateRootNative(params) {
       const close = captureNativeFdClose(binding);
       let fd;
       try {
-        fd = binding.openCreateBeneath(parent, path44.basename(params.target), params.flags, params.mode & 4095);
+        fd = binding.openCreateBeneath(parent, path46.basename(params.target), params.flags, params.mode & 4095);
       } catch (error) {
         if (hasNodeErrorCode(error, "EEXIST") && typeof error === "object" && error !== null)
           nativeCreateCollisions.add(error);
@@ -12698,7 +12997,7 @@ async function tryOpenCreateRootNative(params) {
       };
       const owner = __addDisposableResource2(env_6, { [Symbol.dispose]: closeRaw }, false);
       try {
-        const identity = inspectFileIdentitySync(() => fs45.fstatSync(fd, { bigint: true }));
+        const identity = inspectFileIdentitySync(() => fs47.fstatSync(fd, { bigint: true }));
         if (!identity.isFile() || identity.nlink !== 1n)
           throw new FsSafeError("path-mismatch", "created file changed");
         if (process.platform !== "win32" && (Number(identity.mode) & access) !== access) {
@@ -12708,17 +13007,17 @@ async function tryOpenCreateRootNative(params) {
         const handle = await fsAsync2.open(params.target, params.existingFlags);
         let validatedHandle = false;
         try {
-          inspectFileIdentitySync(() => fs45.fstatSync(handle.fd, { bigint: true }), identity);
+          inspectFileIdentitySync(() => fs47.fstatSync(handle.fd, { bigint: true }), identity);
           validatedHandle = true;
           assertCurrent();
           closeRaw();
-          const retainedParent = binding.openBeneath(parent, "", (nodeDirectorySearchOnlyFlags()?.flags ?? fs45.constants.O_RDONLY) | (fs45.constants.O_DIRECTORY ?? 0)).fd;
+          const retainedParent = binding.openBeneath(parent, "", (nodeDirectorySearchOnlyFlags()?.flags ?? fs47.constants.O_RDONLY) | (fs47.constants.O_DIRECTORY ?? 0)).fd;
           let held = true;
           return { handle, async cleanupCreated() {
             if (!held)
               return;
-            inspectFileIdentitySync(() => fs45.fstatSync(handle.fd, { bigint: true }), identity);
-            binding.removeStagedFile(retainedParent, path44.basename(params.target), handle.fd);
+            inspectFileIdentitySync(() => fs47.fstatSync(handle.fd, { bigint: true }), identity);
+            binding.removeStagedFile(retainedParent, path46.basename(params.target), handle.fd);
           }, releaseCreationParent() {
             if (!held)
               return;
@@ -12728,7 +13027,7 @@ async function tryOpenCreateRootNative(params) {
         } catch (error) {
           if (!rawOpen && validatedHandle) {
             try {
-              binding.removeStagedFile(parent, path44.basename(params.target), handle.fd);
+              binding.removeStagedFile(parent, path46.basename(params.target), handle.fd);
             } catch {}
           }
           await handle.close();
@@ -12737,7 +13036,7 @@ async function tryOpenCreateRootNative(params) {
       } catch (error) {
         if (rawOpen)
           try {
-            binding.removeStagedFile(parent, path44.basename(params.target), fd);
+            binding.removeStagedFile(parent, path46.basename(params.target), fd);
           } catch {}
         throw error;
       }
@@ -12765,8 +13064,8 @@ async function tryOpenCreateRootNative(params) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-write-admission.js
-import fsSync22 from "node:fs";
-import path49 from "node:path";
+import fsSync23 from "node:fs";
+import path51 from "node:path";
 init_directory_guard();
 init_errors();
 init_file_observation();
@@ -12774,8 +13073,9 @@ init_path();
 
 // node_modules/@openclaw/fs-safe/dist/path-policy.js
 init_file_observation();
-import fs46 from "node:fs";
+import fs48 from "node:fs";
 init_path();
+init_error_detail();
 init_windows_path_alias();
 var PATH_ALIAS_POLICIES2 = ROOT_PATH_ALIAS_POLICIES2;
 async function assertNoPathAliasEscape2(params) {
@@ -12806,7 +13106,7 @@ async function assertNoHardlinkedFinalPath2(params) {
   assertNoWindowsPathAlias(filePath);
   let stat;
   try {
-    stat = fs46.statSync(filePath);
+    stat = fs48.statSync(filePath);
   } catch (err) {
     if (isNotFoundPathError(err)) {
       return;
@@ -12824,16 +13124,18 @@ async function assertNoHardlinkedFinalPath2(params) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-write-admission.js
+init_root_boundary();
 init_root_errors();
 
 // node_modules/@openclaw/fs-safe/dist/root-write-mode.js
 init_errors();
 init_path();
-import fsSync17 from "node:fs";
-import fs47 from "node:fs/promises";
+import fsSync18 from "node:fs";
+import fs49 from "node:fs/promises";
 init_realpath();
 init_root_errors();
 init_strict_file_identity();
+init_root_boundary();
 async function inheritWriteTargetMode(params) {
   try {
     const admittedTarget = admitPathInsideRoot({
@@ -12844,16 +13146,16 @@ async function inheritWriteTargetMode(params) {
     if (!admittedTarget)
       throw outsideWorkspaceError();
     const targetPath = admittedTarget.path;
-    const existing = await inspectFileIdentity(() => fsSync17.lstatSync(targetPath, { bigint: true }));
+    const existing = await inspectFileIdentity(() => fsSync18.lstatSync(targetPath, { bigint: true }));
     if (existing.isSymbolicLink())
       throw new FsSafeError("path-alias", "path alias escape blocked");
     if (!existing.isFile())
       throw new FsSafeError("not-file", "not a file");
     if (existing.nlink > 1n)
       throw hardlinkedPathNotAllowedError();
-    const handle = await fs47.open(targetPath, resolveReadOpenFlags());
+    const handle = await fs49.open(targetPath, resolveReadOpenFlags());
     try {
-      await inspectFileIdentity(() => fsSync17.fstatSync(handle.fd, { bigint: true }), existing);
+      await inspectFileIdentity(() => fsSync18.fstatSync(handle.fd, { bigint: true }), existing);
     } finally {
       await handle.close().catch(() => {
         return;
@@ -12870,7 +13172,7 @@ async function inheritWriteTargetMode(params) {
         throw outsideWorkspaceError();
       const realPath = admittedRealPath.path;
       await inspectFileIdentity(async () => {
-        const current = fsSync17.statSync(realPath, { bigint: true });
+        const current = fsSync18.statSync(realPath, { bigint: true });
         if (!current.isFile())
           throw new FsSafeError("not-file", "not a file");
         if (current.nlink > 1n)
@@ -12901,35 +13203,37 @@ init_directory_guard();
 init_errors();
 init_native_config();
 init_path();
+import fsSync22 from "node:fs";
+import path50 from "node:path";
 init_realpath();
-import fsSync21 from "node:fs";
-import path48 from "node:path";
+init_root_boundary();
 
 // node_modules/@openclaw/fs-safe/dist/root-directory-creation.js
-import fsSync20 from "node:fs";
-import fs51 from "node:fs/promises";
-import path47 from "node:path";
+import fsSync21 from "node:fs";
+import fs53 from "node:fs/promises";
+import path49 from "node:path";
 init_directory_guard();
 init_errors();
 
 // node_modules/@openclaw/fs-safe/dist/guarded-mkdir.js
-import fsSync19 from "node:fs";
-import fs50 from "node:fs/promises";
-import path46 from "node:path";
+import fsSync20 from "node:fs";
+import fs52 from "node:fs/promises";
+import path48 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/create.js
+init_exclusive_create();
 import { randomUUID as randomUUID6 } from "node:crypto";
-import fs49 from "node:fs";
+import fs51 from "node:fs";
 import fsAsync3 from "node:fs/promises";
-import path45 from "node:path";
+import path47 from "node:path";
 init_directory_guard();
 init_errors();
 
 // node_modules/@openclaw/fs-safe/dist/private-producer-handoff.js
 init_errors();
 init_file_identity();
-import fsSync18 from "node:fs";
-import fs48 from "node:fs/promises";
+import fsSync19 from "node:fs";
+import fs50 from "node:fs/promises";
 init_root_errors();
 init_strict_file_identity();
 function pathMismatch(message) {
@@ -12975,7 +13279,7 @@ function removeSiblingIfOwned(params) {
   params.assertTargetParent();
   let current;
   try {
-    current = fsSync18.lstatSync(params.targetPath, { bigint: true });
+    current = fsSync19.lstatSync(params.targetPath, { bigint: true });
   } catch (error) {
     if (error?.code === "ENOENT") {
       params.state.siblingOwned = false;
@@ -12986,7 +13290,7 @@ function removeSiblingIfOwned(params) {
   if (current.isSymbolicLink() || !current.isFile() || current.nlink !== 1n && current.nlink !== 2n || !sameFileIdentityForCleanup(current, params.identity)) {
     throw pathMismatch("isolated producer sibling changed before cleanup");
   }
-  fsSync18.unlinkSync(params.targetPath);
+  fsSync19.unlinkSync(params.targetPath);
   params.state.siblingOwned = false;
   params.assertTargetParent();
 }
@@ -13014,16 +13318,16 @@ async function throwAfterClosing(primary, handles) {
   throw combinedFailure(primary, settlement);
 }
 function inspectSourceDescriptor(handle, identity, links = 1n) {
-  return inspectLinkedFile(() => fsSync18.fstatSync(handle.fd, { bigint: true }), identity, links, "isolated producer descriptor");
+  return inspectLinkedFile(() => fsSync19.fstatSync(handle.fd, { bigint: true }), identity, links, "isolated producer descriptor");
 }
 function historicalOpenFlags(readWrite) {
-  const access = readWrite ? fsSync18.constants.O_RDWR : fsSync18.constants.O_RDONLY;
+  const access = readWrite ? fsSync19.constants.O_RDWR : fsSync19.constants.O_RDONLY;
   return access | resolveReadOpenFlags();
 }
 async function openHistoricalSource(sourcePath, identity, readWrite, links) {
   let handle;
   try {
-    handle = await fs48.open(sourcePath, historicalOpenFlags(readWrite));
+    handle = await fs50.open(sourcePath, historicalOpenFlags(readWrite));
     inspectSourceDescriptor(handle, identity, links);
     return handle;
   } catch (error) {
@@ -13038,7 +13342,7 @@ async function openProducerSource(params, identity, links = 1n) {
   }
   let provisional;
   try {
-    provisional = await fs48.open(params.sourcePath, fsSync18.constants.O_WRONLY);
+    provisional = await fs50.open(params.sourcePath, fsSync19.constants.O_WRONLY);
   } catch (error) {
     if (!hasCode(error, ["EACCES", "EPERM", "EBUSY"]))
       throw error;
@@ -13054,9 +13358,9 @@ async function openProducerSource(params, identity, links = 1n) {
   }
   let fallback;
   try {
-    fallback = await fs48.open(params.sourcePath, historicalOpenFlags(params.readWrite));
+    fallback = await fs50.open(params.sourcePath, historicalOpenFlags(params.readWrite));
     inspectSourceDescriptor(fallback, identity, links);
-    inspectLinkedFile(() => fsSync18.lstatSync(params.sourcePath, { bigint: true }), identity, links, "isolated producer path");
+    inspectLinkedFile(() => fsSync19.lstatSync(params.sourcePath, { bigint: true }), identity, links, "isolated producer path");
     assertParents(params);
   } catch (error) {
     return await throwAfterClosing(error, [fallback, provisional]);
@@ -13084,17 +13388,17 @@ class FileHandoff {
   }
   inspect(owner, links) {
     assertParents(this.paths);
-    const opened = inspectLinkedFile(() => fsSync18.fstatSync(owner.fd, { bigint: true }), this.identity, links, this.createdLabels ? "created file descriptor" : "isolated producer descriptor");
+    const opened = inspectLinkedFile(() => fsSync19.fstatSync(owner.fd, { bigint: true }), this.identity, links, this.createdLabels ? "created file descriptor" : "isolated producer descriptor");
     if (this.cleanup !== "removed") {
-      inspectLinkedFile(() => fsSync18.lstatSync(this.paths.sourcePath, { bigint: true }), this.identity, links, this.createdLabels ? "created file stage" : "isolated producer path");
+      inspectLinkedFile(() => fsSync19.lstatSync(this.paths.sourcePath, { bigint: true }), this.identity, links, this.createdLabels ? "created file stage" : "isolated producer path");
     }
-    const named = this.publication === "published" ? inspectLinkedFile(() => fsSync18.lstatSync(this.paths.targetPath, { bigint: true }), this.identity, links, this.createdLabels ? "created file destination" : "isolated producer sibling") : undefined;
+    const named = this.publication === "published" ? inspectLinkedFile(() => fsSync19.lstatSync(this.paths.targetPath, { bigint: true }), this.identity, links, this.createdLabels ? "created file destination" : "isolated producer sibling") : undefined;
     return { opened, named };
   }
   publish() {
     this.publication = "indeterminate";
     try {
-      fsSync18.linkSync(this.paths.sourcePath, this.paths.targetPath);
+      fsSync19.linkSync(this.paths.sourcePath, this.paths.targetPath);
     } catch (error) {
       const normalized = normalizeLinkError(error);
       if (normalized instanceof FsSafeError && (normalized.code === "already-exists" || normalized.code === "helper-unavailable")) {
@@ -13106,7 +13410,7 @@ class FileHandoff {
   }
   retireSource() {
     this.cleanup = "failed";
-    fsSync18.unlinkSync(this.paths.sourcePath);
+    fsSync19.unlinkSync(this.paths.sourcePath);
     this.cleanup = "removed";
   }
   failure(failures, aggregateMessage) {
@@ -13128,7 +13432,7 @@ async function handoffFile(params) {
   const created = "source" in params ? params : undefined;
   const identity = created?.identity ?? inspectFileIdentitySync(() => {
     assertParents(params);
-    const stat = fsSync18.lstatSync(params.sourcePath, { bigint: true });
+    const stat = fsSync19.lstatSync(params.sourcePath, { bigint: true });
     assertInitialSource(stat);
     return stat;
   });
@@ -13178,7 +13482,7 @@ async function handoffFile(params) {
     }
     state.inspect(handle, 2n);
     if (process.platform === "win32") {
-      const sibling = created ? await fs48.open(params.targetPath, historicalOpenFlags(true)) : await openProducerSource({
+      const sibling = created ? await fs50.open(params.targetPath, historicalOpenFlags(true)) : await openProducerSource({
         ...params,
         sourcePath: params.targetPath,
         readWrite: "readWrite" in params && params.readWrite
@@ -13204,7 +13508,7 @@ async function handoffFile(params) {
     const originalMode = identity.mode & 511n;
     if (!created && process.platform === "win32" && (originalMode & 128n) === 0n && ((opened.mode & 511n) !== originalMode || (named.mode & 511n) !== originalMode)) {
       assertParents(params);
-      fsSync18.fchmodSync(handle.fd, Number(originalMode));
+      fsSync19.fchmodSync(handle.fd, Number(originalMode));
       const restored = state.inspect(handle, 1n);
       if ((restored.opened.mode & 511n) !== originalMode || (restored.named.mode & 511n) !== originalMode) {
         throw pathMismatch("isolated producer read-only mode could not be restored");
@@ -13261,7 +13565,7 @@ async function createFileHandle(targetPath, options = {}, admission = {}) {
     } catch (error) {
       throw creationCollision(error);
     }
-    const handle = await fsAsync3.open(selected.target, fs49.constants.O_RDWR | fs49.constants.O_CREAT | fs49.constants.O_EXCL | resolveReadOpenFlags(), permissions.mode ?? 438).catch((error) => {
+    const handle = await fsAsync3.open(selected.target, fs51.constants.O_RDWR | fs51.constants.O_CREAT | fs51.constants.O_EXCL | resolveReadOpenFlags(), permissions.mode ?? 438).catch((error) => {
       throw creationCollision(error);
     });
     try {
@@ -13354,7 +13658,7 @@ async function createPrivateWindowsFileHandle(selected, options) {
     throw new FsSafeError("already-exists", "creation target already exists");
   const parentIdentity = await inspectCreationDirectory(selected.parent.dir, false);
   selected.assertParent();
-  const stageDirectory = path45.join(selected.parent.dir, `.fs-safe-create-${randomUUID6()}`);
+  const stageDirectory = path47.join(selected.parent.dir, `.fs-safe-create-${randomUUID6()}`);
   let stage;
   try {
     stage = await createDirectoryWithReceipt(stageDirectory, { private: true, assertBeforeMutation: assertion }, {
@@ -13364,7 +13668,7 @@ async function createPrivateWindowsFileHandle(selected, options) {
     rethrowPrivateStageCreationFailure(error, selected.target, stageDirectory);
   }
   const stageIdentity = stage.windowsIdentity;
-  const stagePath = path45.join(stageDirectory, "file");
+  const stagePath = path47.join(stageDirectory, "file");
   const assertStage = () => {
     selected.assertParent();
     assertDirectoryIdentitySync(stageDirectory, stage.stat);
@@ -13379,7 +13683,7 @@ async function createPrivateWindowsFileHandle(selected, options) {
     assertSynchronousCallbackResult(assertion?.(), "assertBeforeMutation");
     assertStage();
     assertExclusiveCreateLeaf(stagePath);
-    file = await fsAsync3.open(stagePath, fs49.constants.O_RDWR | fs49.constants.O_CREAT | fs49.constants.O_EXCL | resolveReadOpenFlags(), 384);
+    file = await fsAsync3.open(stagePath, fs51.constants.O_RDWR | fs51.constants.O_CREAT | fs51.constants.O_EXCL | resolveReadOpenFlags(), 384);
     assertStage();
     identity = assertCreationFile(file.fd, stagePath);
     assertSynchronousCallbackResult(assertion?.(), "assertBeforeMutation");
@@ -13451,15 +13755,14 @@ async function createPrivateWindowsFileHandle(selected, options) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/guarded-mkdir.js
+init_atomic_io();
 init_directory_guard();
 init_errors();
 init_path();
 init_root_errors();
 init_windows_path_alias();
 init_realpath();
-function sameDirectoryFacts(left, right) {
-  return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode && left.nlink === right.nlink;
-}
+init_root_boundary();
 function isDirectoryCollision(error) {
   return hasNodeErrorCode(error, "EEXIST") || error instanceof FsSafeError && error.code === "already-exists";
 }
@@ -13481,7 +13784,7 @@ function createdDirectoryEvidence(admission, parent, childPath) {
     if (realPath !== childPath)
       return;
     const childAfter = inspectDirectoryIdentitySync(childPath, childBefore);
-    if (!sameDirectoryFacts(childBefore, childAfter))
+    if (!sameMutationIdentity(childBefore, childAfter))
       return;
     const child = checkedMutationDirectory(childPath, realPath, childAfter);
     const receipt = Object.freeze({
@@ -13551,13 +13854,13 @@ async function mkdirPathComponentsWithGuards(params) {
   }
   let current = rootCanonical;
   let currentGuard = rootGuard;
-  const parts = admittedTarget.relativePath.split(path46.sep).filter(Boolean);
+  const parts = admittedTarget.relativePath.split(path48.sep).filter(Boolean);
   let partRoute;
-  let retainedTargetPath = params.retainedTargetPath && sameAbsolutePath(path46.dirname(params.retainedTargetPath), target) ? params.retainedTargetPath : undefined;
-  let retainedParentPath = retainedTargetPath ? path46.dirname(retainedTargetPath) : undefined;
+  let retainedTargetPath = params.retainedTargetPath && sameAbsolutePath(path48.dirname(params.retainedTargetPath), target) ? params.retainedTargetPath : undefined;
+  let retainedParentPath = retainedTargetPath ? path48.dirname(retainedTargetPath) : undefined;
   for (let index = 0;index < parts.length; index += 1) {
     const part = parts[index];
-    const next = path46.join(current, part);
+    const next = path48.join(current, part);
     const parentGuard = currentGuard;
     assertNoWindowsPathAlias(parentGuard.realPath, "filesystem", "canonical parent directory uses a Windows filesystem namespace alias");
     let created = false;
@@ -13574,7 +13877,7 @@ async function mkdirPathComponentsWithGuards(params) {
     if (params.beforeCreateComponent) {
       let missing = false;
       try {
-        fsSync19.lstatSync(next);
+        fsSync20.lstatSync(next);
       } catch (error) {
         if (!isNotFoundPathError(error))
           throw error;
@@ -13616,9 +13919,9 @@ async function mkdirPathComponentsWithGuards(params) {
           });
         } else {
           if (params.synchronousMkdir)
-            fsSync19.mkdirSync(next, { mode: params.mode });
+            fsSync20.mkdirSync(next, { mode: params.mode });
           else
-            await fs50.mkdir(next, { mode: params.mode });
+            await fs52.mkdir(next, { mode: params.mode });
         }
         created = true;
       } catch (error) {
@@ -13643,7 +13946,7 @@ async function mkdirPathComponentsWithGuards(params) {
       await params.beforeUseComponent(next, prospectiveParent, retainedTargetPath);
       assertDirectoryGuard(parentGuard, "native");
     }
-    const stat = createdAuthorization ? undefined : fsSync19.lstatSync(next);
+    const stat = createdAuthorization ? undefined : fsSync20.lstatSync(next);
     if (stat && (params.rejectSymlinks && stat.isSymbolicLink() || !stat.isSymbolicLink() && !stat.isDirectory())) {
       throw directoryComponentNotDirectoryError();
     }
@@ -13658,7 +13961,7 @@ async function mkdirPathComponentsWithGuards(params) {
     }
     const admittedNextPath = admittedNextReal.path;
     if (stat?.isSymbolicLink()) {
-      const targetStat = fsSync19.statSync(admittedNextPath);
+      const targetStat = fsSync20.statSync(admittedNextPath);
       if (!targetStat.isDirectory()) {
         throw directoryComponentNotDirectoryError();
       }
@@ -13680,7 +13983,7 @@ async function mkdirPathComponentsWithGuards(params) {
       assertDirectoryGuard(parentGuard, "native");
     }
     if (created && params.finalizeCreatedMode && params.mode !== undefined) {
-      await runAsync(applyDirectoryMode(AtomicIo.async(fs50), {
+      await runAsync(applyDirectoryMode(AtomicIo.async(fs52), {
         dirPath: currentGuard.dir,
         mode: params.mode,
         expectedIdentity: currentGuard.stat
@@ -13695,6 +13998,7 @@ async function mkdirPathComponentsWithGuards(params) {
 
 // node_modules/@openclaw/fs-safe/dist/root-directory-creation.js
 init_path();
+init_root_boundary();
 init_test_hooks();
 function mutationWalkOptions(mutationAdmission, operationTarget, assertBeforeMutation, rootPath, targetPath) {
   const session = canReuseParentWithMutationAssertion(assertBeforeMutation, rootPath, targetPath) ? mutationAdmission.beginSharedParentWalk?.() : undefined;
@@ -13740,9 +14044,9 @@ async function tryMkdirAtExactParent(root, targetPath, mutationAdmission) {
   if (!session)
     return false;
   try {
-    if (path47.resolve(session.retainedTargetPath) !== path47.resolve(targetPath))
+    if (path49.resolve(session.retainedTargetPath) !== path49.resolve(targetPath))
       return false;
-    const parentPath = path47.dirname(targetPath);
+    const parentPath = path49.dirname(targetPath);
     let parentGuard;
     try {
       parentGuard = await createAsyncDirectoryGuard(parentPath, { bigint: true });
@@ -13750,7 +14054,7 @@ async function tryMkdirAtExactParent(root, targetPath, mutationAdmission) {
       return false;
     }
     try {
-      fsSync20.lstatSync(targetPath, { bigint: true });
+      fsSync21.lstatSync(targetPath, { bigint: true });
       return false;
     } catch (error) {
       if (!hasNodeErrorCode(error, "ENOENT"))
@@ -13770,7 +14074,7 @@ async function tryMkdirAtExactParent(root, targetPath, mutationAdmission) {
     }));
     await assertAsyncDirectoryGuard(parentGuard);
     try {
-      fsSync20.lstatSync(targetPath, { bigint: true });
+      fsSync21.lstatSync(targetPath, { bigint: true });
       return false;
     } catch (error) {
       if (!hasNodeErrorCode(error, "ENOENT"))
@@ -13785,7 +14089,7 @@ async function tryMkdirAtExactParent(root, targetPath, mutationAdmission) {
     if (!createAdmission)
       return false;
     try {
-      await fs51.mkdir(targetPath);
+      await fs53.mkdir(targetPath);
     } catch (error) {
       if (hasNodeErrorCode(error, "EEXIST"))
         return false;
@@ -13832,16 +14136,16 @@ async function tryMkdirAtExactParent(root, targetPath, mutationAdmission) {
   }
 }
 async function prepareRootWriteTarget(root, targetPath, assertBeforeMutation, mutationAdmission, privateMode = false) {
-  const basename = path47.basename(targetPath);
+  const basename = path49.basename(targetPath);
   const baseParams = {
     rootReal: root.rootReal,
     rootIdentity: root.rootIdentity,
-    targetPath: path47.dirname(targetPath),
+    targetPath: path49.dirname(targetPath),
     assertBeforeMutation,
     private: privateMode,
     mode: privateMode ? 448 : undefined
   };
-  const mutationWalk = mutationAdmission ? mutationWalkOptions(mutationAdmission, (prospectiveParent) => path47.join(prospectiveParent, basename), assertBeforeMutation, root.rootReal, targetPath) : undefined;
+  const mutationWalk = mutationAdmission ? mutationWalkOptions(mutationAdmission, (prospectiveParent) => path49.join(prospectiveParent, basename), assertBeforeMutation, root.rootReal, targetPath) : undefined;
   let parentPath;
   try {
     parentPath = await mkdirPathComponentsWithGuards(mutationWalk ? {
@@ -13851,7 +14155,7 @@ async function prepareRootWriteTarget(root, targetPath, assertBeforeMutation, mu
   } finally {
     mutationWalk?.dispose();
   }
-  return path47.join(parentPath, basename);
+  return path49.join(parentPath, basename);
 }
 async function mkdirPathFallback(root, resolved, assertBeforeMutation, rejectSymlinks = false, mutationAdmission, privateMode = false) {
   const baseParams = {
@@ -13891,14 +14195,14 @@ function writeSelectionChanged(cause) {
   return new FsSafeError("path-mismatch", "write target changed during operation", errorCauseOptions(cause));
 }
 function ordinarySharedWriteRoute(root, relativePath, operationTargetPath) {
-  if (process.versions.bun || relativePath === "" || relativePath.startsWith("~") || relativePath.includes("\x00") || path48.isAbsolute(relativePath))
+  if (process.versions.bun || relativePath === "" || relativePath.startsWith("~") || relativePath.includes("\x00") || path50.isAbsolute(relativePath))
     return false;
   if (process.platform === "win32") {
     if (!ordinaryWindowsSegments(relativePath))
       return false;
   } else if (relativePath.includes("\\") || relativePath.split("/").some((segment) => segment === "" || segment === "." || segment === ".."))
     return false;
-  const routed = path48.resolve(root.rootReal, relativePath);
+  const routed = path50.resolve(root.rootReal, relativePath);
   const admitted = admitPathInsideRoot({
     rootPath: root.rootReal,
     candidatePath: routed,
@@ -13914,7 +14218,7 @@ function deoptPreparationFailure(error) {
 function capturePreparedTargetObservation(targetPath) {
   let stat;
   try {
-    stat = inspectFileIdentitySync(() => fsSync21.lstatSync(targetPath, { bigint: true }));
+    stat = inspectFileIdentitySync(() => fsSync22.lstatSync(targetPath, { bigint: true }));
   } catch (error) {
     if (hasNodeErrorCode(error, "ENOENT"))
       return Object.freeze({ exists: false });
@@ -13932,13 +14236,10 @@ function capturePreparedTargetObservation(targetPath) {
     return;
   return Object.freeze({ exists: true, stat });
 }
-function samePreparedTargetFacts(left, right) {
-  return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode && left.nlink === right.nlink;
-}
 function assertPreparedTargetCurrent(prepared) {
   if (!prepared.target.exists) {
     try {
-      fsSync21.lstatSync(prepared.selectedTargetPath, { bigint: true });
+      fsSync22.lstatSync(prepared.selectedTargetPath, { bigint: true });
     } catch (error) {
       if (hasNodeErrorCode(error, "ENOENT"))
         return;
@@ -13947,8 +14248,8 @@ function assertPreparedTargetCurrent(prepared) {
     throw writeSelectionChanged();
   }
   try {
-    const current = inspectFileIdentitySync(() => fsSync21.lstatSync(prepared.selectedTargetPath, { bigint: true }), prepared.target.stat);
-    if (current.isSymbolicLink() || !samePreparedTargetFacts(prepared.target.stat, current)) {
+    const current = inspectFileIdentitySync(() => fsSync22.lstatSync(prepared.selectedTargetPath, { bigint: true }), prepared.target.stat);
+    if (current.isSymbolicLink() || !sameMutationIdentity(prepared.target.stat, current)) {
       throw writeSelectionChanged();
     }
   } catch (error) {
@@ -13980,7 +14281,7 @@ function assertPreparedRootWriteParentCurrent(prepared, verifyTarget = false) {
 async function prepareCompleteRootWriteParent(root, guarded, relativePath) {
   if (!guarded.mutationAdmission || !guarded.selectedTargetAdmission || typeof root.rootIdentity.dev !== "bigint" || typeof root.rootIdentity.ino !== "bigint" || !ordinarySharedWriteRoute(root, relativePath, guarded.targetPath) || !sameNormalizedPathSpelling(guarded.resolvedPath.resolved, guarded.targetPath))
     return;
-  const parentPath = path48.dirname(guarded.targetPath);
+  const parentPath = path50.dirname(guarded.targetPath);
   const admittedParent = admitPathInsideRoot({
     rootPath: root.rootReal,
     candidatePath: parentPath,
@@ -14023,7 +14324,7 @@ async function prepareSharedRootWriteTarget(root, params) {
 
 // node_modules/@openclaw/fs-safe/dist/root-write-admission.js
 function createRootWriteSelectionForFd(selection, fd) {
-  const stat = inspectFileIdentitySync(() => fsSync22.fstatSync(fd, { bigint: true }));
+  const stat = inspectFileIdentitySync(() => fsSync23.fstatSync(fd, { bigint: true }));
   return Object.freeze({
     ...selection,
     identity: Object.freeze({ dev: stat.dev, ino: stat.ino })
@@ -14032,7 +14333,7 @@ function createRootWriteSelectionForFd(selection, fd) {
 function inspectRegularSelectionPath(pathname, expected, follow) {
   let observed;
   try {
-    observed = inspectFileIdentitySync(() => follow ? fsSync22.statSync(pathname, { bigint: true }) : fsSync22.lstatSync(pathname, { bigint: true }), expected);
+    observed = inspectFileIdentitySync(() => follow ? fsSync23.statSync(pathname, { bigint: true }) : fsSync23.lstatSync(pathname, { bigint: true }), expected);
   } catch (error) {
     if (error instanceof FsSafeError && error.code === "path-mismatch")
       throw error;
@@ -14065,7 +14366,7 @@ function inspectSelectionBindingSync(root, selection, fd) {
   }
   if (fd !== undefined) {
     try {
-      inspectFileIdentitySync(() => fsSync22.fstatSync(fd, { bigint: true }), selection.identity);
+      inspectFileIdentitySync(() => fsSync23.fstatSync(fd, { bigint: true }), selection.identity);
     } catch (error) {
       if (error instanceof FsSafeError && error.code === "path-mismatch")
         throw error;
@@ -14112,11 +14413,11 @@ async function authorizeRootWritePathSelection(selection, afterAwait) {
 }
 async function prepareRootWritePathSelection(params) {
   const { preparedParent, ...selectionParams } = params;
-  if (preparedParent && (!sameNormalizedPathSpelling(preparedParent.operationTargetPath, params.operationTargetPath) || !sameNormalizedPathSpelling(preparedParent.parentGuard.dir, path49.dirname(params.operationTargetPath))))
+  if (preparedParent && (!sameNormalizedPathSpelling(preparedParent.operationTargetPath, params.operationTargetPath) || !sameNormalizedPathSpelling(preparedParent.parentGuard.dir, path51.dirname(params.operationTargetPath))))
     throw writeSelectionChanged();
   const selection = Object.freeze({
     ...selectionParams,
-    parentGuard: preparedParent?.parentGuard ?? await createAsyncDirectoryGuard(path49.dirname(params.selectedPath), { bigint: true })
+    parentGuard: preparedParent?.parentGuard ?? await createAsyncDirectoryGuard(path51.dirname(params.selectedPath), { bigint: true })
   });
   await authorizeRootWritePathSelection(selection, preparedParent ? (selectedAdmissionPending) => assertPreparedRootWriteParentCurrent(preparedParent, !selectedAdmissionPending) : undefined);
   if (preparedParent) {
@@ -14188,13 +14489,13 @@ async function resolveGuardedWriteTargetInRoot(root, params) {
   const resolvedPath = await resolveCurrent();
   if (!policy)
     return { resolvedPath, targetPath: resolvedPath.resolved };
-  const relativeParent = path49.relative(resolvedPath.rootReal, path49.dirname(resolvedPath.resolved));
+  const relativeParent = path51.relative(resolvedPath.rootReal, path51.dirname(resolvedPath.resolved));
   const prepared = await preparePinnedWriteMutationAdmission({
     rootReal: resolvedPath.rootReal,
     rootIdentity: root.rootIdentity,
     resolvedTargetPath: resolvedPath.resolved,
     originalPath: params.relativePath,
-    defaultRelativeParentPath: relativeParent ? relativeParent.split(path49.sep).join(path49.posix.sep) : "",
+    defaultRelativeParentPath: relativeParent ? relativeParent.split(path51.sep).join(path51.posix.sep) : "",
     policy,
     resolveCurrent
   });
@@ -14214,7 +14515,7 @@ async function resolveGuardedWriteTargetInRoot(root, params) {
       });
     }
   });
-  const targetPath = path49.join(resolvedPath.rootReal, ...prepared.relativeParentPath.split("/").filter(Boolean), path49.basename(resolvedPath.resolved));
+  const targetPath = path51.join(resolvedPath.rootReal, ...prepared.relativeParentPath.split("/").filter(Boolean), path51.basename(resolvedPath.resolved));
   return {
     resolvedPath,
     targetPath,
@@ -14230,17 +14531,17 @@ async function resolvePinnedWriteTargetInRoot(root, relativePath, requestedMode,
     mutationSymlinks: policy.mutationSymlinks
   }) : undefined;
   const { rootReal, rootWithSep, resolved } = resolveCurrent ? await resolveCurrent() : await resolveGuardedWritePathInRoot(root, { relativePath });
-  const relativeResolved = path49.relative(rootReal, resolved);
-  if (path49.isAbsolute(relativeResolved))
+  const relativeResolved = path51.relative(rootReal, resolved);
+  if (path51.isAbsolute(relativeResolved))
     throw outsideWorkspaceError();
-  const relativePosix = relativeResolved ? relativeResolved.split(path49.sep).join(path49.posix.sep) : "";
-  const basename = path49.posix.basename(relativePosix);
+  const relativePosix = relativeResolved ? relativeResolved.split(path51.sep).join(path51.posix.sep) : "";
+  const basename = path51.posix.basename(relativePosix);
   if (!basename || basename === "." || basename === "/") {
     throw new FsSafeError("invalid-path", "invalid target path");
   }
   if (!overwrite) {
     try {
-      const existing = fsSync22.statSync(resolved, { throwIfNoEntry: false });
+      const existing = fsSync23.statSync(resolved, { throwIfNoEntry: false });
       if (existing) {
         if (!existing.isFile() && !existing.isDirectory())
           throw new FsSafeError("not-file", "not a file");
@@ -14262,7 +14563,7 @@ async function resolvePinnedWriteTargetInRoot(root, relativePath, requestedMode,
     rootIdentity: root.rootIdentity,
     requestedMode
   }) : requestedMode ?? 384;
-  let relativeParentPath = path49.posix.dirname(relativePosix) === "." ? "" : path49.posix.dirname(relativePosix);
+  let relativeParentPath = path51.posix.dirname(relativePosix) === "." ? "" : path51.posix.dirname(relativePosix);
   let mutationAdmission;
   if (policy) {
     ({ relativeParentPath, mutationAdmission } = await preparePinnedWriteMutationAdmission({
@@ -14299,16 +14600,16 @@ function createCopyPublicationObserver(path, notify) {
     }
   };
 }
-var onCopyPublication = Symbol("onCopyPublication");
-var onCopySourceAdmission = Symbol("onCopySourceAdmission");
+var onCopyPublication = /* @__PURE__ */ Symbol("onCopyPublication");
+var onCopySourceAdmission = /* @__PURE__ */ Symbol("onCopySourceAdmission");
 
 // node_modules/@openclaw/fs-safe/dist/root-copy.js
 init_root_errors();
 
 // node_modules/@openclaw/fs-safe/dist/file-sync.js
-import fs52 from "node:fs";
+import fs54 from "node:fs";
 function syncFile(handle) {
-  return typeof handle === "number" ? new Promise((resolve, reject) => fs52.fsync(handle, (error) => error ? reject(error) : resolve())) : handle.sync();
+  return typeof handle === "number" ? new Promise((resolve, reject) => fs54.fsync(handle, (error) => error ? reject(error) : resolve())) : handle.sync();
 }
 async function syncFileBestEffort(handle) {
   try {
@@ -14318,7 +14619,7 @@ async function syncFileBestEffort(handle) {
       throw error;
   }
 }
-function syncFileBestEffortSync(fd, fsModule = fs52) {
+function syncFileBestEffortSync(fd, fsModule = fs54) {
   try {
     fsModule.fsyncSync(fd);
   } catch (error) {
@@ -14328,21 +14629,22 @@ function syncFileBestEffortSync(fd, fsModule = fs52) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/pinned-write.js
-import fsSync30 from "node:fs";
-import fs61 from "node:fs/promises";
-import path57 from "node:path";
+init_exclusive_create();
+import fsSync31 from "node:fs";
+import fs63 from "node:fs/promises";
+import path59 from "node:path";
 init_directory_guard();
 init_errors();
 init_file_identity();
 
 // node_modules/@openclaw/fs-safe/dist/native-pinned-write.js
-import fsSync24 from "node:fs";
-import path52 from "node:path";
+import fsSync25 from "node:fs";
+import path54 from "node:path";
 
 // node_modules/@openclaw/fs-safe/dist/native-pinned-write-windows.js
 import { randomUUID as randomUUID7 } from "node:crypto";
-import fsSync23 from "node:fs";
-import path50 from "node:path";
+import fsSync24 from "node:fs";
+import path52 from "node:path";
 init_directory_guard();
 init_errors();
 init_native();
@@ -14436,7 +14738,7 @@ function closeWriteFd(closeFd, fd) {
   }
 }
 function readParentIdentity(parentFd, guard) {
-  const stat = inspectFileIdentitySync(() => fsSync23.fstatSync(parentFd, { bigint: true }));
+  const stat = inspectFileIdentitySync(() => fsSync24.fstatSync(parentFd, { bigint: true }));
   if (!stat.isDirectory() || !exactIdentityMatches2(guard.stat, stat)) {
     throw new FsSafeError("path-mismatch", "native write parent identity changed");
   }
@@ -14487,10 +14789,10 @@ async function runPinnedWriteWindows(binding, params, root, parentFd, parentGuar
   try {
     tempName = `.fs-safe-${randomUUID7()}.tmp`;
     params.assertBeforeMutation?.();
-    const copied = params.input.kind === "file" && !params.private ? await createNativeCopyFile(binding, params.input, parentFd, tempName, params.maxBytes, path50.join(parentPath, tempName)) : undefined;
+    const copied = params.input.kind === "file" && !params.private ? await createNativeCopyFile(binding, params.input, parentFd, tempName, params.maxBytes, path52.join(parentPath, tempName)) : undefined;
     if (params.private) {
-      const parentIdentity = fsSync23.fstatSync(parentFd, { bigint: true });
-      privateHandle = await createFileHandle(path50.join(parentPath, tempName), {
+      const parentIdentity = fsSync24.fstatSync(parentFd, { bigint: true });
+      privateHandle = await createFileHandle(path52.join(parentPath, tempName), {
         private: true,
         mode: 384,
         assertBeforeMutation: params.assertBeforeMutation
@@ -14506,25 +14808,25 @@ async function runPinnedWriteWindows(binding, params, root, parentFd, parentGuar
       tempFd = copied.fd;
     } else {
       try {
-        tempFd = binding.openBeneath(parentFd, tempName, nativeOpenFlags(fsSync23.constants.O_WRONLY | fsSync23.constants.O_CREAT | fsSync23.constants.O_EXCL)).fd;
+        tempFd = binding.openBeneath(parentFd, tempName, nativeOpenFlags(fsSync24.constants.O_WRONLY | fsSync24.constants.O_CREAT | fsSync24.constants.O_EXCL)).fd;
       } catch (error) {
-        annotateReadOnlyOpenError(error, path50.join(parentPath, tempName));
+        annotateReadOnlyOpenError(error, path52.join(parentPath, tempName));
         throw error;
       }
     }
-    const verificationIdentity = inspectFileIdentitySync(() => fsSync23.fstatSync(tempFd, { bigint: true }));
+    const verificationIdentity = inspectFileIdentitySync(() => fsSync24.fstatSync(tempFd, { bigint: true }));
     tempIdentity = verificationIdentity;
     if (params.input.kind === "file")
       assertNativeCopyCompleted(params.input, copied);
     if ((verificationIdentity.mode & 128n) === 0n)
-      fsSync23.fchmodSync(tempFd, 384);
+      fsSync24.fchmodSync(tempFd, 384);
     if (!copied)
       await writePinnedInput(tempFd, params.input, params.maxBytes, params.assertBeforeMutation);
     if (params.input.kind === "file")
       restoreCopyMetadata(tempFd, params.input.metadata);
     if (params.sync !== false) {
       if (params.strictFileSync)
-        fsSync23.fsyncSync(tempFd);
+        fsSync24.fsyncSync(tempFd);
       else
         syncFileBestEffortSync(tempFd);
     }
@@ -14536,20 +14838,20 @@ async function runPinnedWriteWindows(binding, params, root, parentFd, parentGuar
         path: parentGuard.dir,
         realPath: parentGuard.realPath,
         identity: Object.freeze({ dev: parentIdentity.dev, ino: parentIdentity.ino })
-      }), tempName, fsSync23.fstatSync(tempFd, { bigint: true }));
+      }), tempName, fsSync24.fstatSync(tempFd, { bigint: true }));
     }
     phase = "publish";
-    assertFinalSymlinkRejected(path50.join(parentPath, params.basename), params.rejectFinalSymlink);
+    assertFinalSymlinkRejected(path52.join(parentPath, params.basename), params.rejectFinalSymlink);
     params.assertBeforeMutation?.();
     if (params.assertBeforeMutation) {
       assertNamedParentCurrent(binding, parentGuard, readParentIdentity(parentFd, parentGuard));
-      publicationProbeFd = binding.openBeneath(parentFd, tempName, nativeOpenFlags(fsSync23.constants.O_RDONLY)).fd;
-      const named = inspectFileIdentitySync(() => fsSync23.fstatSync(publicationProbeFd, { bigint: true }), verificationIdentity);
-      const retained = inspectFileIdentitySync(() => fsSync23.fstatSync(tempFd, { bigint: true }), verificationIdentity);
+      publicationProbeFd = binding.openBeneath(parentFd, tempName, nativeOpenFlags(fsSync24.constants.O_RDONLY)).fd;
+      const named = inspectFileIdentitySync(() => fsSync24.fstatSync(publicationProbeFd, { bigint: true }), verificationIdentity);
+      const retained = inspectFileIdentitySync(() => fsSync24.fstatSync(tempFd, { bigint: true }), verificationIdentity);
       if (!named.isFile() || !retained.isFile() || named.nlink !== 1n || retained.nlink !== 1n) {
         throw new FsSafeError("path-mismatch", "native write stage changed before publication");
       }
-      assertFinalSymlinkRejected(path50.join(parentPath, params.basename), params.rejectFinalSymlink);
+      assertFinalSymlinkRejected(path52.join(parentPath, params.basename), params.rejectFinalSymlink);
     }
     if (params.input.kind === "file")
       params.input.signal?.throwIfAborted();
@@ -14570,18 +14872,18 @@ async function runPinnedWriteWindows(binding, params, root, parentFd, parentGuar
       publication = Object.freeze({ status: "published", staged: receipt, basename: params.basename, overwrite: false });
     params.onPublished?.(verificationIdentity);
     const metadataOnly = params.overwrite === false && params.input.kind === "buffer" && params.input.stageBeforePublish !== false && !params.private && !params.assertBeforeMutation && binding.openPublicationMetadata;
-    targetFd = metadataOnly ? metadataOnly(parentFd, params.basename) : binding.openBeneath(parentFd, params.basename, nativeOpenFlags(fsSync23.constants.O_RDONLY)).fd;
-    const targetStat = inspectFileIdentitySync(() => fsSync23.fstatSync(targetFd, { bigint: true }), verificationIdentity);
+    targetFd = metadataOnly ? metadataOnly(parentFd, params.basename) : binding.openBeneath(parentFd, params.basename, nativeOpenFlags(fsSync24.constants.O_RDONLY)).fd;
+    const targetStat = inspectFileIdentitySync(() => fsSync24.fstatSync(targetFd, { bigint: true }), verificationIdentity);
     if (!targetStat.isFile()) {
       throw new FsSafeError("path-mismatch", "native write target changed after rename");
     }
     const modeChange = (targetStat.mode & 128n) !== BigInt(params.mode & 128);
     try {
       if (modeChange)
-        fsSync23.fchmodSync(targetFd, params.mode);
+        fsSync24.fchmodSync(targetFd, params.mode);
       if (params.sync !== false) {
         if (params.strictFileSync)
-          fsSync23.fsyncSync(tempFd);
+          fsSync24.fsyncSync(tempFd);
         else
           syncFileBestEffortSync(tempFd);
       }
@@ -14627,7 +14929,7 @@ async function runPinnedWriteWindows(binding, params, root, parentFd, parentGuar
           if (renamed || tempFd === undefined)
             return "not-needed";
           return await cleanupPinnedFilePath({
-            pathname: path50.join(parentPath, tempName),
+            pathname: path52.join(parentPath, tempName),
             handle: { fd: tempFd },
             identity: tempIdentity,
             parentGuard,
@@ -14679,8 +14981,8 @@ async function runPinnedWriteWindows(binding, params, root, parentFd, parentGuar
 // node_modules/@openclaw/fs-safe/dist/native-staged-file.js
 init_errors();
 import { randomUUID as randomUUID8 } from "node:crypto";
-import fs53 from "node:fs";
-import path51 from "node:path";
+import fs55 from "node:fs";
+import path53 from "node:path";
 init_native_binding();
 
 // node_modules/@openclaw/fs-safe/dist/native-staged-file-metadata.js
@@ -14719,7 +15021,7 @@ function assertStagedFileBasename(name, portable) {
 // node_modules/@openclaw/fs-safe/dist/native-staged-file.js
 init_native_noreplace();
 init_native_config();
-var __addDisposableResource3 = function(env, value, async) {
+var __addDisposableResource3 = (0, function(env, value, async) {
   if (value !== null && value !== undefined) {
     if (typeof value !== "object" && typeof value !== "function")
       throw new TypeError("Object expected.");
@@ -14751,8 +15053,8 @@ var __addDisposableResource3 = function(env, value, async) {
     env.stack.push({ async: true });
   }
   return value;
-};
-var __disposeResources3 = function(SuppressedError2) {
+});
+var __disposeResources3 = /* @__PURE__ */ function(SuppressedError2) {
   return function(env) {
     function fail(e) {
       env.error = env.hasError ? new SuppressedError2(e, env.error, "An error was suppressed during disposal.") : e;
@@ -14927,11 +15229,11 @@ class NativeStagedFile {
   #assertNamed(name, expectedMode) {
     const fd = this.#file();
     if (this.#recovered)
-      assertRecoveredPublication(fs53.fstatSync(fd, { bigint: true }), this.#recoveryIdentity);
+      assertRecoveredPublication(fs55.fstatSync(fd, { bigint: true }), this.#recoveryIdentity);
     const mode = !this.#private ? nativeStagedFileMode(this.#owner.binding, this.#owner.parentFd, name, fd, this.#verifyMode ? expectedMode : undefined) : undefined;
     if (mode !== undefined)
       return mode;
-    const stat = this.#owner.binding.stagedFileMatches(this.#owner.parentFd, name, fd) ? fs53.fstatSync(fd, { bigint: true }) : undefined;
+    const stat = this.#owner.binding.stagedFileMatches(this.#owner.parentFd, name, fd) ? fs55.fstatSync(fd, { bigint: true }) : undefined;
     if (!stat || stat.nlink !== 1n) {
       throw new FsSafeError("path-mismatch", "staged entry no longer names the exclusive created file");
     }
@@ -14956,9 +15258,9 @@ class NativeStagedFile {
     }
   }
   #assertStagePermissions(fd) {
-    this.#assertPermissions(fd, fs53.fstatSync(fd, { bigint: true }), 384);
+    this.#assertPermissions(fd, fs55.fstatSync(fd, { bigint: true }), 384);
   }
-  async#prepare(input, maxBytes) {
+  async #prepare(input, maxBytes) {
     try {
       const mode = this.#owner.mode;
       if (!Number.isInteger(mode) || mode < 0 || mode > 4095) {
@@ -14978,7 +15280,7 @@ class NativeStagedFile {
       this.#assertBeforeMutation?.();
       if (this.#private)
         assertDarwinCreationAcl(this.#owner.parentFd, "file");
-      const copied = input.kind === "file" && !this.#verifyMode ? await createNativeCopyFile(this.#owner.binding, input, this.#owner.parentFd, this.#owner.name, maxBytes, path51.join(this.#owner.directory.realPath, this.#owner.name)) : undefined;
+      const copied = input.kind === "file" && !this.#verifyMode ? await createNativeCopyFile(this.#owner.binding, input, this.#owner.parentFd, this.#owner.name, maxBytes, path53.join(this.#owner.directory.realPath, this.#owner.name)) : undefined;
       state.fileFd = copied?.fd;
       if (state.fileFd === undefined) {
         this.#assertBeforeMutation?.();
@@ -14987,7 +15289,7 @@ class NativeStagedFile {
         try {
           state.fileFd = await this.#owner.binding.createStagedFile(this.#owner.parentFd, this.#owner.name);
         } catch (error) {
-          annotateReadOnlyOpenError(error, path51.join(this.#owner.directory.realPath, this.#owner.name));
+          annotateReadOnlyOpenError(error, path53.join(this.#owner.directory.realPath, this.#owner.name));
           throw error;
         }
       }
@@ -14998,9 +15300,9 @@ class NativeStagedFile {
       const beforeChmodResult = assertBeforeChmod?.();
       if (this.#private) {
         assertSynchronousCallbackResult(beforeChmodResult, "assertBeforeMutation");
-        assertPrivateCreationFile(fs53.fstatSync(fd, { bigint: true }), fd);
+        assertPrivateCreationFile(fs55.fstatSync(fd, { bigint: true }), fd);
       }
-      fs53.fchmodSync(fd, 384);
+      fs55.fchmodSync(fd, 384);
       if (this.#verifyMode)
         this.#assertStagePermissions(fd);
       const assertBeforeMutation = this.#verifyMode ? () => {
@@ -15016,7 +15318,7 @@ class NativeStagedFile {
         this.#assertStagePermissions(fd);
       if (this.#owner.sync !== false)
         await (this.#owner.strictFileSync ? syncFile(fd) : syncFileBestEffort(fd));
-      const stat = fs53.fstatSync(fd, { bigint: true });
+      const stat = fs55.fstatSync(fd, { bigint: true });
       this.#receipt = createStagedFileReceipt(this.#owner.directory, this.#owner.name, stat);
       this.#assertCurrent();
     } catch (error) {
@@ -15037,7 +15339,7 @@ class NativeStagedFile {
       this.#publicationTask = undefined;
     });
   }
-  async#publish(basename, options, onPublished) {
+  async #publish(basename, options, onPublished) {
     const overwrite = options?.overwrite;
     try {
       const state = this.#open();
@@ -15046,16 +15348,16 @@ class NativeStagedFile {
         throw new FsSafeError("invalid-path", "publication needs a distinct basename and explicit overwrite policy");
       }
       this.#assertCurrent();
-      assertFinalSymlinkRejected(path51.join(this.#owner.directory.realPath, basename), this.#rejectFinalSymlink);
+      assertFinalSymlinkRejected(path53.join(this.#owner.directory.realPath, basename), this.#rejectFinalSymlink);
       this.#assertBeforeMutation?.();
       if (this.#assertBeforeMutation) {
         this.#assertCurrent();
-        assertFinalSymlinkRejected(path51.join(this.#owner.directory.realPath, basename), this.#rejectFinalSymlink);
+        assertFinalSymlinkRejected(path53.join(this.#owner.directory.realPath, basename), this.#rejectFinalSymlink);
       }
       if (this.#prepareRecovery) {
         if ((this.#owner.mode & 384) !== 384)
-          fs53.fchmodSync(this.#file(), this.#owner.mode);
-        this.#recoveryIdentity = fs53.fstatSync(this.#file(), { bigint: true });
+          fs55.fchmodSync(this.#file(), this.#owner.mode);
+        this.#recoveryIdentity = fs55.fstatSync(this.#file(), { bigint: true });
       }
       try {
         if (overwrite) {
@@ -15093,7 +15395,7 @@ class NativeStagedFile {
     this.#assertDirectory();
     const fd = this.#file();
     if (this.#owner.mode !== 384 || stagedMode !== 384)
-      fs53.fchmodSync(fd, this.#owner.mode);
+      fs55.fchmodSync(fd, this.#owner.mode);
     if (this.#recovered)
       this.#recoveryIdentity.mode = this.#recoveryIdentity.mode & ~4095n | BigInt(this.#owner.mode);
     const verify = () => {
@@ -15190,7 +15492,7 @@ class NativeStagedFile {
     }
     return closed.receipt;
   }
-  async[Symbol.asyncDispose]() {
+  async [Symbol.asyncDispose]() {
     const cleanup = await this.cleanup();
     if (cleanup.status === "preserved") {
       throw new FsSafeError("not-removable", "staged cleanup preserved an unverified entry", {
@@ -15207,7 +15509,7 @@ init_native();
 init_native_binding();
 init_native_noreplace();
 init_native_config();
-var __addDisposableResource4 = function(env, value, async) {
+var __addDisposableResource4 = (0, function(env, value, async) {
   if (value !== null && value !== undefined) {
     if (typeof value !== "object" && typeof value !== "function")
       throw new TypeError("Object expected.");
@@ -15239,8 +15541,8 @@ var __addDisposableResource4 = function(env, value, async) {
     env.stack.push({ async: true });
   }
   return value;
-};
-var __disposeResources4 = function(SuppressedError2) {
+});
+var __disposeResources4 = /* @__PURE__ */ function(SuppressedError2) {
   return function(env) {
     function fail(e) {
       env.error = env.hasError ? new SuppressedError2(e, env.error, "An error was suppressed during disposal.") : e;
@@ -15296,7 +15598,7 @@ async function runPinnedWriteNative(binding, params, fallback) {
     if (!windows) {
       assertNativeStaging(binding);
     }
-    const directoryFlags = fsSync24.constants.O_RDONLY | (fsSync24.constants.O_DIRECTORY ?? 0);
+    const directoryFlags = fsSync25.constants.O_RDONLY | (fsSync25.constants.O_DIRECTORY ?? 0);
     const completeCreate = params.overwrite === false && params.input.kind !== "file" && params.input.stageBeforePublish === true;
     const rootAdmission = await openNativeRootAdmission(binding, {
       rootPath: params.rootPath,
@@ -15343,7 +15645,7 @@ async function runPinnedWriteNative(binding, params, fallback) {
       }
       if (params.overwrite === false) {
         try {
-          if (fsSync24.lstatSync(path52.join(parentPath, params.basename), { throwIfNoEntry: false })) {
+          if (fsSync25.lstatSync(path54.join(parentPath, params.basename), { throwIfNoEntry: false })) {
             throw Object.assign(new Error("destination already exists"), { code: "EEXIST" });
           }
         } catch (error) {
@@ -15427,14 +15729,15 @@ function validatePinnedRelativePath(relativePath) {
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock.js
 init_errors();
 init_file_identity();
-import fsSync27 from "node:fs";
+import fsSync28 from "node:fs";
 
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-acquire.js
 init_errors();
 init_file_observation();
 init_file_identity();
-import fsSync26 from "node:fs";
-import fs56 from "node:fs/promises";
+init_bounded_read();
+import fsSync27 from "node:fs";
+import fs58 from "node:fs/promises";
 
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-admission-parser.js
 function runSidecarAdmissionBoundary(admission, assertCurrent, callback) {
@@ -15829,34 +16132,35 @@ function createSidecarAdmissionController(ancestry, admissions, normalizedTarget
 }
 
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-target.js
-import fsSync25 from "node:fs";
-import fs54 from "node:fs/promises";
-import path53 from "node:path";
+import fsSync26 from "node:fs";
+import fs56 from "node:fs/promises";
+import path55 from "node:path";
 init_realpath();
+init_recursive_mkdir_path();
 init_windows_path_alias();
 function isCwdIndependentAbsolutePath(filePath) {
-  if (!path53.isAbsolute(filePath))
+  if (!path55.isAbsolute(filePath))
     return false;
-  return process.platform !== "win32" || path53.parse(filePath).root.length > 1;
+  return process.platform !== "win32" || path55.parse(filePath).root.length > 1;
 }
 async function resolveSidecarTargetPath(resolved, lockRoot) {
   assertNoWindowsPathAlias(resolved);
-  const dir = path53.dirname(resolved);
+  const dir = path55.dirname(resolved);
   if (lockRoot) {
     await lockRoot.resolve(".");
     const parent = await canonicalPathFromExistingAncestor2(dir);
     await lockRoot.resolve(".");
     assertNoWindowsPathAlias(parent);
-    const normalized = path53.join(parent, path53.basename(resolved));
+    const normalized = path55.join(parent, path55.basename(resolved));
     assertNoWindowsPathAlias(normalized);
     return normalized;
   }
   let parentExists = false;
   try {
-    parentExists = fsSync25.statSync(dir).isDirectory();
+    parentExists = fsSync26.statSync(dir).isDirectory();
   } catch {}
   if (!parentExists)
-    await fs54.mkdir(recursiveMkdirPath(dir), { recursive: true });
+    await fs56.mkdir(recursiveMkdirPath(dir), { recursive: true });
   let parent;
   try {
     parent = realpathSync.native(dir);
@@ -15864,19 +16168,19 @@ async function resolveSidecarTargetPath(resolved, lockRoot) {
     return resolved;
   }
   assertNoWindowsPathAlias(parent);
-  const normalized = path53.join(parent, path53.basename(resolved));
+  const normalized = path55.join(parent, path55.basename(resolved));
   assertNoWindowsPathAlias(normalized);
   return normalized;
 }
 async function resolveSidecarLockPaths(targetPath, explicitLockPath, lockRoot) {
   const anchoredTargetPath = anchorWindowsDriveRelativePath(targetPath);
   assertNoWindowsPathAlias(anchoredTargetPath);
-  const resolvedTargetPath = path53.resolve(anchoredTargetPath);
+  const resolvedTargetPath = path55.resolve(anchoredTargetPath);
   let resolvedLockPath;
   if (explicitLockPath !== undefined) {
     const anchoredLockPath = anchorWindowsDriveRelativePath(explicitLockPath);
     assertNoWindowsPathAlias(anchoredLockPath);
-    resolvedLockPath = isCwdIndependentAbsolutePath(explicitLockPath) ? explicitLockPath : path53.resolve(anchoredLockPath);
+    resolvedLockPath = isCwdIndependentAbsolutePath(explicitLockPath) ? explicitLockPath : path55.resolve(anchoredLockPath);
   }
   const normalizedTargetPath = await resolveSidecarTargetPath(resolvedTargetPath, lockRoot);
   const lockPath = resolvedLockPath ?? `${normalizedTargetPath}.lock`;
@@ -15884,22 +16188,25 @@ async function resolveSidecarLockPaths(targetPath, explicitLockPath, lockRoot) {
   return { lockPath, normalizedTargetPath };
 }
 
+// node_modules/@openclaw/fs-safe/dist/sidecar-lock-acquire.js
+init_timing();
+
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-retained.js
 init_errors();
-import fs55 from "node:fs";
-import path54 from "node:path";
+import fs57 from "node:fs";
+import path56 from "node:path";
 init_native_binding();
 init_file_identity();
 function mismatch(check) {
   return new FsSafeError("path-mismatch", `created sidecar lock ${check} changed; replacement preserved`);
 }
 function assertOwnerRecord(fd, expected) {
-  if (fs55.fstatSync(fd, { bigint: true }).size !== BigInt(expected.length))
+  if (fs57.fstatSync(fd, { bigint: true }).size !== BigInt(expected.length))
     throw mismatch("owner record");
   const bytes = Buffer.alloc(expected.length);
   let offset = 0;
   while (offset < bytes.length) {
-    const read = fs55.readSync(fd, bytes, offset, bytes.length - offset, offset);
+    const read = fs57.readSync(fd, bytes, offset, bytes.length - offset, offset);
     if (read === 0)
       throw mismatch("owner record");
     offset += read;
@@ -15908,7 +16215,7 @@ function assertOwnerRecord(fd, expected) {
     throw mismatch("owner record");
 }
 function cleanupCreatedSidecar(lockPath, raw, fd, parent, identity) {
-  const name = path54.basename(lockPath);
+  const name = path56.basename(lockPath);
   const windows = process.platform === "win32";
   try {
     if (windows) {
@@ -15928,7 +16235,7 @@ function cleanupCreatedSidecar(lockPath, raw, fd, parent, identity) {
       return;
     throw error;
   }
-  const stat = fs55.fstatSync(fd, { bigint: true });
+  const stat = fs57.fstatSync(fd, { bigint: true });
   if (!stat.isFile() || stat.nlink !== 1n || !sameFileIdentityForCleanup(identity, stat))
     throw mismatch("identity");
   assertOwnerRecord(fd, Buffer.from(raw));
@@ -15948,11 +16255,11 @@ function retainCreatedSidecar(lockPath, raw, createdFd, guard, nativeParent) {
   const binding = nativeParent?.binding;
   if (!binding)
     return;
-  const created = fs55.fstatSync(createdFd, { bigint: true });
+  const created = fs57.fstatSync(createdFd, { bigint: true });
   if (!created.isFile() || created.nlink !== 1n)
     throw mismatch("identity");
   const identity = Object.freeze({ dev: created.dev, ino: created.ino });
-  const name = path54.basename(lockPath);
+  const name = path56.basename(lockPath);
   if (process.platform === "win32") {
     if (!binding.retainWindowsSidecar)
       return;
@@ -15979,13 +16286,13 @@ function retainCreatedSidecar(lockPath, raw, createdFd, guard, nativeParent) {
   if (!binding.openBeneath || !binding.stagedFileMatches || !binding.removeStagedFile)
     return;
   const closeFile = captureNativeFdClose(binding);
-  const parentFd = binding.openBeneath(nativeParent.fd, "", nativeOpenFlags(fs55.constants.O_RDONLY | fs55.constants.O_DIRECTORY)).fd;
+  const parentFd = binding.openBeneath(nativeParent.fd, "", nativeOpenFlags(fs57.constants.O_RDONLY | fs57.constants.O_DIRECTORY)).fd;
   let fd;
   try {
-    const parentStat = fs55.fstatSync(parentFd, { bigint: true });
+    const parentStat = fs57.fstatSync(parentFd, { bigint: true });
     if (!parentStat.isDirectory() || !sameFileIdentityForCleanup(guard.stat, parentStat))
       throw mismatch("identity");
-    fd = binding.openBeneath(parentFd, name, nativeOpenFlags(fs55.constants.O_RDONLY | fs55.constants.O_NONBLOCK)).fd;
+    fd = binding.openBeneath(parentFd, name, nativeOpenFlags(fs57.constants.O_RDONLY | fs57.constants.O_NONBLOCK)).fd;
     const ownedFd = fd;
     const assertIdentity = () => {
       try {
@@ -15996,7 +16303,7 @@ function retainCreatedSidecar(lockPath, raw, createdFd, guard, nativeParent) {
           return false;
         throw error;
       }
-      const current = fs55.fstatSync(ownedFd, { bigint: true });
+      const current = fs57.fstatSync(ownedFd, { bigint: true });
       if (!current.isFile() || current.nlink !== 1n || !sameFileIdentityForCleanup(created, current))
         throw mismatch("identity");
       return true;
@@ -16063,7 +16370,7 @@ function stopSidecarLockMonitoring(held) {
   if (timer)
     clearInterval(timer);
 }
-function createSidecarLockHandle(params) {
+function createHeldSidecarLockHandle(params) {
   let released = false;
   let releasePromise;
   let releaseStarted = false;
@@ -16085,23 +16392,15 @@ function createSidecarLockHandle(params) {
     }
   };
   return {
-    lockPath: params.lockPath,
-    normalizedTargetPath: params.normalizedTargetPath,
-    verifyStillHeld: params.verifyStillHeld,
-    release,
-    [Symbol.asyncDispose]: release
-  };
-}
-function createHeldSidecarLockHandle(params) {
-  return createSidecarLockHandle({
     lockPath: params.held.lockPath,
     normalizedTargetPath: params.normalizedTargetPath,
     verifyStillHeld: async () => await sidecarLockSnapshotStillPresent(params.held.lockPath, params.held.snapshot, {
       lockRoot: params.held.lockRoot,
       parsePayload: params.held.parsePayload
     }),
-    release: (options) => params.release(options)
-  });
+    release,
+    [Symbol.asyncDispose]: release
+  };
 }
 
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-acquire.js
@@ -16389,7 +16688,7 @@ async function acquireSidecarLock(options, context) {
           };
           const created = await createSidecarFile(lockPath, raw, async (pathname) => {
             try {
-              return await createNativeExclusiveFile(pathname, 384) ?? await fs56.open(pathname, fsSync26.constants.O_WRONLY | fsSync26.constants.O_CREAT | fsSync26.constants.O_EXCL | (process.platform !== "win32" ? fsSync26.constants.O_NOFOLLOW ?? 0 : 0), 384);
+              return await createNativeExclusiveFile(pathname, 384) ?? await fs58.open(pathname, fsSync27.constants.O_WRONLY | fsSync27.constants.O_CREAT | fsSync27.constants.O_EXCL | (process.platform !== "win32" ? fsSync27.constants.O_NOFOLLOW ?? 0 : 0), 384);
             } catch (error) {
               return failedOpen(error, pathname);
             }
@@ -16397,7 +16696,7 @@ async function acquireSidecarLock(options, context) {
           handle = created.handle;
           createdSnapshot = { raw, payload, stat: created.identity, ownershipToken };
         }
-        const snapshot = { raw, payload, stat: fsSync26.fstatSync(handle.fd, { bigint: true }), ownershipToken };
+        const snapshot = { raw, payload, stat: fsSync27.fstatSync(handle.fd, { bigint: true }), ownershipToken };
         createdSnapshot = snapshot;
         if (retainedSidecar && !sameFileIdentityForCleanup(retainedSidecar.identity, snapshot.stat)) {
           throw new FsSafeError("path-mismatch", "created sidecar lock identity changed before admission");
@@ -16467,7 +16766,7 @@ async function acquireSidecarLock(options, context) {
           if (handle) {
             failedSnapshot ??= { payload: null };
             try {
-              failedSnapshot.stat = fsSync26.fstatSync(handle.fd, { bigint: true });
+              failedSnapshot.stat = fsSync27.fstatSync(handle.fd, { bigint: true });
             } catch {}
             const current = context.held.get(normalizedTargetPath);
             if (createdHeld && current === createdHeld) {
@@ -16548,7 +16847,6 @@ async function acquireSidecarLock(options, context) {
     admission.release();
   }
 }
-
 // node_modules/@openclaw/fs-safe/dist/sidecar-lock-registration.js
 function ensureSidecarLockCleanupRegistered(keys, cleanup, marker) {
   const state = globalThis;
@@ -16627,21 +16925,21 @@ function resolveManagerState(key) {
 function snapshotMatchesSync(lockPath, observed) {
   let fd;
   try {
-    const beforeStat = fsSync27.lstatSync(lockPath, { bigint: true });
+    const beforeStat = fsSync28.lstatSync(lockPath, { bigint: true });
     if (!beforeStat.isFile()) {
       return false;
     }
-    const openFlags = fsSync27.constants.O_RDONLY | (process.platform !== "win32" && typeof fsSync27.constants.O_NOFOLLOW === "number" ? fsSync27.constants.O_NOFOLLOW : 0) | (typeof fsSync27.constants.O_NONBLOCK === "number" ? fsSync27.constants.O_NONBLOCK : 0);
-    fd = fsSync27.openSync(lockPath, openFlags);
-    const openedStat = fsSync27.fstatSync(fd, { bigint: true });
+    const openFlags = fsSync28.constants.O_RDONLY | (process.platform !== "win32" && typeof fsSync28.constants.O_NOFOLLOW === "number" ? fsSync28.constants.O_NOFOLLOW : 0) | (typeof fsSync28.constants.O_NONBLOCK === "number" ? fsSync28.constants.O_NONBLOCK : 0);
+    fd = fsSync28.openSync(lockPath, openFlags);
+    const openedStat = fsSync28.fstatSync(fd, { bigint: true });
     if (!openedStat.isFile() || !sameFileIdentityForCleanup(openedStat, openedStat)) {
       return false;
     }
     if (observed.raw !== undefined && openedStat.size !== BigInt(Buffer.byteLength(observed.raw))) {
       return false;
     }
-    const raw = fsSync27.readFileSync(fd, "utf8");
-    const afterStat = fsSync27.lstatSync(lockPath, { bigint: true });
+    const raw = fsSync28.readFileSync(fd, "utf8");
+    const afterStat = fsSync28.lstatSync(lockPath, { bigint: true });
     if (!afterStat.isFile() || !sameFileIdentityForCleanup(beforeStat, afterStat)) {
       return false;
     }
@@ -16651,7 +16949,7 @@ function snapshotMatchesSync(lockPath, observed) {
   } finally {
     if (fd !== undefined) {
       try {
-        fsSync27.closeSync(fd);
+        fsSync28.closeSync(fd);
       } catch {}
     }
   }
@@ -16659,7 +16957,7 @@ function snapshotMatchesSync(lockPath, observed) {
 function releaseAllReclaimGuardsSync(state) {
   for (const reclaimGuardPath of state.reclaimGuards ?? []) {
     try {
-      fsSync27.rmdirSync(reclaimGuardPath);
+      fsSync28.rmdirSync(reclaimGuardPath);
       state.reclaimGuards.delete(reclaimGuardPath);
     } catch {}
   }
@@ -16675,7 +16973,7 @@ function releaseAllLocksSync(state, options) {
       if (held.retainedSidecar) {
         held.retainedSidecar.settle(!retained);
       } else if (!retained && !held.lockRoot && snapshotMatchesSync(held.lockPath, held.snapshot)) {
-        fsSync27.rmSync(held.lockPath, { force: true });
+        fsSync28.rmSync(held.lockPath, { force: true });
       }
     } catch {}
     state.held.delete(normalizedTargetPath);
@@ -16857,11 +17155,11 @@ init_test_hooks();
 
 // node_modules/@openclaw/fs-safe/dist/pinned-write-mode.js
 init_errors();
-import fs57 from "node:fs";
+import fs59 from "node:fs";
 function assertPinnedWriteMode(fd, mode, privateCreation = false) {
   if (process.platform === "win32")
     return;
-  const stat = fs57.fstatSync(fd, { bigint: true });
+  const stat = fs59.fstatSync(fd, { bigint: true });
   if (privateCreation)
     assertPrivateCreationFile(stat, fd);
   if (Number(stat.mode & 4095n) !== mode) {
@@ -16874,7 +17172,7 @@ async function preparePinnedWriteMode(handle, createdMode, assertBeforeMutation,
   assertSynchronousCallbackResult(assertBeforeMutation?.(), "assertBeforeMutation");
   if (createdMode !== 384) {
     if (privateCreation)
-      assertPrivateCreationFile(fs57.fstatSync(handle.fd, { bigint: true }), handle.fd);
+      assertPrivateCreationFile(fs59.fstatSync(handle.fd, { bigint: true }), handle.fd);
     await handle.chmod(384);
   }
   return pinnedWriteModeAssertion(handle.fd, 384, assertBeforeMutation, privateCreation);
@@ -16887,25 +17185,28 @@ function pinnedWriteModeAssertion(fd, mode, assertBeforeMutation, privateCreatio
 }
 
 // node_modules/@openclaw/fs-safe/dist/pinned-write-staged.js
+init_exclusive_create();
+init_bounded_read();
 import { randomUUID as randomUUID9 } from "node:crypto";
-import fsSync29 from "node:fs";
-import fs60 from "node:fs/promises";
-import path56 from "node:path";
+import fsSync30 from "node:fs";
+import fs62 from "node:fs/promises";
+import path58 from "node:path";
 init_errors();
 init_file_identity();
 
 // node_modules/@openclaw/fs-safe/dist/publish-copy-stage.js
 init_directory_guard();
 init_errors();
-import fs58 from "node:fs";
-import path55 from "node:path";
+init_exclusive_create();
 init_file_identity();
+import fs60 from "node:fs";
+import path57 from "node:path";
 async function publishCopyStage(params) {
   const { identity, temporaryPath, targetPath } = params;
   const assertCurrent = () => {
     assertSyncDirectoryGuard(params.parentGuard);
-    const staged = fs58.lstatSync(temporaryPath, { bigint: true });
-    const opened = fs58.fstatSync(params.fd, { bigint: true });
+    const staged = fs60.lstatSync(temporaryPath, { bigint: true });
+    const opened = fs60.fstatSync(params.fd, { bigint: true });
     if (!staged.isFile() || staged.isSymbolicLink() || staged.nlink !== 1n || !sameFileIdentityForCleanup(staged, identity) || !sameFileIdentityForCleanup(opened, identity)) {
       throw new FsSafeError("path-mismatch", "exclusive copy stage changed before publication");
     }
@@ -16914,13 +17215,13 @@ async function publishCopyStage(params) {
   params.assertBeforeMutation?.();
   if (params.assertBeforeMutation)
     assertCurrent();
-  if (fs58.lstatSync(targetPath, { throwIfNoEntry: false })) {
+  if (fs60.lstatSync(targetPath, { throwIfNoEntry: false })) {
     throw new FsSafeError("already-exists", "destination already exists");
   }
   params.onPublicationAttempt?.();
   let renamed = false;
   try {
-    fs58.linkSync(temporaryPath, targetPath);
+    fs60.linkSync(temporaryPath, targetPath);
   } catch (error) {
     if (!isHardlinkFallbackError(error))
       throw error;
@@ -16938,20 +17239,20 @@ async function publishCopyStage(params) {
   try {
     if (renamed) {
       assertSyncDirectoryGuard(params.parentGuard);
-      if (fs58.lstatSync(temporaryPath, { throwIfNoEntry: false })) {
+      if (fs60.lstatSync(temporaryPath, { throwIfNoEntry: false })) {
         throw new FsSafeError("path-mismatch", "renamed copy stage still exists");
       }
       const observed = params.afterRename?.();
-      const target = observed instanceof Promise ? await observed : observed ?? fs58.lstatSync(targetPath, { bigint: true });
+      const target = observed instanceof Promise ? await observed : observed ?? fs60.lstatSync(targetPath, { bigint: true });
       if (!target.isFile() || target.isSymbolicLink() || target.nlink !== 1n || !sameFileIdentityForCleanup(target, identity)) {
         throw new FsSafeError("path-mismatch", "renamed copy target changed after publication");
       }
     } else {
       const verifyPair = () => {
         assertSyncDirectoryGuard(params.parentGuard);
-        const parent = fs58.lstatSync(path55.dirname(temporaryPath), { bigint: true });
-        const current = fs58.lstatSync(temporaryPath, { bigint: true });
-        const target = fs58.lstatSync(targetPath, { bigint: true });
+        const parent = fs60.lstatSync(path57.dirname(temporaryPath), { bigint: true });
+        const current = fs60.lstatSync(temporaryPath, { bigint: true });
+        const target = fs60.lstatSync(targetPath, { bigint: true });
         if (parent.isSymbolicLink() || !parent.isDirectory() || !sameFileIdentityForCleanup(parent, params.parentGuard.stat) || current.isSymbolicLink() || !current.isFile() || current.nlink !== 2n || target.isSymbolicLink() || !target.isFile() || target.nlink !== 2n || !sameFileIdentityForCleanup(current, identity) || !sameFileIdentityForCleanup(target, identity)) {
           throw new FsSafeError("path-mismatch", "published copy temporary name changed before cleanup");
         }
@@ -16961,7 +17262,7 @@ async function publishCopyStage(params) {
         await params.beforeTemporaryUnlink();
         verifyPair();
       }
-      fs58.unlinkSync(temporaryPath);
+      fs60.unlinkSync(temporaryPath);
     }
   } catch (error) {
     throw new FsSafeError("helper-failed", "published copy temporary cleanup failed", {
@@ -16981,7 +17282,7 @@ function publishThroughPlaceholder(params, assertCurrent) {
   let fd;
   try {
     assertExclusiveCreateLeaf(targetPath);
-    fd = fs58.openSync(targetPath, fs58.constants.O_WRONLY | fs58.constants.O_CREAT | fs58.constants.O_EXCL | (fs58.constants.O_NOFOLLOW ?? 0), 384);
+    fd = fs60.openSync(targetPath, fs60.constants.O_WRONLY | fs60.constants.O_CREAT | fs60.constants.O_EXCL | (fs60.constants.O_NOFOLLOW ?? 0), 384);
   } catch (error) {
     if (hasErrorCode(error, "EEXIST")) {
       throw new FsSafeError("already-exists", "destination already exists", { cause: error });
@@ -16991,25 +17292,25 @@ function publishThroughPlaceholder(params, assertCurrent) {
   let placeholder;
   try {
     try {
-      placeholder = fs58.fstatSync(fd, { bigint: true });
+      placeholder = fs60.fstatSync(fd, { bigint: true });
     } finally {
-      fs58.closeSync(fd);
+      fs60.closeSync(fd);
     }
     assertCurrent();
-    const current = fs58.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
+    const current = fs60.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
     if (!current || !isEmptyPlaceholder(current, placeholder)) {
       throw new FsSafeError("path-mismatch", "exclusive copy placeholder changed before publication");
     }
-    fs58.renameSync(temporaryPath, targetPath);
+    fs60.renameSync(temporaryPath, targetPath);
   } catch (error) {
     try {
       assertSyncDirectoryGuard(params.parentGuard);
-      const current = fs58.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
+      const current = fs60.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
       if (current) {
         if (!placeholder)
           throw new FsSafeError("path-mismatch", "copy placeholder identity unavailable for cleanup");
         if (isEmptyPlaceholder(current, placeholder))
-          fs58.unlinkSync(targetPath);
+          fs60.unlinkSync(targetPath);
       }
     } catch (cleanupError) {
       throw new FsSafeError("helper-failed", "unpublished copy placeholder cleanup failed", {
@@ -17029,21 +17330,21 @@ function publishThroughPlaceholder(params, assertCurrent) {
 // node_modules/@openclaw/fs-safe/dist/publication-handle.js
 init_errors();
 init_file_identity();
-import fsSync28 from "node:fs";
-import fs59 from "node:fs/promises";
+import fsSync29 from "node:fs";
+import fs61 from "node:fs/promises";
 async function openPublicationHandle(targetPath, identity) {
   const flags = resolveReadOpenFlags();
-  const handle = await fs59.open(targetPath, flags).catch(async (error) => {
+  const handle = await fs61.open(targetPath, flags).catch(async (error) => {
     if (!hasErrorCode(error, "EACCES") || process.arch !== "x64" && process.arch !== "arm64")
       throw error;
-    const metadataFlag = process.platform === "linux" ? 2097152 : undefined;
+    const metadataFlag = process.platform === "linux" || process.platform === "android" ? 2097152 : undefined;
     if (metadataFlag === undefined)
       throw error;
-    return fs59.open(targetPath, metadataFlag | fsSync28.constants.O_NOFOLLOW);
+    return fs61.open(targetPath, metadataFlag | fsSync29.constants.O_NOFOLLOW);
   });
   try {
-    const opened = fsSync28.fstatSync(handle.fd, { bigint: true });
-    const named = fsSync28.lstatSync(targetPath, { bigint: true });
+    const opened = fsSync29.fstatSync(handle.fd, { bigint: true });
+    const named = fsSync29.lstatSync(targetPath, { bigint: true });
     if (!opened.isFile() || !named.isFile() || named.isSymbolicLink() || !sameFileIdentityForCleanup(opened, identity) || !sameFileIdentityForCleanup(named, identity)) {
       throw new FsSafeError("path-mismatch", "publication descriptor handoff identity changed");
     }
@@ -17060,9 +17361,9 @@ async function openPublicationHandle(targetPath, identity) {
 init_test_hooks();
 async function runPinnedStagedWrite(params, parentPath, parentGuard) {
   const verifyPosixMode = process.platform !== "win32" && (params.verifyPosixMode === true || params.private === true);
-  const targetPath = path56.join(parentPath, params.basename);
-  const tempPath = path56.join(parentPath, `.fs-safe-${randomUUID9()}.tmp`);
-  const tempFlags = fsSync29.constants.O_WRONLY | fsSync29.constants.O_CREAT | fsSync29.constants.O_EXCL | (process.platform !== "win32" && "O_NOFOLLOW" in fsSync29.constants ? fsSync29.constants.O_NOFOLLOW : 0);
+  const targetPath = path58.join(parentPath, params.basename);
+  const tempPath = path58.join(parentPath, `.fs-safe-${randomUUID9()}.tmp`);
+  const tempFlags = fsSync30.constants.O_WRONLY | fsSync30.constants.O_CREAT | fsSync30.constants.O_EXCL | (process.platform !== "win32" && "O_NOFOLLOW" in fsSync30.constants ? fsSync30.constants.O_NOFOLLOW : 0);
   let handle;
   let tempIdentity;
   let readHandle;
@@ -17078,7 +17379,7 @@ async function runPinnedStagedWrite(params, parentPath, parentGuard) {
   let failure;
   const observePublished = () => {
     try {
-      return fsSync29.lstatSync(targetPath, { bigint: true });
+      return fsSync30.lstatSync(targetPath, { bigint: true });
     } catch (error) {
       if (!hasErrorCode(error, "ENOENT") || !handle || !recoveryParent)
         throw error;
@@ -17103,7 +17404,7 @@ async function runPinnedStagedWrite(params, parentPath, parentGuard) {
             }
           }
         });
-        return fsSync29.lstatSync(targetPath, { bigint: true });
+        return fsSync30.lstatSync(targetPath, { bigint: true });
       })();
     }
   };
@@ -17114,8 +17415,8 @@ async function runPinnedStagedWrite(params, parentPath, parentGuard) {
       private: true,
       mode: 384,
       assertBeforeMutation: params.assertBeforeMutation
-    }, creationAdmissionFromParent(parentGuard)) : await fs60.open(tempPath, tempFlags, verifyPosixMode ? 384 : params.mode);
-    let verificationIdentity = fsSync29.fstatSync(handle.fd, { bigint: true });
+    }, creationAdmissionFromParent(parentGuard)) : await fs62.open(tempPath, tempFlags, verifyPosixMode ? 384 : params.mode);
+    let verificationIdentity = fsSync30.fstatSync(handle.fd, { bigint: true });
     tempIdentity = verificationIdentity;
     let assertBeforeMutation = params.assertBeforeMutation;
     const assertBeforeWrite = verifyPosixMode ? await preparePinnedWriteMode(handle, Number(tempIdentity.mode & 4095n), assertBeforeMutation, params.private) : assertBeforeMutation;
@@ -17124,13 +17425,13 @@ async function runPinnedStagedWrite(params, parentPath, parentGuard) {
     await writePinnedInput(handle, params.input, params.maxBytes, assertBeforeWrite);
     if (verifyPosixMode)
       assertPinnedWriteMode(handle.fd, 384, params.private);
-    const tempStat = fsSync29.fstatSync(handle.fd, { bigint: true });
-    const tempPathStat = fsSync29.lstatSync(tempPath, { bigint: true });
+    const tempStat = fsSync30.fstatSync(handle.fd, { bigint: true });
+    const tempPathStat = fsSync30.lstatSync(tempPath, { bigint: true });
     if (tempPathStat.isSymbolicLink() || !sameFileIdentity(tempPathStat, tempStat)) {
       throw new FsSafeError("path-mismatch", "fallback temp path changed during write");
     }
     const expectedTempStat = tempStat;
-    fsSync29.fchmodSync(handle.fd, params.mode);
+    fsSync30.fchmodSync(handle.fd, params.mode);
     if (params.input.kind === "file")
       restoreCopyMetadata(handle.fd, params.input.metadata);
     if (verifyPosixMode) {
@@ -17150,14 +17451,14 @@ async function runPinnedStagedWrite(params, parentPath, parentGuard) {
         path: parentGuard.dir,
         realPath: parentGuard.realPath,
         identity: Object.freeze({ dev: parentGuard.stat.dev, ino: parentGuard.stat.ino })
-      }), path56.basename(tempPath), fsSync29.fstatSync(handle.fd, { bigint: true }));
+      }), path58.basename(tempPath), fsSync30.fstatSync(handle.fd, { bigint: true }));
     }
     let verifiedIdentity = expectedTempStat;
-    const canHandoff = process.platform !== "win32" && ((params.mode & 256) !== 0 || process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64"));
+    const canHandoff = process.platform !== "win32" && ((params.mode & 256) !== 0 || (process.platform === "linux" || process.platform === "android") && (process.arch === "x64" || process.arch === "arm64"));
     if (shouldPrepareDrvfsRecovery(params.allowDrvfsRenameRecovery)) {
       recoveryParent = retainDrvfsParent(parentPath, parentGuard.stat.dev);
       if (recoveryParent)
-        recoveryIdentity = fsSync29.fstatSync(handle.fd, { bigint: true });
+        recoveryIdentity = fsSync30.fstatSync(handle.fd, { bigint: true });
       if (recoveryParent && params.input.kind === "buffer")
         recoveryContent = typeof params.input.data === "string" ? Buffer.from(params.input.data, params.input.encoding) : Buffer.from(params.input.data);
     }
@@ -17196,7 +17497,7 @@ async function runPinnedStagedWrite(params, parentPath, parentGuard) {
         });
       } else {
         assertBeforeMutation?.();
-        await fs60.rename(tempPath, targetPath);
+        await fs62.rename(tempPath, targetPath);
         renamed = true;
         params.onPublished?.(verificationIdentity);
       }
@@ -17217,8 +17518,8 @@ async function runPinnedStagedWrite(params, parentPath, parentGuard) {
         }
         const expectedHash = sha256Hex(params.input.data, params.input.encoding);
         await readHandle?.close();
-        readHandle = await fs60.open(targetPath, resolveReadOpenFlags());
-        const readHandleStat = fsSync29.fstatSync(readHandle.fd, { bigint: true });
+        readHandle = await fs62.open(targetPath, resolveReadOpenFlags());
+        const readHandleStat = fsSync30.fstatSync(readHandle.fd, { bigint: true });
         const actualHash = sha256Hex(await readFileHandleBounded(readHandle, Infinity));
         if (actualHash !== expectedHash) {
           throw new FsSafeError("path-mismatch", "fallback target changed during write");
@@ -17239,7 +17540,7 @@ async function runPinnedStagedWrite(params, parentPath, parentGuard) {
       const preservedPreparation = params.private && !handle && hasPreservedCreationArtifacts(failure?.error);
       if (completeCreate || preservedPreparation) {
         await settleStagedFile({
-          temporaryBasename: path56.basename(tempPath),
+          temporaryBasename: path58.basename(tempPath),
           publication,
           phase,
           failure,
@@ -17340,7 +17641,7 @@ async function runPinnedWriteHelper(params) {
     normalizedParams.rootIdentity = { dev: rootIdentity.dev, ino: rootIdentity.ino };
   }
   if (normalizedParams.mutationAdmission) {
-    const targetPath = path57.join(normalizedParams.rootPath, ...normalizedParams.relativeParentPath.split("/").filter(Boolean), normalizedParams.basename);
+    const targetPath = path59.join(normalizedParams.rootPath, ...normalizedParams.relativeParentPath.split("/").filter(Boolean), normalizedParams.basename);
     await getFsSafeTestHooks()?.beforePinnedWriteParentAdmission?.(targetPath);
   }
   if (normalizedParams.onRenameIdentityMismatch === "verify-content") {
@@ -17369,7 +17670,7 @@ async function runPinnedWriteWithRenamePolicy(params) {
   }));
 }
 async function withPinnedWriteRenameIdentityLock(params, run) {
-  const lockPath = path57.join(params.rootPath, `.fs-safe-write-${sha256Hex(params.relativeTargetPath)}.lock`);
+  const lockPath = path59.join(params.rootPath, `.fs-safe-write-${sha256Hex(params.relativeTargetPath)}.lock`);
   return await withSidecarLock(params.rootPath, {
     managerKey: `fs-safe.write:${params.targetPath}`,
     lockPath,
@@ -17385,12 +17686,12 @@ async function runPinnedWriteFallback(params) {
   const mutationAdmission = params.mutationAdmission;
   if (exactRoot)
     await inspectDirectoryIdentity(params.rootPath, exactRoot);
-  let parentPath = params.relativeParentPath ? path57.join(params.rootPath, ...params.relativeParentPath.split("/")) : params.rootPath;
+  let parentPath = params.relativeParentPath ? path59.join(params.rootPath, ...params.relativeParentPath.split("/")) : params.rootPath;
   let parentGuard;
   let parentAdmitted = false;
-  const initialTargetPath = path57.join(parentPath, params.basename);
+  const initialTargetPath = path59.join(parentPath, params.basename);
   const retainedTargetPath = mutationAdmission?.beginParentWalk?.();
-  const ordinaryRetainedTarget = retainedTargetPath !== undefined && path57.relative(path57.resolve(retainedTargetPath), path57.resolve(initialTargetPath)) === "";
+  const ordinaryRetainedTarget = retainedTargetPath !== undefined && path59.relative(path59.resolve(retainedTargetPath), path59.resolve(initialTargetPath)) === "";
   let fastGuardClassifierFailure;
   if (ordinaryRetainedTarget) {
     try {
@@ -17442,14 +17743,14 @@ async function runPinnedWriteFallback(params) {
         if (fastGuardClassifierFailure)
           throw fastGuardClassifierFailure;
         const request = Object.freeze({
-          targetPath: retainedTarget ?? path57.join(prospectiveParentPath, params.basename),
+          targetPath: retainedTarget ?? path59.join(prospectiveParentPath, params.basename),
           mutationPath: componentPath,
           phase: "parent-create"
         });
         return mutationAdmission.tryAuthorizeAtParent?.(request, parent) ?? mutationAdmission.authorize(request);
       },
       beforeUseComponent: async (_componentPath, prospectiveParentPath, retainedTarget) => {
-        const targetPath = retainedTarget ?? path57.join(prospectiveParentPath, params.basename);
+        const targetPath = retainedTarget ?? path59.join(prospectiveParentPath, params.basename);
         await mutationAdmission.authorize(Object.freeze({
           targetPath,
           mutationPath: targetPath,
@@ -17459,7 +17760,7 @@ async function runPinnedWriteFallback(params) {
     } : mkdirParams);
   }
   parentGuard ??= await createAsyncDirectoryGuard(parentPath, { bigint: true });
-  const targetPath = path57.join(parentPath, params.basename);
+  const targetPath = path59.join(parentPath, params.basename);
   if (mutationAdmission && !parentAdmitted) {
     await mutationAdmission.authorize(Object.freeze({
       targetPath,
@@ -17488,7 +17789,7 @@ async function runPinnedWriteFallback(params) {
         }, creationAdmissionFromParent(parentGuard));
       }
       assertExclusiveCreateLeaf(targetPath);
-      return await fs61.open(targetPath, fsSync30.constants.O_WRONLY | fsSync30.constants.O_CREAT | fsSync30.constants.O_EXCL, verifyPosixMode ? 384 : params.mode);
+      return await fs63.open(targetPath, fsSync31.constants.O_WRONLY | fsSync31.constants.O_CREAT | fsSync31.constants.O_EXCL, verifyPosixMode ? 384 : params.mode);
     }, {
       onPostGuardFailure: async (openedHandle) => {
         await openedHandle.close().catch(() => {
@@ -17500,7 +17801,7 @@ async function runPinnedWriteFallback(params) {
     let completed = false;
     let createdIdentity;
     try {
-      const verificationIdentity = fsSync30.fstatSync(handle.fd, { bigint: true });
+      const verificationIdentity = fsSync31.fstatSync(handle.fd, { bigint: true });
       createdIdentity = verificationIdentity;
       const assertBeforeWrite = verifyPosixMode ? await preparePinnedWriteMode(handle, Number(createdIdentity.mode & 4095n), assertBeforeMutation, params.private) : assertBeforeMutation;
       if (verifyPosixMode)
@@ -17508,7 +17809,7 @@ async function runPinnedWriteFallback(params) {
       await writePinnedInput(handle, params.input, params.maxBytes, assertBeforeWrite);
       if (verifyPosixMode)
         assertPinnedWriteMode(handle.fd, 384, params.private);
-      fsSync30.fchmodSync(handle.fd, params.mode);
+      fsSync31.fchmodSync(handle.fd, params.mode);
       if (verifyPosixMode)
         assertPinnedWriteMode(handle.fd, params.mode, params.private);
       if (params.sync !== false) {
@@ -17517,7 +17818,7 @@ async function runPinnedWriteFallback(params) {
         else
           await syncFileBestEffort(handle);
       }
-      const stat = fsSync30.fstatSync(handle.fd, { bigint: true });
+      const stat = fsSync31.fstatSync(handle.fd, { bigint: true });
       if (params.sync !== false)
         await syncDirectoryBestEffort(parentPath);
       created = false;
@@ -17580,7 +17881,7 @@ async function copyFileInRoot(root, params, openVerifiedLocalFile) {
   } else {
     source = await params.source.root.open(params.source.relativePath, params.sourceHardlinks === undefined ? undefined : { hardlinks: params.sourceHardlinks });
     try {
-      sourceIdentity = inspectFileIdentitySync(() => fsSync31.fstatSync(source.handle.fd, { bigint: true }));
+      sourceIdentity = inspectFileIdentitySync(() => fsSync32.fstatSync(source.handle.fd, { bigint: true }));
     } catch (error) {
       await source.handle.close().catch(() => {
         return;
@@ -17675,14 +17976,14 @@ init_errors();
 
 // node_modules/@openclaw/fs-safe/dist/local-file-descriptor.js
 init_errors();
-import fsSync33 from "node:fs";
-import fs62 from "node:fs/promises";
+import fsSync34 from "node:fs";
+import fs64 from "node:fs/promises";
 
 // node_modules/@openclaw/fs-safe/dist/opened-file-failure.js
 init_errors();
 init_strict_file_identity();
 init_file_observation();
-import fsSync32 from "node:fs";
+import fsSync33 from "node:fs";
 function recordFileOpenFailure(error, filePath) {
   recordFileObservationFailure(error, `open:${filePath}`);
   throw error;
@@ -17700,7 +18001,7 @@ async function recordPreOpenFileChange(error, handle, filePath, before, opened) 
     return;
   try {
     await inspectFileIdentity(async () => before);
-    const inspectCurrent = () => inspectFileIdentity(() => process.platform === "win32" ? fsSync32.fstatSync(handle.fd, { bigint: true }) : handle.stat({ bigint: true }), opened);
+    const inspectCurrent = () => inspectFileIdentity(() => process.platform === "win32" ? fsSync33.fstatSync(handle.fd, { bigint: true }) : handle.stat({ bigint: true }), opened);
     let current = await inspectCurrent();
     let publication = false;
     if (current.isFile() && current.nlink === 2n) {
@@ -17719,7 +18020,7 @@ async function recordOpenedFileFailure(error, handle, filePath, identity) {
   if (!isFileObservationFailure(error, "resolution") && !isFileObservationFailure(error, "identity") || !identity.isFile() || identity.nlink > 1n)
     return;
   try {
-    const current = await inspectFileIdentity(() => process.platform === "win32" ? fsSync32.fstatSync(handle.fd, { bigint: true }) : handle.stat({ bigint: true }), identity);
+    const current = await inspectFileIdentity(() => process.platform === "win32" ? fsSync33.fstatSync(handle.fd, { bigint: true }) : handle.stat({ bigint: true }), identity);
     if (current.isFile() && current.nlink === 0n)
       recordFileObservationFailure(error, `unlinked:${filePath}`);
   } catch {}
@@ -17748,7 +18049,7 @@ async function openLocalFileDescriptor(filePath, options) {
       }
       return stat;
     };
-    preOpenStat = process.platform === "win32" ? inspectFileIdentitySync(() => inspect(fsSync33.lstatSync(filePath, { bigint: true }))) : await inspectFileIdentity(async () => inspect(await fs62.lstat(filePath, { bigint: true })));
+    preOpenStat = process.platform === "win32" ? inspectFileIdentitySync(() => inspect(fsSync34.lstatSync(filePath, { bigint: true }))) : await inspectFileIdentity(async () => inspect(await fs64.lstat(filePath, { bigint: true })));
   } catch (err) {
     if (err instanceof FsSafeError || observedBeforeOpen) {
       throw err;
@@ -17757,12 +18058,12 @@ async function openLocalFileDescriptor(filePath, options) {
   if (preOpenStat && fsSafeTestHooks?.afterPreOpenLstat) {
     await fsSafeTestHooks.afterPreOpenLstat(filePath);
   }
-  const openFlags = (options?.symlinks === "follow-within-root" ? OPEN_READ_FOLLOW_FLAGS : OPEN_READ_FLAGS) | (options?.readWrite ? fsSync33.constants.O_RDWR : 0);
+  const openFlags = (options?.symlinks === "follow-within-root" ? OPEN_READ_FOLLOW_FLAGS : OPEN_READ_FLAGS) | (options?.readWrite ? fsSync34.constants.O_RDWR : 0);
   if (fsSafeTestHooks?.beforeOpen)
     await fsSafeTestHooks.beforeOpen(filePath, openFlags);
   let handle;
   try {
-    handle = await fs62.open(filePath, openFlags).catch((error) => recordFileOpenFailure(isNotFoundPathError(error) ? fileNotFoundError() : error, filePath));
+    handle = await fs64.open(filePath, openFlags).catch((error) => recordFileOpenFailure(isNotFoundPathError(error) ? fileNotFoundError(error instanceof Error ? error : undefined) : error, filePath));
   } catch (err) {
     if (isSymlinkOpenError(err)) {
       throw new FsSafeError("symlink", "symlink open blocked", { cause: err });
@@ -17785,7 +18086,7 @@ async function openLocalFileDescriptor(filePath, options) {
         return stat;
       };
       const expected = preOpenStat && !preOpenStat.isSymbolicLink() ? preOpenStat : undefined;
-      identity = process.platform === "win32" ? inspectFileIdentitySync(() => inspect(fsSync33.fstatSync(handle.fd, { bigint: true })), expected) : await inspectFileIdentity(async () => inspect(await handle.stat({ bigint: true })), expected);
+      identity = process.platform === "win32" ? inspectFileIdentitySync(() => inspect(fsSync34.fstatSync(handle.fd, { bigint: true })), expected) : await inspectFileIdentity(async () => inspect(await handle.stat({ bigint: true })), expected);
     } catch (error) {
       if (openedIdentity && [0n, 1n, 2n].includes(openedIdentity.nlink)) {
         await recordPreOpenFileChange(error, handle, filePath, preOpenStat, openedIdentity);
@@ -17806,22 +18107,22 @@ async function openLocalFileDescriptor(filePath, options) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/opened-realpath.js
-import fsSync34 from "node:fs";
-import fs63 from "node:fs/promises";
-import path58 from "node:path";
+import fsSync35 from "node:fs";
+import fs65 from "node:fs/promises";
+import path60 from "node:path";
 init_file_identity();
 init_path();
 init_realpath();
 async function resolveOpenedFileRealPathForFd(fd, handleStat, ioPath) {
   const statOptions = typeof handleStat.dev === "bigint" || typeof handleStat.ino === "bigint" ? { bigint: true } : undefined;
-  const fdCandidates = process.platform === "linux" ? [`/proc/self/fd/${fd}`, `/dev/fd/${fd}`] : [];
+  const fdCandidates = process.platform === "linux" || process.platform === "android" ? [`/proc/self/fd/${fd}`, `/dev/fd/${fd}`] : [];
   for (const fdPath of fdCandidates) {
     try {
-      const fdLink = fdPath.startsWith("/proc/") ? fsSync34.readlinkSync(fdPath) : undefined;
+      const fdLink = fdPath.startsWith("/proc/") ? fsSync35.readlinkSync(fdPath) : undefined;
       const fdRealPath = fdLink !== undefined && !fdLink.endsWith(" (deleted)") ? fdLink : realpathSync.native(fdPath);
-      if (!path58.isAbsolute(fdRealPath))
+      if (!path60.isAbsolute(fdRealPath))
         continue;
-      const fdRealStat = statOptions ? fsSync34.statSync(fdRealPath, statOptions) : fsSync34.statSync(fdRealPath);
+      const fdRealStat = statOptions ? fsSync35.statSync(fdRealPath, statOptions) : fsSync35.statSync(fdRealPath);
       if (sameFileIdentity(handleStat, fdRealStat)) {
         return { realPath: fdRealPath, stat: fdRealStat };
       }
@@ -17829,7 +18130,7 @@ async function resolveOpenedFileRealPathForFd(fd, handleStat, ioPath) {
   }
   try {
     const ioRealPath = realpathSync.native(ioPath);
-    const ioRealStat = statOptions ? fsSync34.statSync(ioRealPath, statOptions) : fsSync34.statSync(ioRealPath);
+    const ioRealStat = statOptions ? fsSync35.statSync(ioRealPath, statOptions) : fsSync35.statSync(ioRealPath);
     if (sameFileIdentity(handleStat, ioRealStat)) {
       return { realPath: ioRealPath, stat: ioRealStat };
     }
@@ -17850,7 +18151,7 @@ async function resolveOpenedFileRealPathForFd(fd, handleStat, ioPath) {
 async function resolveOpenedFileRealPathFromParent(handleStat, ioPath, statOptions) {
   let parentReal;
   try {
-    parentReal = realpathSync.native(path58.dirname(ioPath));
+    parentReal = realpathSync.native(path60.dirname(ioPath));
   } catch (err) {
     if (isNotFoundPathError(err)) {
       return null;
@@ -17859,7 +18160,7 @@ async function resolveOpenedFileRealPathFromParent(handleStat, ioPath, statOptio
   }
   let entries;
   try {
-    entries = await fs63.readdir(parentReal);
+    entries = await fs65.readdir(parentReal);
   } catch (err) {
     if (isNotFoundPathError(err)) {
       return null;
@@ -17867,12 +18168,12 @@ async function resolveOpenedFileRealPathFromParent(handleStat, ioPath, statOptio
     throw err;
   }
   for (const entry of entries.toSorted()) {
-    const candidatePath = path58.join(parentReal, entry);
+    const candidatePath = path60.join(parentReal, entry);
     try {
-      const candidateStat = statOptions ? fsSync34.lstatSync(candidatePath, statOptions) : fsSync34.lstatSync(candidatePath);
+      const candidateStat = statOptions ? fsSync35.lstatSync(candidatePath, statOptions) : fsSync35.lstatSync(candidatePath);
       if (candidateStat.isFile() && sameFileIdentity(handleStat, candidateStat)) {
         const realPath = realpathSync.native(candidatePath);
-        const stat = statOptions ? fsSync34.statSync(realPath, statOptions) : fsSync34.statSync(realPath);
+        const stat = statOptions ? fsSync35.statSync(realPath, statOptions) : fsSync35.statSync(realPath);
         if (sameFileIdentity(handleStat, stat))
           return { realPath, stat };
       }
@@ -17891,6 +18192,7 @@ init_native_config();
 init_path();
 
 // node_modules/@openclaw/fs-safe/dist/read-opened-file.js
+init_bounded_read();
 init_errors();
 async function readOpenedFileSafely(params) {
   const maxBytes = normalizeMaxBytes(params.maxBytes);
@@ -17917,8 +18219,8 @@ init_directory_mode_node();
 init_errors();
 init_native();
 init_native_binding();
-import fs64 from "node:fs";
-import path59 from "node:path";
+import fs66 from "node:fs";
+import path61 from "node:path";
 init_path();
 init_realpath();
 init_root_errors();
@@ -17926,7 +18228,7 @@ init_safe_path_segment();
 init_strict_file_identity();
 init_test_hooks();
 init_windows_path_alias();
-var __addDisposableResource5 = function(env, value, async) {
+var __addDisposableResource5 = (0, function(env, value, async) {
   if (value !== null && value !== undefined) {
     if (typeof value !== "object" && typeof value !== "function")
       throw new TypeError("Object expected.");
@@ -17958,8 +18260,8 @@ var __addDisposableResource5 = function(env, value, async) {
     env.stack.push({ async: true });
   }
   return value;
-};
-var __disposeResources5 = function(SuppressedError2) {
+});
+var __disposeResources5 = /* @__PURE__ */ function(SuppressedError2) {
   return function(env) {
     function fail(e) {
       env.error = env.hasError ? new SuppressedError2(e, env.error, "An error was suppressed during disposal.") : e;
@@ -18007,17 +18309,17 @@ function tryMkdirNativeParents(root, relativePath, mode) {
 function mkdirOrdinaryNativeParents(root, relativePath, mode) {
   if (getFsSafeTestHooks()?.beforeRootFallbackMutation)
     return false;
-  const segments = relativePath.split(path59.sep === "\\" ? /[\\/]/ : "/");
+  const segments = relativePath.split(path61.sep === "\\" ? /[\\/]/ : "/");
   if (segments.length < 2 || segments.some((segment) => !isSafePathSegment(segment, { allowDotPrefix: true }) || segment.endsWith(".")))
     return false;
   let rootStat;
   assertRootIdentityCurrentSync(root, (stat) => {
     rootStat = stat;
   });
-  const target = path59.join(root.rootReal, ...segments);
-  const parentPath = path59.dirname(target);
+  const target = path61.join(root.rootReal, ...segments);
+  const parentPath = path61.dirname(target);
   try {
-    const child = fs64.lstatSync(pathForWindowsFilesystem(target), { throwIfNoEntry: false });
+    const child = fs66.lstatSync(pathForWindowsFilesystem(target), { throwIfNoEntry: false });
     if (child && (!child.isDirectory() || realpathSync.native(pathForWindowsFilesystem(target)) !== target))
       return false;
   } catch {
@@ -18045,7 +18347,7 @@ function mkdirMissingParents(root, segments, rootStat, mode) {
   let parentPath;
   let parentIdentity;
   for (;; ) {
-    parentPath = path59.join(root.rootReal, ...segments.slice(0, parentDepth));
+    parentPath = path61.join(root.rootReal, ...segments.slice(0, parentDepth));
     try {
       parentIdentity = inspectDirectoryIdentitySync(parentPath, undefined, parentDepth === 0 ? rootStat : undefined);
       if (realpathSync.native(pathForWindowsFilesystem(parentPath)) !== parentPath)
@@ -18078,12 +18380,12 @@ function mkdirMissingParents(root, segments, rootStat, mode) {
         if (errors.length)
           throw new AggregateError(errors, "mkdir directory close failed");
       } }, false);
-      const flags = (mode === undefined ? nodeDirectorySearchOnlyFlags()?.flags ?? fs64.constants.O_RDONLY : fs64.constants.O_RDONLY) | (fs64.constants.O_DIRECTORY ?? 0) | (fs64.constants.O_NOFOLLOW ?? 0);
+      const flags = (mode === undefined ? nodeDirectorySearchOnlyFlags()?.flags ?? fs66.constants.O_RDONLY : fs66.constants.O_RDONLY) | (fs66.constants.O_DIRECTORY ?? 0) | (fs66.constants.O_NOFOLLOW ?? 0);
       let current = rootOwner.fd;
       if (parentDepth > 0) {
         current = binding.openBeneath(rootOwner.fd, segments.slice(0, parentDepth).join("/"), flags).fd;
         directories.push({ fd: current, pathname: parentPath });
-        inspectFileIdentitySync(() => fs64.fstatSync(current, { bigint: true }), parentIdentity);
+        inspectFileIdentitySync(() => fs66.fstatSync(current, { bigint: true }), parentIdentity);
       }
       const assertCurrent = () => {
         assertRootIdentityCurrentSync(root);
@@ -18097,7 +18399,7 @@ function mkdirMissingParents(root, segments, rootStat, mode) {
           created: binding.mkdirChildBeneath(current, segment, mode ?? 511),
           fd: binding.openBeneath(current, segment, flags).fd
         };
-        parentPath = path59.join(parentPath, segment);
+        parentPath = path61.join(parentPath, segment);
         directories.push({ fd: child.fd, pathname: parentPath });
         assertCurrent();
         if (mode !== undefined && child.created) {
@@ -18122,8 +18424,8 @@ function mkdirMissingParents(root, segments, rootStat, mode) {
 function mkdirExistingParent(root, segments, parentIdentity, mode) {
   const env_2 = { stack: [], error: undefined, hasError: false };
   try {
-    const target = path59.join(root.rootReal, ...segments);
-    const parentPath = path59.dirname(target);
+    const target = path61.join(root.rootReal, ...segments);
+    const parentPath = path61.dirname(target);
     const binding = getNativeBinding("openBeneath", "mkdirChildBeneath");
     if (!binding?.openBeneath || !binding.mkdirChildBeneath) {
       throw new FsSafeError("helper-unavailable", "native confined creation is unavailable");
@@ -18133,13 +18435,13 @@ function mkdirExistingParent(root, segments, parentIdentity, mode) {
       rootIdentity: root.rootIdentity
     }), false);
     verifyMkdirDirectory(binding, rootOwner.fd, root.rootReal);
-    const flags = (mode === undefined ? nodeDirectorySearchOnlyFlags()?.flags ?? fs64.constants.O_RDONLY : fs64.constants.O_RDONLY) | (fs64.constants.O_DIRECTORY ?? 0) | (fs64.constants.O_NOFOLLOW ?? 0);
+    const flags = (mode === undefined ? nodeDirectorySearchOnlyFlags()?.flags ?? fs66.constants.O_RDONLY : fs66.constants.O_RDONLY) | (fs66.constants.O_DIRECTORY ?? 0) | (fs66.constants.O_NOFOLLOW ?? 0);
     const close = captureNativeFdClose(binding);
     const parent = binding.openBeneath(rootOwner.fd, segments.slice(0, -1).join("/"), flags).fd;
     const parentOwner = __addDisposableResource5(env_2, { [Symbol.dispose]() {
       close(parent);
     } }, false);
-    inspectFileIdentitySync(() => fs64.fstatSync(parent, { bigint: true }), parentIdentity);
+    inspectFileIdentitySync(() => fs66.fstatSync(parent, { bigint: true }), parentIdentity);
     verifyMkdirDirectory(binding, parent, parentPath);
     assertRootIdentityCurrentSync(root);
     const name = segments.at(-1);
@@ -18173,7 +18475,7 @@ function mkdirExistingParent(root, segments, parentIdentity, mode) {
 
 // node_modules/@openclaw/fs-safe/dist/root-remove-receipt.js
 init_path();
-import path60 from "node:path";
+import path62 from "node:path";
 
 class RemovalPathReceipts {
   rootStat;
@@ -18187,7 +18489,7 @@ class RemovalPathReceipts {
       directories.set(dir, { path: dir, stat });
   }
   complete(rootReal, targetPath) {
-    const parentPath = path60.dirname(targetPath);
+    const parentPath = path62.dirname(targetPath);
     if (!this.rootStat || !isPathInside(rootReal, parentPath))
       return;
     const directories = [];
@@ -18197,7 +18499,7 @@ class RemovalPathReceipts {
       if (!directory)
         return;
       directories.push(directory);
-      const parent = path60.dirname(current);
+      const parent = path62.dirname(current);
       if (parent === current)
         return;
       current = parent;
@@ -18207,16 +18509,20 @@ class RemovalPathReceipts {
   }
 }
 
+// node_modules/@openclaw/fs-safe/dist/root-impl.js
+init_root_boundary();
+
 // node_modules/@openclaw/fs-safe/dist/root-directory-list.js
 init_directory_guard();
 init_errors();
 import { isUtf8 } from "node:buffer";
-import fsSync35 from "node:fs";
-import fs65 from "node:fs/promises";
-import path61 from "node:path";
+import fsSync36 from "node:fs";
+import fs67 from "node:fs/promises";
+import path63 from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 init_path();
 init_root_errors();
+init_root_boundary();
 init_realpath();
 init_strict_file_identity();
 init_test_hooks();
@@ -18228,9 +18534,9 @@ function directoryEntryName(bytes) {
   return bytes.toString("utf8");
 }
 async function readDirectoryNames(directory) {
-  const names = await fs65.readdir(directory);
+  const names = await fs67.readdir(directory);
   if (names.some((name) => name.includes("�"))) {
-    return (await fs65.readdir(directory, { encoding: "buffer" })).map(directoryEntryName);
+    return (await fs67.readdir(directory, { encoding: "buffer" })).map(directoryEntryName);
   }
   return names;
 }
@@ -18239,7 +18545,7 @@ async function readDirectoryEntryName(handle, synchronous = false) {
   return entry === null ? undefined : directoryEntryName(Buffer.isBuffer(entry) ? entry : entry.name);
 }
 function openDirectoryNames(directory) {
-  return fs65.opendir(directory, { bufferSize: 1, encoding: "buffer" });
+  return fs67.opendir(directory, { bufferSize: 1, encoding: "buffer" });
 }
 function pathStatFromStats(stat, name) {
   const mtimeMs = typeof stat.mtimeMs === "bigint" ? "mtimeNs" in stat && typeof stat.mtimeNs === "bigint" ? Number(stat.mtimeNs) / 1e6 : stat.mtime.getTime() : stat.mtimeMs;
@@ -18392,8 +18698,8 @@ async function listGuardedDirectoryPath(root, guard, withFileTypes, receipt) {
       await beforeObservation(guard.realPath, withFileTypes);
     const names = (await readDirectoryNames(guard.realPath)).sort();
     if (withFileTypes) {
-      const prefix = guard.realPath.endsWith(path61.sep) ? guard.realPath : `${guard.realPath}${path61.sep}`;
-      entries = names.map((name) => pathStatFromStats(fsSync35.lstatSync(`${prefix}${name}`, { bigint: true }), name));
+      const prefix = guard.realPath.endsWith(path63.sep) ? guard.realPath : `${guard.realPath}${path63.sep}`;
+      entries = names.map((name) => pathStatFromStats(fsSync36.lstatSync(`${prefix}${name}`, { bigint: true }), name));
     } else {
       entries = names;
     }
@@ -18477,7 +18783,7 @@ async function openRootDirectoryListing(root, directory, options, receipt) {
       }
       await close();
     } else {
-      names = (await fs65.readdir(guard.realPath, { encoding: "buffer" })).map(directoryEntryName);
+      names = (await fs67.readdir(guard.realPath, { encoding: "buffer" })).map(directoryEntryName);
     }
     await assertCurrent();
     names?.sort();
@@ -18508,7 +18814,7 @@ async function openRootDirectoryListing(root, directory, options, receipt) {
     preparedIndex = 0;
     while (true) {
       try {
-        const entry = pathStatFromStats(fsSync35.lstatSync(path61.join(guard.realPath, name), { bigint: true }), name);
+        const entry = pathStatFromStats(fsSync36.lstatSync(path63.join(guard.realPath, name), { bigint: true }), name);
         prepared.push(entry);
         if (entry.isDirectory || entry.isSymbolicLink || prepared.length >= (options.metadataBatchSize ?? METADATA_BATCH_SIZE))
           break;
@@ -18576,12 +18882,12 @@ async function openRootDirectoryListing(root, directory, options, receipt) {
             return;
           if (!options.admitEntry())
             return { kind: "limit", name };
-          const pathname = previousPaths?.get(name) ?? path61.join(guard.realPath, name);
+          const pathname = previousPaths?.get(name) ?? path63.join(guard.realPath, name);
           if (options.exactIdentity)
             paths.names.set(name, pathname);
           let observed;
           try {
-            const stat = options.exactIdentity ? inspectFileIdentitySync(() => fsSync35.lstatSync(pathname, { bigint: true })) : fsSync35.lstatSync(pathname, { bigint: true });
+            const stat = options.exactIdentity ? inspectFileIdentitySync(() => fsSync36.lstatSync(pathname, { bigint: true })) : fsSync36.lstatSync(pathname, { bigint: true });
             observed = { stat, ...options.exactIdentity ? { identity: { dev: stat.dev, ino: stat.ino } } : {} };
           } catch (error) {
             await assertCurrent();
@@ -18609,8 +18915,8 @@ async function openRootDirectoryListing(root, directory, options, receipt) {
 init_errors();
 init_file_observation();
 init_path();
-import fsSync36 from "node:fs";
-import path62 from "node:path";
+import fsSync37 from "node:fs";
+import path64 from "node:path";
 init_root_errors();
 init_strict_file_identity();
 init_stat_observation();
@@ -18656,13 +18962,13 @@ async function statResolvedPathInRoot(root, resolvedPath, receipt) {
             throw new FsSafeError("path-mismatch", "file observation receipt does not match target");
           }
         } else {
-          const guardPath = resolvedPath === root.rootReal ? root.rootReal : path62.dirname(resolvedPath);
+          const guardPath = resolvedPath === root.rootReal ? root.rootReal : path64.dirname(resolvedPath);
           parentGuard = guardPath === root.rootReal && root.rootGuard ? root.rootGuard : await createRootDirectoryObservationGuard(root, guardPath);
           try {
             const beforeInitialObservation = getFsSafeTestHooks()?.beforeRootStatInitialObservation;
             if (beforeInitialObservation)
               await beforeInitialObservation(resolvedPath);
-            expected = inspectFileIdentitySync(() => fsSync36.lstatSync(resolvedPath, { bigint: true }));
+            expected = inspectFileIdentitySync(() => fsSync37.lstatSync(resolvedPath, { bigint: true }));
             if (expected.isSymbolicLink()) {
               throw new FsSafeError("path-mismatch", "file changed during operation");
             }
@@ -18679,7 +18985,7 @@ async function statResolvedPathInRoot(root, resolvedPath, receipt) {
         let sample, samples = 0;
         const comparison = fileObservation();
         const inspect = (bigint = true) => {
-          sample = bigint ? fsSync36.lstatSync(resolvedPath, { bigint: true }) : fsSync36.lstatSync(resolvedPath);
+          sample = bigint ? fsSync37.lstatSync(resolvedPath, { bigint: true }) : fsSync37.lstatSync(resolvedPath);
           samples += 1;
           return sample;
         };
@@ -18786,7 +19092,7 @@ function stringifyJsonDocument(value, replacer, space) {
 
 // node_modules/@openclaw/fs-safe/dist/root-walk.js
 init_errors();
-import path63 from "node:path";
+import path65 from "node:path";
 function filterEntry(options, entry) {
   if (entry.kind === "symlink") {
     return options.symlinkPolicy === "include" ? options.entryFilter?.(entry) ?? "include" : "skip";
@@ -18862,7 +19168,7 @@ function walkRoot(root, relativePath, options) {
       const noFollowChildSymlinks = depth > 0 && options.symlinkPolicy !== "follow-within-root";
       const includeChild = depth > 0 && options.symlinkPolicy === "include";
       const resolution = {
-        absolutePath: admittedChildPath ?? path63.resolve(root.rootReal, expandedDirectory),
+        absolutePath: admittedChildPath ?? path65.resolve(root.rootReal, expandedDirectory),
         rootPath: root.rootReal,
         rootCanonicalPath: root.rootReal,
         boundaryLabel: "root walk",
@@ -18898,7 +19204,7 @@ function walkRoot(root, relativePath, options) {
       }
       visitedDirectories.add(resolvedDirectory.canonicalPath);
       options.signal?.throwIfAborted();
-      const listingDirectory = path63.relative(root.rootReal, resolvedDirectory.canonicalPath).split(path63.sep).join(path63.posix.sep);
+      const listingDirectory = path65.relative(root.rootReal, resolvedDirectory.canonicalPath).split(path65.sep).join(path65.posix.sep);
       if (depth === 0 && expandedDirectory !== directory)
         directory = listingDirectory;
       listing = await root.list(`./${listingDirectory}`, {
@@ -18914,7 +19220,7 @@ function walkRoot(root, relativePath, options) {
     let failed = false;
     let operationError;
     try {
-      const relativeDirectory = path63.posix.normalize(directory.split(path63.sep).join(path63.posix.sep));
+      const relativeDirectory = path65.posix.normalize(directory.split(path65.sep).join(path65.posix.sep));
       const childPrefix = relativeDirectory === "." || relativeDirectory === "./" ? "" : relativeDirectory.endsWith("/") ? relativeDirectory : `${relativeDirectory}/`;
       while (true) {
         let next;
@@ -18940,7 +19246,7 @@ function walkRoot(root, relativePath, options) {
           continue;
         if (kind === "symlink" && options.symlinkPolicy === "follow-within-root") {
           const resolved = await resolveRootPath2({
-            absolutePath: path63.resolve(root.rootReal, child),
+            absolutePath: path65.resolve(root.rootReal, child),
             rootPath: root.rootReal,
             rootCanonicalPath: root.rootReal,
             boundaryLabel: "root walk"
@@ -18948,7 +19254,7 @@ function walkRoot(root, relativePath, options) {
           if (!resolved.exists) {
             continue;
           }
-          const target = await root.stat(`./${path63.relative(root.rootReal, resolved.canonicalPath)}`);
+          const target = await root.stat(`./${path65.relative(root.rootReal, resolved.canonicalPath)}`);
           kind = target.isDirectory ? "directory" : target.isFile ? "file" : "other";
           size = target.size;
         }
@@ -18981,7 +19287,7 @@ function walkRoot(root, relativePath, options) {
           yield onLimit(child);
           return;
         }
-        yield* visit(child, depth + 1, options.symlinkPolicy === "include" ? path63.join(canonicalDirectory, name) : undefined);
+        yield* visit(child, depth + 1, options.symlinkPolicy === "include" ? path65.join(canonicalDirectory, name) : undefined);
         if (truncated)
           return;
       }
@@ -19005,9 +19311,9 @@ function walkRoot(root, relativePath, options) {
 
 // node_modules/@openclaw/fs-safe/dist/root-remove.js
 init_directory_guard();
-import fsSync38 from "node:fs";
-import fs66 from "node:fs/promises";
-import path64 from "node:path";
+import fsSync39 from "node:fs";
+import fs68 from "node:fs/promises";
+import path66 from "node:path";
 init_errors();
 init_file_identity();
 init_path();
@@ -19018,7 +19324,7 @@ init_directory_guard();
 init_errors();
 init_realpath();
 init_root_errors();
-import fsSync37 from "node:fs";
+import fsSync38 from "node:fs";
 var MAX_SAFE_DIRECTORY_IDENTITY = BigInt(Number.MAX_SAFE_INTEGER);
 function identityMismatch(cause) {
   return new FsSafeError("path-mismatch", "removal ancestor identity changed or could not be verified", errorCauseOptions(cause));
@@ -19059,7 +19365,7 @@ function assertExactObservation(stat, expected, platform) {
     throw identityMismatch();
 }
 function assertNumericObservation(assertion) {
-  const stat = fsSync37.lstatSync(assertion.path);
+  const stat = fsSync38.lstatSync(assertion.path);
   assertDirectoryType(stat);
   if (!Number.isSafeInteger(stat.dev) || stat.dev < 0 || !Number.isSafeInteger(stat.ino) || stat.ino < 0) {
     throw identityMismatch();
@@ -19080,7 +19386,7 @@ function assertNumericObservation(assertion) {
     throw identityMismatch();
   }
   if (unknown) {
-    assertExactObservation(fsSync37.lstatSync(assertion.path, { bigint: true }), assertion, assertion.platform);
+    assertExactObservation(fsSync38.lstatSync(assertion.path, { bigint: true }), assertion, assertion.platform);
   }
 }
 function assertRemovalDirectoryCurrent(assertion) {
@@ -19099,7 +19405,7 @@ init_strict_file_identity();
 init_test_hooks();
 var DEFAULT_MAX_ENTRIES = 1e5;
 var DEFAULT_MAX_DEPTH = 64;
-var nonrecursiveRemovalKind = Symbol("nonrecursive removal kind");
+var nonrecursiveRemovalKind = /* @__PURE__ */ Symbol("nonrecursive removal kind");
 function validateRemoveOptions(options) {
   if (options.order !== undefined && options.order !== "filesystem" && options.order !== "sorted") {
     throw new TypeError("remove order must be filesystem or sorted");
@@ -19158,7 +19464,7 @@ async function assertMissingRemovalPrefixCurrent(rootGuard, intermediates) {
   }
 }
 async function captureNonrecursiveRemovalAdmission(root, targetPath, options, receipts) {
-  const parentPath = path64.dirname(targetPath);
+  const parentPath = path66.dirname(targetPath);
   if (!isPathInside(root.rootReal, parentPath)) {
     throw new FsSafeError("path-mismatch", "removal parent is outside the retained root");
   }
@@ -19191,12 +19497,12 @@ async function captureNonrecursiveRemovalAdmission(root, targetPath, options, re
   }
   const intermediates = [];
   const retainedDirectories = retained?.directories;
-  const freshSegments = retainedDirectories ? undefined : path64.relative(root.rootReal, parentPath).split(path64.sep).filter(Boolean).slice(0, -1);
+  const freshSegments = retainedDirectories ? undefined : path66.relative(root.rootReal, parentPath).split(path66.sep).filter(Boolean).slice(0, -1);
   const intermediateCount = retainedDirectories ? Math.max(0, retainedDirectories.length - 1) : freshSegments.length;
   let freshAncestor = root.rootReal;
   for (let index = 0;index < intermediateCount; index += 1) {
     const retainedDirectory = retainedDirectories?.[index];
-    const ancestor = retainedDirectory?.path ?? (freshAncestor = path64.join(freshAncestor, freshSegments[index]));
+    const ancestor = retainedDirectory?.path ?? (freshAncestor = path66.join(freshAncestor, freshSegments[index]));
     try {
       const stat = inspectDirectoryIdentitySync(ancestor, undefined, retainedDirectory?.stat);
       intermediates.push(createRemovalDirectoryAssertion(ancestor, stat));
@@ -19276,8 +19582,8 @@ async function removeOne(root, targetPath, options, receipts) {
     throw normalizeRemoveGuardError(error);
   }
   try {
-    const identity = options.assertBeforeMutation ? inspectFileIdentitySync(() => fsSync38.lstatSync(targetPath, { bigint: true })) : undefined;
-    const isDirectory = (identity ?? fsSync38.lstatSync(targetPath)).isDirectory();
+    const identity = options.assertBeforeMutation ? inspectFileIdentitySync(() => fsSync39.lstatSync(targetPath, { bigint: true })) : undefined;
+    const isDirectory = (identity ?? fsSync39.lstatSync(targetPath)).isDirectory();
     if (!isDirectory && options[nonrecursiveRemovalKind] === "directory") {
       throw new FsSafeError("path-mismatch", "store entry is no longer a directory");
     }
@@ -19287,10 +19593,10 @@ async function removeOne(root, targetPath, options, receipts) {
     if (identity) {
       assertNotAborted(options.signal);
       admission.assertCurrent();
-      inspectFileIdentitySync(() => fsSync38.lstatSync(targetPath, { bigint: true }), identity);
+      inspectFileIdentitySync(() => fsSync39.lstatSync(targetPath, { bigint: true }), identity);
       assertFinalSymlinkRejected(targetPath, options.mutationSymlinks !== undefined);
     }
-    await (isDirectory ? fs66.rmdir(targetPath) : fs66.unlink(targetPath));
+    await (isDirectory ? fs68.rmdir(targetPath) : fs68.unlink(targetPath));
   } catch (error) {
     if (!(options.force && isNotFoundPathError(error)))
       throw normalizeRemovePathError(error);
@@ -19313,7 +19619,7 @@ async function removePathInRootFallback(root, targetPath, options, receipts) {
   const details = (target, phase) => ({
     operation: "remove",
     phase,
-    relativePath: path64.relative(targetPath, target)
+    relativePath: path66.relative(targetPath, target)
   });
   let examined = 0;
   const rootGuard = await createAsyncDirectoryGuard(root.rootReal, { bigint: true });
@@ -19323,9 +19629,9 @@ async function removePathInRootFallback(root, targetPath, options, receipts) {
     createRemovalDirectoryAssertion(rootGuard.dir, rootGuard.stat, rootGuard.realPath)
   ];
   let ancestor = root.rootReal;
-  const parentRelative = path64.relative(root.rootReal, path64.dirname(targetPath));
-  for (const segment of parentRelative.split(path64.sep).filter(Boolean)) {
-    ancestor = path64.join(ancestor, segment);
+  const parentRelative = path66.relative(root.rootReal, path66.dirname(targetPath));
+  for (const segment of parentRelative.split(path66.sep).filter(Boolean)) {
+    ancestor = path66.join(ancestor, segment);
     let guard;
     try {
       guard = await createAsyncDirectoryGuard(ancestor, { bigint: true });
@@ -19355,7 +19661,7 @@ async function removePathInRootFallback(root, targetPath, options, receipts) {
   const inspect = (target, expected) => {
     assertCurrent();
     try {
-      return inspectFileIdentitySync(() => fsSync38.lstatSync(target, { bigint: true }), expected);
+      return inspectFileIdentitySync(() => fsSync39.lstatSync(target, { bigint: true }), expected);
     } catch (error) {
       if (options.force && isNotFoundPathError(error))
         return;
@@ -19395,7 +19701,7 @@ async function removePathInRootFallback(root, targetPath, options, receipts) {
       try {
         assertCurrent();
         assertNotAborted(options.signal);
-        const handle = await fs66.opendir(target, { bufferSize: 1 }).catch((error) => {
+        const handle = await fs68.opendir(target, { bufferSize: 1 }).catch((error) => {
           if (options.force && isNotFoundPathError(error)) {
             assertNotAborted(options.signal);
             return;
@@ -19410,7 +19716,7 @@ async function removePathInRootFallback(root, targetPath, options, receipts) {
             if (names && maxEntries === Infinity) {
               assertCurrent();
               assertNotAborted(options.signal);
-              const snapshot = await fs66.readdir(target).catch((error) => {
+              const snapshot = await fs68.readdir(target).catch((error) => {
                 if (options.force && isNotFoundPathError(error))
                   return;
                 throw normalizeRemovePathError(error, details(target, "enumerate"));
@@ -19443,19 +19749,19 @@ async function removePathInRootFallback(root, targetPath, options, receipts) {
                 if (names) {
                   if (examined >= maxEntries) {
                     throw new FsSafeError("too-large", "recursive removal budget exceeded", {
-                      details: details(path64.join(target, entry.name), "enumerate")
+                      details: details(path66.join(target, entry.name), "enumerate")
                     });
                   }
                   examined += 1;
                   names.push(entry.name);
                 } else {
-                  await visit(path64.join(target, entry.name), depth + 1);
+                  await visit(path66.join(target, entry.name), depth + 1);
                 }
               }
             }
             if (names) {
               for (const name of names.sort()) {
-                await visit(path64.join(target, name), depth + 1, true);
+                await visit(path66.join(target, name), depth + 1, true);
               }
             }
           } catch (error) {
@@ -19492,7 +19798,7 @@ async function removePathInRootFallback(root, targetPath, options, receipts) {
       assertFinalSymlinkRejected(target, options.mutationSymlinks !== undefined, details(target, "remove"));
     }
     try {
-      await (initial.isDirectory() ? fs66.rmdir(target) : fs66.unlink(target));
+      await (initial.isDirectory() ? fs68.rmdir(target) : fs68.unlink(target));
     } catch (error) {
       if (!(options.force && isNotFoundPathError(error))) {
         throw normalizeRemovePathError(error, details(target, "remove"));
@@ -19506,8 +19812,8 @@ async function removePathInRootFallback(root, targetPath, options, receipts) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-remove-native.js
-import fs67 from "node:fs";
-import path65 from "node:path";
+import fs69 from "node:fs";
+import path67 from "node:path";
 import { scheduler } from "node:timers/promises";
 init_errors();
 init_native();
@@ -19547,7 +19853,7 @@ async function removeNativeLeaf(binding, parent, target, options, boundary, root
   }
   if (options.denyMutations)
     await assertMutationNotDenied(target, options.denyMutations, { protectAncestors: true });
-  const name = path65.basename(target);
+  const name = path67.basename(target);
   const observe = (expected) => {
     assertNotAborted();
     if (!rootGuardCurrent)
@@ -19625,11 +19931,11 @@ async function removePathInRootNative(root, target, options, receipts) {
   let operationError;
   let failed = false;
   try {
-    const parentPath = path65.dirname(target);
+    const parentPath = path67.dirname(target);
     if (!isPathInside(root.rootReal, parentPath))
       throw new FsSafeError("outside-workspace", "removal parent is outside root");
     try {
-      parent = parentPath === root.rootReal ? borrowNativeRootParent(rootAdmission) : await openNativeParentAdmission(binding, rootAdmission, path65.relative(root.rootReal, parentPath).split(path65.sep).join("/"), "native-directory");
+      parent = parentPath === root.rootReal ? borrowNativeRootParent(rootAdmission) : await openNativeParentAdmission(binding, rootAdmission, path67.relative(root.rootReal, parentPath).split(path67.sep).join("/"), "native-directory");
     } catch (error) {
       assertRootIdentityCurrentSync(root);
       boundary.assertCurrent();
@@ -19643,7 +19949,7 @@ async function removePathInRootNative(root, target, options, receipts) {
       if (options.recursive) {
         boundary.assertCurrent();
         try {
-          initialEntry = inspect(parent.fd, path65.basename(target));
+          initialEntry = inspect(parent.fd, path67.basename(target));
         } catch (error) {
           boundary.assertCurrent();
           if (!(options.force && isNotFoundPathError(error)))
@@ -19654,7 +19960,7 @@ async function removePathInRootNative(root, target, options, receipts) {
             unavailable5();
           initialDirectoryAttempted = true;
           try {
-            initialDirectory = openDirectory(parent.fd, path65.basename(target), initialEntry.dev, initialEntry.ino);
+            initialDirectory = openDirectory(parent.fd, path67.basename(target), initialEntry.dev, initialEntry.ino);
           } catch (error) {
             boundary.assertCurrent();
             const code = error?.code;
@@ -19706,7 +20012,7 @@ async function removePathInRootNative(root, target, options, receipts) {
     let examined = 0;
     const details = (entryPath, phase) => ({
       operation: "remove",
-      relativePath: path65.relative(target, entryPath),
+      relativePath: path67.relative(target, entryPath),
       phase
     });
     async function beforeMutation(entryPath) {
@@ -19786,7 +20092,7 @@ async function removePathInRootNative(root, target, options, receipts) {
         if (directory) {
           let failure;
           try {
-            const stat = fs67.fstatSync(directory.fd, { bigint: true });
+            const stat = fs69.fstatSync(directory.fd, { bigint: true });
             const read = () => {
               try {
                 return directory.read();
@@ -19804,17 +20110,17 @@ async function removePathInRootNative(root, target, options, receipts) {
                   assertCurrent();
                   if (examined >= maxEntries)
                     throw new FsSafeError("too-large", "recursive removal budget exceeded", {
-                      details: details(path65.join(entryPath, child), "enumerate")
+                      details: details(path67.join(entryPath, child), "enumerate")
                     });
                   examined++;
                   names.push(child);
                 }
                 for (const child of names.sort())
-                  await visit(directory.fd, child, path65.join(entryPath, child), depth + 1, true);
+                  await visit(directory.fd, child, path67.join(entryPath, child), depth + 1, true);
               } else {
                 for (let child = read();child !== null; child = read()) {
                   await scheduler.yield();
-                  await visit(directory.fd, child, path65.join(entryPath, child), depth + 1);
+                  await visit(directory.fd, child, path67.join(entryPath, child), depth + 1);
                 }
               }
             } finally {
@@ -19856,7 +20162,7 @@ async function removePathInRootNative(root, target, options, receipts) {
       assertTraversalCurrent();
       assertNotAborted();
     }
-    await visit(admitted.fd, path65.basename(target), target, 0);
+    await visit(admitted.fd, path67.basename(target), target, 0);
   }
 }
 
@@ -19864,10 +20170,11 @@ async function removePathInRootNative(root, target, options, receipts) {
 init_directory_guard();
 init_errors();
 init_file_identity();
-import fsSync39 from "node:fs";
-import fs68 from "node:fs/promises";
+import fsSync40 from "node:fs";
+import fs70 from "node:fs/promises";
 init_path();
 init_root_errors();
+init_root_boundary();
 async function verifyRootWritePublication(params) {
   try {
     await params.verify();
@@ -19904,7 +20211,7 @@ async function verifyAtomicWriteResult(params) {
     needsPathOpen ||= process.platform === "win32" && (stat.dev === 0n || stat.ino === 0n);
   };
   const assertDescriptor = (fd = params.fd) => {
-    const stat = fsSync39.fstatSync(fd, { bigint: true });
+    const stat = fsSync40.fstatSync(fd, { bigint: true });
     if (params.expectedIdentity.dev !== stat.dev || params.expectedIdentity.ino !== stat.ino) {
       throw new FsSafeError("path-mismatch", "descriptor changed during write");
     }
@@ -19923,7 +20230,7 @@ async function verifyAtomicWriteResult(params) {
       while (true) {
         const fd = opened?.fd ?? params.fd;
         const stat = assertDescriptor(fd);
-        assertPath(fsSync39.lstatSync(params.targetPath, { bigint: true }));
+        assertPath(fsSync40.lstatSync(params.targetPath, { bigint: true }));
         const { realPath, stat: resolvedStat } = await resolveOpenedFileRealPathForFd(fd, stat, params.targetPath);
         assertPath(resolvedStat);
         if (!admitPathInsideRoot({
@@ -19935,12 +20242,12 @@ async function verifyAtomicWriteResult(params) {
         }
         await assertAsyncDirectoryGuard(params.parentGuard);
         await assertRootIdentityCurrent(params.root);
-        assertPath(fsSync39.lstatSync(params.targetPath, { bigint: true }));
+        assertPath(fsSync40.lstatSync(params.targetPath, { bigint: true }));
         assertDescriptor(fd);
         if (opened || !needsPathOpen)
           break;
         assertNoUnsafeDeviceReadPath(params.targetPath);
-        opened = await fs68.open(params.targetPath, resolveReadOpenFlags()).catch((error) => {
+        opened = await fs70.open(params.targetPath, resolveReadOpenFlags()).catch((error) => {
           if (isSymlinkOpenError(error)) {
             throw new FsSafeError("symlink", "symlink open blocked", { cause: error });
           }
@@ -19963,8 +20270,9 @@ async function verifyAtomicWriteResult(params) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-write-publication.js
-import fsSync40 from "node:fs";
-import path66 from "node:path";
+init_bounded_read();
+import fsSync41 from "node:fs";
+import path68 from "node:path";
 init_errors();
 init_file_identity();
 async function finishRootFallbackWrite(params) {
@@ -19988,7 +20296,7 @@ async function finishRootFallbackWrite(params) {
   };
   try {
     if (compatibility) {
-      const current = fsSync40.lstatSync(params.targetPath, { bigint: true });
+      const current = fsSync41.lstatSync(params.targetPath, { bigint: true });
       if (current.isSymbolicLink() || !current.isFile()) {
         throw new FsSafeError("path-mismatch", "fallback target changed during write");
       }
@@ -20014,9 +20322,9 @@ async function finishRootFallbackWrite(params) {
       }
     }
     try {
-      const modeChange = process.platform !== "win32" || (fsSync40.fstatSync(handle.fd).mode & 128) !== (params.mode & 128);
+      const modeChange = process.platform !== "win32" || (fsSync41.fstatSync(handle.fd).mode & 128) !== (params.mode & 128);
       if (modeChange)
-        fsSync40.fchmodSync(handle.fd, params.mode);
+        fsSync41.fchmodSync(handle.fd, params.mode);
     } catch (error) {
       await cleanupPinnedFilePath({
         pathname: params.targetPath,
@@ -20030,7 +20338,7 @@ async function finishRootFallbackWrite(params) {
       await handle.sync();
     await verify();
     if (params.options.durable !== false) {
-      await syncDirectoryBestEffort(path66.dirname(params.targetPath));
+      await syncDirectoryBestEffort(path68.dirname(params.targetPath));
       if (compatibility)
         await verify();
     }
@@ -20070,10 +20378,11 @@ init_strict_file_identity();
 // node_modules/@openclaw/fs-safe/dist/root-move-noreplace.js
 init_directory_guard();
 init_errors();
-import fsSync41 from "node:fs";
-import path67 from "node:path";
+import fsSync42 from "node:fs";
+import path69 from "node:path";
 init_native();
 init_path();
+init_root_boundary();
 init_root_errors();
 init_strict_file_identity();
 init_test_hooks();
@@ -20127,7 +20436,7 @@ function nativeMoveNoReplace(binding, paths, expected, allowFallback, operation 
       }
     }
   }
-  if (!allowFallback || process.platform !== "linux" || !binding.moveNoReplaceFallback || !expected)
+  if (!allowFallback || process.platform !== "linux" && process.platform !== "android" || !binding.moveNoReplaceFallback || !expected)
     throw unavailable;
   try {
     binding.moveNoReplaceFallback(...paths, expected.dev, expected.ino);
@@ -20139,19 +20448,19 @@ function nativeMoveNoReplace(binding, paths, expected, allowFallback, operation 
 
 // node_modules/@openclaw/fs-safe/dist/root-move-noreplace.js
 function nativeParentRelativePath(rootReal, parentPath) {
-  const relative = path67.relative(rootReal, parentPath);
+  const relative = path69.relative(rootReal, parentPath);
   if (relative === "" || relative === ".")
     return "";
-  const firstSegment = relative.split(path67.sep)[0];
-  if (firstSegment === ".." || path67.isAbsolute(relative)) {
+  const firstSegment = relative.split(path69.sep)[0];
+  if (firstSegment === ".." || path69.isAbsolute(relative)) {
     throw outsideWorkspaceError();
   }
-  return relative.split(path67.sep).join(path67.posix.sep);
+  return relative.split(path69.sep).join(path69.posix.sep);
 }
 function admitMovePath(root, parent, basename) {
   const admitted = admitPathInsideRoot({
     rootPath: root.rootReal,
-    candidatePath: path67.join(parent.guard.realPath, basename),
+    candidatePath: path69.join(parent.guard.realPath, basename),
     rootIdentity: root.rootIdentity
   });
   if (!admitted)
@@ -20191,7 +20500,7 @@ function admitMoveSourceStat(stat) {
 async function movePathNative(root, params, paths, overwrite = false) {
   if (!overwrite)
     try {
-      fsSync41.lstatSync(paths.targetPath);
+      fsSync42.lstatSync(paths.targetPath);
       throw new FsSafeError("already-exists", "destination exists");
     } catch (error) {
       if (error instanceof FsSafeError)
@@ -20221,8 +20530,8 @@ async function movePathNative(root, params, paths, overwrite = false) {
     const beforeMutation = getFsSafeTestHooks()?.beforeRootFallbackMutation;
     if (beforeMutation)
       await beforeMutation("move", paths.targetPath);
-    const admittedSourcePath = admitMovePath(root, sourceParent, path67.basename(paths.sourcePath));
-    const admittedTargetPath = admitMovePath(root, targetParent, path67.basename(paths.targetPath));
+    const admittedSourcePath = admitMovePath(root, sourceParent, path69.basename(paths.sourcePath));
+    const admittedTargetPath = admitMovePath(root, targetParent, path69.basename(paths.targetPath));
     if (params.denyMutations) {
       await assertMutationNotDenied(admittedSourcePath, params.denyMutations, { protectAncestors: true });
       await assertMutationNotDenied(admittedTargetPath, params.denyMutations, { protectAncestors: true });
@@ -20244,9 +20553,9 @@ async function movePathNative(root, params, paths, overwrite = false) {
       if (admission !== rootParent)
         assertSyncDirectoryGuard(admission.guard);
     }
-    const sourceStat = overwrite || params.assertBeforeMutation || process.platform === "linux" && !params.requireNative ? inspectFileIdentitySync(() => admitMoveSourceStat(fsSync41.lstatSync(admittedSourcePath, { bigint: true })), paths.expectedSourceIdentity) : undefined;
+    const sourceStat = overwrite || params.assertBeforeMutation || (process.platform === "linux" || process.platform === "android") && !params.requireNative ? inspectFileIdentitySync(() => admitMoveSourceStat(fsSync42.lstatSync(admittedSourcePath, { bigint: true })), paths.expectedSourceIdentity) : undefined;
     if (!sourceStat)
-      admitMoveSourceStat(fsSync41.lstatSync(admittedSourcePath));
+      admitMoveSourceStat(fsSync42.lstatSync(admittedSourcePath));
     assertFinalSymlinkRejected(admittedTargetPath, params.mutationSymlinks !== undefined);
     params.assertBeforeMutation?.();
     if (params.assertBeforeMutation || params.mutationSymlinks === "reject") {
@@ -20274,7 +20583,7 @@ async function movePathNative(root, params, paths, overwrite = false) {
       ]) {
         if (original === undefined || expected === undefined)
           continue;
-        for (const absolutePath of new Set([path67.isAbsolute(original) ? original : `${root.rootWithSep}${original}`, selected])) {
+        for (const absolutePath of new Set([path69.isAbsolute(original) ? original : `${root.rootWithSep}${original}`, selected])) {
           const current = resolveRootPathSync2({
             absolutePath,
             rootPath: root.rootReal,
@@ -20290,18 +20599,18 @@ async function movePathNative(root, params, paths, overwrite = false) {
       }
     }
     if (sourceStat !== undefined) {
-      inspectFileIdentitySync(() => admitMoveSourceStat(fsSync41.lstatSync(admittedSourcePath, { bigint: true })), sourceStat);
+      inspectFileIdentitySync(() => admitMoveSourceStat(fsSync42.lstatSync(admittedSourcePath, { bigint: true })), sourceStat);
     }
     try {
       assertFinalSymlinkRejected(admittedTargetPath, params.mutationSymlinks !== undefined);
       if (overwrite)
-        binding.renameReplaceWithIdentity(sourceParent.fd, path67.basename(paths.sourcePath), targetParent.fd, path67.basename(paths.targetPath), sourceStat.dev, sourceStat.ino);
+        binding.renameReplaceWithIdentity(sourceParent.fd, path69.basename(paths.sourcePath), targetParent.fd, path69.basename(paths.targetPath), sourceStat.dev, sourceStat.ino);
       else
         nativeMoveNoReplace(binding, [
           sourceParent.fd,
-          path67.basename(paths.sourcePath),
+          path69.basename(paths.sourcePath),
           targetParent.fd,
-          path67.basename(paths.targetPath)
+          path69.basename(paths.targetPath)
         ], sourceStat, !params.requireNative);
     } catch (error) {
       if (isAlreadyExistsError(error) || !overwrite && error?.code === "ENOTEMPTY") {
@@ -20313,7 +20622,7 @@ async function movePathNative(root, params, paths, overwrite = false) {
       for (const admission of parentAdmissions)
         assertDirectoryGuard(admission.guard, "native");
       if (overwrite)
-        inspectFileIdentitySync(() => fsSync41.lstatSync(admittedTargetPath, { bigint: true }), sourceStat);
+        inspectFileIdentitySync(() => fsSync42.lstatSync(admittedTargetPath, { bigint: true }), sourceStat);
     } catch (error) {
       throw normalizePinnedPathError(error);
     }
@@ -20351,9 +20660,11 @@ async function movePathNative(root, params, paths, overwrite = false) {
 
 // node_modules/@openclaw/fs-safe/dist/root-read-admission.js
 init_errors();
-import fsSync42 from "node:fs";
-import fs69 from "node:fs/promises";
+import fsSync43 from "node:fs";
+import fs71 from "node:fs/promises";
 init_path();
+init_root_boundary();
+init_atomic_io();
 init_root_errors();
 init_realpath();
 init_strict_file_identity();
@@ -20369,14 +20680,14 @@ function resolveFinalOpenedRealPath(filePath) {
   }
 }
 function inspectOpenedPathIdentitySync(filePath, symlinks) {
-  const stat = symlinks === "follow-within-root" ? fsSync42.statSync(filePath, { bigint: true }) : fsSync42.lstatSync(filePath, { bigint: true });
+  const stat = symlinks === "follow-within-root" ? fsSync43.statSync(filePath, { bigint: true }) : fsSync43.lstatSync(filePath, { bigint: true });
   if (stat.isSymbolicLink() && symlinks !== "follow-within-root") {
     throw new FsSafeError("symlink", "symlink not allowed");
   }
   return stat;
 }
 async function inspectOpenedPathIdentity(filePath, symlinks) {
-  const stat = await (symlinks === "follow-within-root" ? fs69.stat(filePath, { bigint: true }) : fs69.lstat(filePath, { bigint: true }));
+  const stat = await (symlinks === "follow-within-root" ? fs71.stat(filePath, { bigint: true }) : fs71.lstat(filePath, { bigint: true }));
   if (stat.isSymbolicLink() && symlinks !== "follow-within-root")
     throw new FsSafeError("symlink", "symlink not allowed");
   return stat;
@@ -20415,7 +20726,7 @@ async function admitRootReadHandle(params) {
           throw hardlinkedPathNotAllowedError();
         realPath = admittedRealPath.path;
       } catch (error) {
-        throw isNotFoundPathError(error) ? openedPathResolutionError(fileNotFoundError()) : error;
+        throw isNotFoundPathError(error) ? openedPathResolutionError(fileNotFoundError(error instanceof Error ? error : undefined)) : error;
       }
       params.afterPathIdentityCheck?.(params.filePath, params.opened.handle);
       if (synchronous)
@@ -20439,12 +20750,14 @@ async function admitRootReadHandle(params) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-impl.js
+init_exclusive_create();
 init_windows_path_alias();
 
 // node_modules/@openclaw/fs-safe/dist/root-observed-path.js
 init_errors();
-import path68 from "node:path";
+import path70 from "node:path";
 init_path();
+init_root_boundary();
 init_root_errors();
 init_test_hooks();
 async function resolvePinnedObservedPathInRoot(root, relativePath, kind) {
@@ -20454,9 +20767,9 @@ async function resolvePinnedObservedPathInRoot(root, relativePath, kind) {
   let observed;
   try {
     const expandedPath = await expandRelativePathWithHome(relativePath);
-    const observationPath = process.platform === "win32" ? expandedPath.replaceAll("/", path68.sep) : expandedPath;
+    const observationPath = process.platform === "win32" ? expandedPath.replaceAll("/", path70.sep) : expandedPath;
     observed = await resolveRootPathWithObservation({
-      absolutePath: path68.isAbsolute(observationPath) ? observationPath : observationPath === "" ? rootReal : `${ensureTrailingSep(rootReal)}${observationPath}`,
+      absolutePath: path70.isAbsolute(observationPath) ? observationPath : observationPath === "" ? rootReal : `${ensureTrailingSep(rootReal)}${observationPath}`,
       rootPath: rootReal,
       rootCanonicalPath: rootReal,
       rootIdentity: root.rootIdentity,
@@ -20492,14 +20805,14 @@ async function resolvePinnedObservedPathInRoot(root, relativePath, kind) {
       receipt: observed.receipt
     };
   }
-  const relativeResolved = path68.relative(resolved.rootCanonicalPath, resolved.canonicalPath);
+  const relativeResolved = path70.relative(resolved.rootCanonicalPath, resolved.canonicalPath);
   if (relativeResolved === "" || relativeResolved === ".") {
     return {
       resolved: resolved.canonicalPath
     };
   }
-  const firstSegment = relativeResolved.split(path68.sep)[0];
-  if (firstSegment === ".." || path68.isAbsolute(relativeResolved)) {
+  const firstSegment = relativeResolved.split(path70.sep)[0];
+  if (firstSegment === ".." || path70.isAbsolute(relativeResolved)) {
     throw outsideWorkspaceError();
   }
   const admittedCanonicalPath = admitPathInsideRoot({
@@ -20534,7 +20847,7 @@ function mergeReadOptions(defaults, options) {
 }
 
 // node_modules/@openclaw/fs-safe/dist/root-impl.js
-var __addDisposableResource6 = function(env, value, async) {
+var __addDisposableResource6 = (0, function(env, value, async) {
   if (value !== null && value !== undefined) {
     if (typeof value !== "object" && typeof value !== "function")
       throw new TypeError("Object expected.");
@@ -20566,8 +20879,8 @@ var __addDisposableResource6 = function(env, value, async) {
     env.stack.push({ async: true });
   }
   return value;
-};
-var __disposeResources6 = function(SuppressedError2) {
+});
+var __disposeResources6 = /* @__PURE__ */ function(SuppressedError2) {
   return function(env) {
     function fail(e) {
       env.error = env.hasError ? new SuppressedError2(e, env.error, "An error was suppressed during disposal.") : e;
@@ -20633,7 +20946,7 @@ async function openVerifiedLocalFile(filePath, options) {
       try {
         return inspectFileIdentitySync(inspect, identity);
       } catch (error) {
-        const failure = isNotFoundPathError(error) ? openedPathResolutionError(fileNotFoundError()) : error;
+        const failure = isNotFoundPathError(error) ? openedPathResolutionError(fileNotFoundError(error instanceof Error ? error : undefined)) : error;
         if (stat.nlink <= 1 && (!preOpenStat || preOpenStat.nlink <= 1n)) {
           await recordOpenedFileFailure(failure, handle, filePath, identity);
         }
@@ -20654,7 +20967,7 @@ async function openVerifiedLocalFile(filePath, options) {
     assertNoWindowsPathAlias(realPath, "filesystem", "resolved file path uses a Windows filesystem namespace alias");
     let resolvedStat = resolved.stat;
     await inspectPathIdentity(() => {
-      const realStat = resolvedStat ?? fsSync43.statSync(realPath, { bigint: true });
+      const realStat = resolvedStat ?? fsSync44.statSync(realPath, { bigint: true });
       resolvedStat = undefined;
       if (options?.hardlinks === "reject" && realStat.nlink > 1n) {
         throw hardlinkedPathNotAllowedError();
@@ -20981,7 +21294,7 @@ async function openWritableFileInRoot(root, params, options) {
       await tryMkdirRootNative({
         originalPath: params.relativePath,
         root,
-        directory: path69.dirname(resolved),
+        directory: path71.dirname(resolved),
         target: resolved,
         mkdir: true,
         policy,
@@ -21035,7 +21348,7 @@ async function openWritableFileInRoot(root, params, options) {
     const createNative = () => tryOpenCreateRootNative({
       originalPath: params.relativePath,
       root,
-      directory: path69.dirname(ioPath),
+      directory: path71.dirname(ioPath),
       target: ioPath,
       mkdir: params.mkdir !== false,
       policy,
@@ -21068,7 +21381,7 @@ async function openWritableFileInRoot(root, params, options) {
       try {
         if (writePathSelection)
           assertRootWritePathSelectionSync(root, writePathSelection);
-        handle = await fs70.open(ioPath, existingFlags, mode);
+        handle = await fs72.open(ioPath, existingFlags, mode);
       } catch (err) {
         if (await isNonRegularWriteOpenError(err, ioPath, existingFlags)) {
           throw new FsSafeError("not-file", "path is not a regular file under root");
@@ -21081,14 +21394,14 @@ async function openWritableFileInRoot(root, params, options) {
             await tryMkdirRootNative({
               originalPath: params.relativePath,
               root,
-              directory: path69.dirname(ioPath),
+              directory: path71.dirname(ioPath),
               target: ioPath,
               mkdir: true,
               policy,
               resolveCurrent,
               assertBeforeMutation: params.assertBeforeMutation
             });
-          const parentGuard = writePathSelection?.parentGuard ?? await createAsyncDirectoryGuard(path69.dirname(ioPath), { bigint: true });
+          const parentGuard = writePathSelection?.parentGuard ?? await createAsyncDirectoryGuard(path71.dirname(ioPath), { bigint: true });
           assertRootIdentityCurrentSync(root);
           if (!admitPathInsideRoot({
             rootPath: root.rootReal,
@@ -21110,7 +21423,7 @@ async function openWritableFileInRoot(root, params, options) {
             assertRootWritePathSelectionSync(root, writePathSelection);
           if (!SUPPORTS_NOFOLLOW)
             assertFinalSymlinkRejected(ioPath, true);
-          handle = await fs70.open(ioPath, createFlags, mode);
+          handle = await fs72.open(ioPath, createFlags, mode);
         }
         cleanupCreated = nativeCreated?.cleanupCreated;
         releaseCreationParent = nativeCreated?.releaseCreationParent;
@@ -21133,7 +21446,7 @@ async function openWritableFileInRoot(root, params, options) {
   let createdIdentity = null;
   try {
     const identity = inspectFileIdentitySync(() => {
-      const observed = fsSync43.fstatSync(handle.fd, { bigint: true });
+      const observed = fsSync44.fstatSync(handle.fd, { bigint: true });
       if (!observed.isFile()) {
         throw new FsSafeError("not-file", "path is not a regular file under root");
       }
@@ -21147,7 +21460,7 @@ async function openWritableFileInRoot(root, params, options) {
     let observedIoPath = false;
     try {
       inspectFileIdentitySync(() => {
-        const lstat = fsSync43.lstatSync(ioPath, { bigint: true });
+        const lstat = fsSync44.lstatSync(ioPath, { bigint: true });
         observedIoPath = true;
         if (lstat.isSymbolicLink() || !lstat.isFile()) {
           throw new FsSafeError(lstat.isSymbolicLink() ? "symlink" : "not-file", "path is not a regular file under root");
@@ -21167,7 +21480,7 @@ async function openWritableFileInRoot(root, params, options) {
     assertNoWindowsPathAlias(realPath, "filesystem", "resolved file path uses a Windows filesystem namespace alias");
     try {
       inspectFileIdentitySync(() => {
-        const realStat = fsSync43.statSync(realPath, { bigint: true });
+        const realStat = fsSync44.statSync(realPath, { bigint: true });
         if (!realStat.isFile()) {
           throw new FsSafeError("not-file", "path is not a regular file under root");
         }
@@ -21254,14 +21567,14 @@ async function appendFileInRoot(root, params) {
     } }, false);
     let dispatched = false;
     const cleanup = __addDisposableResource6(env_1, {
-      async[Symbol.asyncDispose]() {
+      async [Symbol.asyncDispose]() {
         if (!dispatched && target.createdForWrite && !cleanupCreated) {
           await removePathIfIdentityUnchanged(target.realPath, identity);
         }
       }
     }, true);
     const handle = __addDisposableResource6(env_1, target.handle, true);
-    const nativeCleanup = __addDisposableResource6(env_1, { async[Symbol.asyncDispose]() {
+    const nativeCleanup = __addDisposableResource6(env_1, { async [Symbol.asyncDispose]() {
       if (!dispatched && target.createdForWrite)
         await cleanupCreated?.();
     } }, true);
@@ -21291,7 +21604,7 @@ async function appendFileInRoot(root, params) {
       if (params.durable !== false)
         await target.handle.sync();
       if (params.durable !== false && target.createdForWrite) {
-        await syncDirectoryBestEffort(path69.dirname(target.realPath));
+        await syncDirectoryBestEffort(path71.dirname(target.realPath));
       }
     } catch (error) {
       rethrowMutationAuthorityError(error);
@@ -21364,7 +21677,7 @@ async function mkdirPathInRoot(root, params) {
     rootIdentity: root.rootIdentity,
     resolvedTargetPath: resolved.resolved,
     originalPath: params.relativePath,
-    defaultRelativeParentPath: path69.posix.dirname(resolved.relativePosix) === "." ? "" : path69.posix.dirname(resolved.relativePosix),
+    defaultRelativeParentPath: path71.posix.dirname(resolved.relativePosix) === "." ? "" : path71.posix.dirname(resolved.relativePosix),
     policy,
     resolveCurrent
   }) : undefined;
@@ -21472,16 +21785,16 @@ async function resolvePinnedPathInRoot(root, params) {
     mutationSymlinks: params.mutationSymlinks,
     removalReceipts: params.removalReceipts
   });
-  const relativeResolved = path69.relative(resolved.rootReal, resolved.canonicalPath);
+  const relativeResolved = path71.relative(resolved.rootReal, resolved.canonicalPath);
   if ((relativeResolved === "" || relativeResolved === ".") && params.allowRoot === true) {
     await assertMutationNotDenied(resolved.canonicalPath, params.denyMutations);
     return { rootReal: resolved.rootReal, resolved: resolved.canonicalPath, relativePosix: "" };
   }
-  const firstSegment = relativeResolved.split(path69.sep)[0];
-  if (relativeResolved === "" || relativeResolved === "." || firstSegment === ".." || path69.isAbsolute(relativeResolved)) {
+  const firstSegment = relativeResolved.split(path71.sep)[0];
+  if (relativeResolved === "" || relativeResolved === "." || firstSegment === ".." || path71.isAbsolute(relativeResolved)) {
     throw outsideWorkspaceError();
   }
-  const relativePosix = relativeResolved.split(path69.sep).join(path69.posix.sep);
+  const relativePosix = relativeResolved.split(path71.sep).join(path71.posix.sep);
   const admittedCanonicalPath = admitPathInsideRoot({
     rootPath: resolved.rootReal,
     candidatePath: resolved.canonicalPath,
@@ -21503,7 +21816,7 @@ async function resolvePinnedRootPathInRoot(root, params) {
   try {
     const expandedPath = await expandRelativePathWithHome(params.relativePath);
     const resolution = {
-      absolutePath: path69.isAbsolute(expandedPath) ? expandedPath : `${ensureTrailingSep(rootReal)}${expandedPath}`,
+      absolutePath: path71.isAbsolute(expandedPath) ? expandedPath : `${ensureTrailingSep(rootReal)}${expandedPath}`,
       rootPath: rootReal,
       rootCanonicalPath: rootReal,
       rootIdentity: root.rootIdentity,
@@ -21563,7 +21876,7 @@ async function movePathFallback(root, params) {
         return true;
       let targetStat;
       try {
-        targetStat = fsSync43.lstatSync(resolvedTarget.resolved);
+        targetStat = fsSync44.lstatSync(resolvedTarget.resolved);
       } catch {}
       return !(process.platform !== "win32" && params.overwrite && targetStat?.isSymbolicLink() === true);
     }
@@ -21571,9 +21884,9 @@ async function movePathFallback(root, params) {
   let sourceIdentity;
   try {
     if (params.overwrite && params.assertBeforeMutation) {
-      sourceIdentity = inspectFileIdentitySync(() => admitMoveSourceStat(fsSync43.lstatSync(source.resolved, { bigint: true })));
+      sourceIdentity = inspectFileIdentitySync(() => admitMoveSourceStat(fsSync44.lstatSync(source.resolved, { bigint: true })));
     } else {
-      admitMoveSourceStat(fsSync43.lstatSync(source.resolved));
+      admitMoveSourceStat(fsSync44.lstatSync(source.resolved));
     }
   } catch (error) {
     if (isNotFoundPathError(error)) {
@@ -21591,9 +21904,9 @@ async function movePathFallback(root, params) {
   if (!params.overwrite || nativeReplace) {
     await movePathNative(root, params, {
       sourcePath: source.resolved,
-      sourceParentPath: path69.dirname(pinnedSource.canonicalPath),
+      sourceParentPath: path71.dirname(pinnedSource.canonicalPath),
       targetPath: target.resolved,
-      targetParentPath: path69.dirname(pinnedTarget.canonicalPath),
+      targetParentPath: path71.dirname(pinnedTarget.canonicalPath),
       sourceOriginalPath: originalRoutes?.[0],
       targetOriginalPath: originalRoutes?.[1],
       sourceCanonicalPath: pinnedSource.canonicalPath,
@@ -21603,8 +21916,8 @@ async function movePathFallback(root, params) {
     return;
   }
   const guardOptions = { bigint: sourceIdentity !== undefined };
-  const sourceParentGuard = await createAsyncDirectoryGuard(path69.dirname(source.resolved), guardOptions);
-  const targetParentGuard = path69.dirname(target.resolved) === sourceParentGuard.dir ? sourceParentGuard : await createNearestExistingDirectoryGuard(target.rootReal, path69.dirname(target.resolved), guardOptions);
+  const sourceParentGuard = await createAsyncDirectoryGuard(path71.dirname(source.resolved), guardOptions);
+  const targetParentGuard = path71.dirname(target.resolved) === sourceParentGuard.dir ? sourceParentGuard : await createNearestExistingDirectoryGuard(target.rootReal, path71.dirname(target.resolved), guardOptions);
   const beforeMutation = getFsSafeTestHooks()?.beforeRootFallbackMutation;
   if (beforeMutation)
     await beforeMutation("move", target.resolved);
@@ -21624,7 +21937,7 @@ async function movePathFallback(root, params) {
         [originalRoutes[0], source.resolved, pinnedSource.canonicalPath, PATH_ALIAS_POLICIES2.strict],
         [originalRoutes[1], target.resolved, pinnedTarget.canonicalPath, PATH_ALIAS_POLICIES2.unlinkTarget]
       ]) {
-        for (const absolutePath of new Set([path69.isAbsolute(route) ? route : `${root.rootWithSep}${route}`, selected])) {
+        for (const absolutePath of new Set([path71.isAbsolute(route) ? route : `${root.rootWithSep}${route}`, selected])) {
           try {
             const current = resolveRootPathSync2({
               absolutePath,
@@ -21642,9 +21955,9 @@ async function movePathFallback(root, params) {
           }
         }
       }
-      inspectFileIdentitySync(() => admitMoveSourceStat(fsSync43.lstatSync(source.resolved, { bigint: true })), sourceIdentity);
+      inspectFileIdentitySync(() => admitMoveSourceStat(fsSync44.lstatSync(source.resolved, { bigint: true })), sourceIdentity);
     }
-    await fs70.rename(source.resolved, target.resolved);
+    await fs72.rename(source.resolved, target.resolved);
   } catch (error) {
     if (isNotFoundPathError(error)) {
       throw fileNotFoundError(error instanceof Error ? error : undefined);
@@ -21708,7 +22021,7 @@ async function writeFileFallbackUnlocked(root, params, expectedWritePath) {
     });
     throw new FsSafeError("path-mismatch", "write admission state was not retained");
   }
-  const destinationGuard = "missing" in admission ? admission.parentGuard : retainedSelection?.parentGuard ?? await createAsyncDirectoryGuard(path69.dirname(destinationPath), { bigint: true }).catch(async (error) => {
+  const destinationGuard = "missing" in admission ? admission.parentGuard : retainedSelection?.parentGuard ?? await createAsyncDirectoryGuard(path71.dirname(destinationPath), { bigint: true }).catch(async (error) => {
     await target?.handle.close().catch(() => {
       return;
     });
@@ -21735,8 +22048,8 @@ async function writeFileFallbackUnlocked(root, params, expectedWritePath) {
     assertRootIdentityCurrentSync(root);
     assertSyncDirectoryGuard(destinationGuard);
     assertExclusiveCreateLeaf(tempPath);
-    writtenHandle = await fs70.open(tempPath, OPEN_WRITE_CREATE_FLAGS, 384);
-    writtenIdentity = fsSync43.fstatSync(writtenHandle.fd, { bigint: true });
+    writtenHandle = await fs72.open(tempPath, OPEN_WRITE_CREATE_FLAGS, 384);
+    writtenIdentity = fsSync44.fstatSync(writtenHandle.fd, { bigint: true });
     mode ??= Number(writtenIdentity.mode & 511n);
     unregisterTempPath = registerTempPathForExit(tempPath, { identity: writtenIdentity, singleLinkFile: true });
     await writeAllToFile(writtenHandle, params.data, {
@@ -21788,7 +22101,7 @@ async function writeFileFallbackUnlocked(root, params, expectedWritePath) {
       if (publicationIdentity ? !current || !sameFileIdentity(current, publicationIdentity) : current) {
         throw new FsSafeError("path-mismatch", "write destination changed before publication");
       }
-      await fs70.rename(commitTempPath, destinationPath);
+      await fs72.rename(commitTempPath, destinationPath);
       tempPath = null;
     });
     unregisterTempPath();
@@ -21828,7 +22141,7 @@ async function writeFileFallbackUnlocked(root, params, expectedWritePath) {
 function inspectFallbackReplacementDestination(targetPath) {
   let current;
   try {
-    current = inspectFileIdentitySync(() => fsSync43.lstatSync(targetPath, { bigint: true }));
+    current = inspectFileIdentitySync(() => fsSync44.lstatSync(targetPath, { bigint: true }));
   } catch (error) {
     if (isNotFoundPathError(error))
       return;
@@ -21861,7 +22174,7 @@ async function writeMissingFileFallback(root, params, expectedWritePath) {
   const targetPath = prepared?.targetPath ?? (params.mkdir === false ? resolved : await prepareRootWriteTarget(root, resolved, params.assertBeforeMutation));
   assertRootFallbackWritePath(expectedWritePath, targetPath);
   const pathSelection = guardedTarget ? await prepareGuardedRootWritePathSelection(guardedTarget, targetPath, targetPath, preparedParent) : undefined;
-  const parentGuard = pathSelection?.parentGuard ?? await createAsyncDirectoryGuard(path69.dirname(targetPath), { bigint: true });
+  const parentGuard = pathSelection?.parentGuard ?? await createAsyncDirectoryGuard(path71.dirname(targetPath), { bigint: true });
   let created = false;
   let completed = false;
   let createdIdentity;
@@ -21874,10 +22187,10 @@ async function writeMissingFileFallback(root, params, expectedWritePath) {
       if (mutationAdmission)
         assertSyncDirectoryGuard(parentGuard);
       assertExclusiveCreateLeaf(targetPath);
-      const handle = await fs70.open(targetPath, OPEN_WRITE_CREATE_FLAGS, params.mode ?? 384).catch((error) => recordExclusiveCreateFailure(error, targetPath));
+      const handle = await fs72.open(targetPath, OPEN_WRITE_CREATE_FLAGS, params.mode ?? 384).catch((error) => recordExclusiveCreateFailure(error, targetPath));
       writtenHandle = handle;
       created = true;
-      const writtenStat = fsSync43.fstatSync(handle.fd, { bigint: true });
+      const writtenStat = fsSync44.fstatSync(handle.fd, { bigint: true });
       createdIdentity = writtenStat;
       await writeAllToFile(handle, params.data, {
         encoding: params.encoding,
@@ -21907,7 +22220,7 @@ async function writeMissingFileFallback(root, params, expectedWritePath) {
       parentGuard
     });
     if (params.durable !== false)
-      await syncDirectoryBestEffort(path69.dirname(targetPath));
+      await syncDirectoryBestEffort(path71.dirname(targetPath));
     completed = true;
   } catch (err) {
     if (verifyingPublication)
@@ -22141,7 +22454,7 @@ var NUMBER_FORMAT_RANGES = /* @__PURE__ */ (() => ({
   safeint: [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
   int32: [-2147483648, 2147483647],
   uint32: [0, 4294967295],
-  float32: [-340282346638528860000000000000000000000, 340282346638528860000000000000000000000],
+  float32: [-3.4028234663852886e38, 3.4028234663852886e38],
   float64: [-Number.MAX_VALUE, Number.MAX_VALUE]
 }))();
 var BIGINT_FORMAT_RANGES = {
@@ -22391,6 +22704,7 @@ function own(inst, key, value, enumerable = true) {
 function hide(inst, key, value) {
   return own(inst, key, value, false);
 }
+// @__NO_SIDE_EFFECTS__
 function derived(computes, table) {
   for (const key in computes) {
     const compute = computes[key];
@@ -22515,6 +22829,7 @@ function newError(Definition) {
   }
   return new Definition;
 }
+// @__NO_SIDE_EFFECTS__
 function $constructor(name, initializer, proto, params) {
   const zodProto = {};
   function Internals(def) {
@@ -25395,9 +25710,11 @@ function snapshotChecks(def) {
     def.checks = [...def.checks];
   return def;
 }
+// @__NO_SIDE_EFFECTS__
 function _string(Class, params) {
   return new Class(snapshotChecks({ type: "string", ...normalizeParams(params) }));
 }
+// @__NO_SIDE_EFFECTS__
 function _email(Class, params) {
   return new Class({
     type: "string",
@@ -25407,6 +25724,7 @@ function _email(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _guid(Class, params) {
   return new Class({
     type: "string",
@@ -25416,6 +25734,7 @@ function _guid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _uuid(Class, params) {
   return new Class({
     type: "string",
@@ -25425,6 +25744,7 @@ function _uuid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _uuidv4(Class, params) {
   return new Class({
     type: "string",
@@ -25435,6 +25755,7 @@ function _uuidv4(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _uuidv6(Class, params) {
   return new Class({
     type: "string",
@@ -25445,6 +25766,7 @@ function _uuidv6(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _uuidv7(Class, params) {
   return new Class({
     type: "string",
@@ -25455,6 +25777,7 @@ function _uuidv7(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _url(Class, params) {
   return new Class({
     type: "string",
@@ -25464,6 +25787,7 @@ function _url(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _emoji2(Class, params) {
   return new Class({
     type: "string",
@@ -25473,6 +25797,7 @@ function _emoji2(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _nanoid(Class, params) {
   return new Class({
     type: "string",
@@ -25482,6 +25807,7 @@ function _nanoid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _cuid(Class, params) {
   return new Class({
     type: "string",
@@ -25491,6 +25817,7 @@ function _cuid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _cuid2(Class, params) {
   return new Class({
     type: "string",
@@ -25500,6 +25827,7 @@ function _cuid2(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _ulid(Class, params) {
   return new Class({
     type: "string",
@@ -25509,6 +25837,7 @@ function _ulid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _xid(Class, params) {
   return new Class({
     type: "string",
@@ -25518,6 +25847,7 @@ function _xid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _ksuid(Class, params) {
   return new Class({
     type: "string",
@@ -25527,6 +25857,7 @@ function _ksuid(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _ipv4(Class, params) {
   return new Class({
     type: "string",
@@ -25536,6 +25867,7 @@ function _ipv4(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _ipv6(Class, params) {
   return new Class({
     type: "string",
@@ -25545,6 +25877,7 @@ function _ipv6(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _cidrv4(Class, params) {
   return new Class({
     type: "string",
@@ -25554,6 +25887,7 @@ function _cidrv4(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _cidrv6(Class, params) {
   return new Class({
     type: "string",
@@ -25563,6 +25897,7 @@ function _cidrv6(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _base64(Class, params) {
   return new Class({
     type: "string",
@@ -25572,6 +25907,7 @@ function _base64(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _base64url(Class, params) {
   return new Class({
     type: "string",
@@ -25581,6 +25917,7 @@ function _base64url(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _e164(Class, params) {
   return new Class({
     type: "string",
@@ -25590,6 +25927,7 @@ function _e164(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _jwt(Class, params) {
   return new Class({
     type: "string",
@@ -25599,6 +25937,7 @@ function _jwt(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _isoDateTime(Class, params) {
   return new Class({
     type: "string",
@@ -25610,6 +25949,7 @@ function _isoDateTime(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _isoDate(Class, params) {
   return new Class({
     type: "string",
@@ -25618,6 +25958,7 @@ function _isoDate(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _isoTime(Class, params) {
   return new Class({
     type: "string",
@@ -25627,6 +25968,7 @@ function _isoTime(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _isoDuration(Class, params) {
   return new Class({
     type: "string",
@@ -25635,9 +25977,11 @@ function _isoDuration(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _number(Class, params) {
   return new Class(snapshotChecks({ type: "number", checks: [], ...normalizeParams(params) }));
 }
+// @__NO_SIDE_EFFECTS__
 function _int(Class, params) {
   return new Class({
     type: "number",
@@ -25647,29 +25991,34 @@ function _int(Class, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _boolean(Class, params) {
   return new Class({
     type: "boolean",
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _null2(Class, params) {
   return new Class({
     type: "null",
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _unknown(Class) {
   return new Class({
     type: "unknown"
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _never(Class, params) {
   return new Class({
     type: "never",
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _lt(value, params) {
   return new $ZodCheckLessThan({
     check: "less_than",
@@ -25678,6 +26027,7 @@ function _lt(value, params) {
     inclusive: false
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _lte(value, params) {
   return new $ZodCheckLessThan({
     check: "less_than",
@@ -25686,6 +26036,7 @@ function _lte(value, params) {
     inclusive: true
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _gt(value, params) {
   return new $ZodCheckGreaterThan({
     check: "greater_than",
@@ -25694,6 +26045,7 @@ function _gt(value, params) {
     inclusive: false
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _gte(value, params) {
   return new $ZodCheckGreaterThan({
     check: "greater_than",
@@ -25702,6 +26054,7 @@ function _gte(value, params) {
     inclusive: true
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _multipleOf(value, params) {
   return new $ZodCheckMultipleOf({
     check: "multiple_of",
@@ -25709,6 +26062,7 @@ function _multipleOf(value, params) {
     value
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _maxLength(maximum, params) {
   const ch = new $ZodCheckMaxLength({
     check: "max_length",
@@ -25717,6 +26071,7 @@ function _maxLength(maximum, params) {
   });
   return ch;
 }
+// @__NO_SIDE_EFFECTS__
 function _minLength(minimum, params) {
   return new $ZodCheckMinLength({
     check: "min_length",
@@ -25724,6 +26079,7 @@ function _minLength(minimum, params) {
     minimum
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _length(length, params) {
   return new $ZodCheckLengthEquals({
     check: "length_equals",
@@ -25731,6 +26087,7 @@ function _length(length, params) {
     length
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _regex(pattern, params) {
   return new $ZodCheckRegex({
     check: "string_format",
@@ -25739,6 +26096,7 @@ function _regex(pattern, params) {
     pattern
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _lowercase(params) {
   return new $ZodCheckLowerCase({
     check: "string_format",
@@ -25746,6 +26104,7 @@ function _lowercase(params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _uppercase(params) {
   return new $ZodCheckUpperCase({
     check: "string_format",
@@ -25753,6 +26112,7 @@ function _uppercase(params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _includes(includes, params) {
   return new $ZodCheckIncludes({
     check: "string_format",
@@ -25761,6 +26121,7 @@ function _includes(includes, params) {
     includes
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _startsWith(prefix, params) {
   return new $ZodCheckStartsWith({
     check: "string_format",
@@ -25769,6 +26130,7 @@ function _startsWith(prefix, params) {
     prefix
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _endsWith(suffix, params) {
   return new $ZodCheckEndsWith({
     check: "string_format",
@@ -25777,27 +26139,34 @@ function _endsWith(suffix, params) {
     suffix
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _overwrite(tx) {
   return new $ZodCheckOverwrite({
     check: "overwrite",
     tx
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _normalize(form) {
   return _overwrite((input) => input.normalize(form));
 }
+// @__NO_SIDE_EFFECTS__
 function _trim() {
   return _overwrite((input) => input.trim());
 }
+// @__NO_SIDE_EFFECTS__
 function _toLowerCase() {
   return _overwrite((input) => input.toLowerCase());
 }
+// @__NO_SIDE_EFFECTS__
 function _toUpperCase() {
   return _overwrite((input) => input.toUpperCase());
 }
+// @__NO_SIDE_EFFECTS__
 function _slugify() {
   return _overwrite((input) => slugify(input));
 }
+// @__NO_SIDE_EFFECTS__
 function _array(Class, element, params) {
   return new Class({
     type: "array",
@@ -25805,6 +26174,7 @@ function _array(Class, element, params) {
     ...normalizeParams(params)
   });
 }
+// @__NO_SIDE_EFFECTS__
 function _refine(Class, fn, _params) {
   const schema = new Class({
     type: "custom",
@@ -25814,6 +26184,7 @@ function _refine(Class, fn, _params) {
   });
   return schema;
 }
+// @__NO_SIDE_EFFECTS__
 function _superRefine(fn, params) {
   const ch = _check((payload) => {
     payload.addIssue = (issue2) => {
@@ -25835,6 +26206,7 @@ function _superRefine(fn, params) {
   }, params);
   return ch;
 }
+// @__NO_SIDE_EFFECTS__
 function _check(fn, params) {
   const ch = new $ZodCheck({
     check: "custom",
@@ -26700,7 +27072,7 @@ var intersectionProcessor = (schema, ctx, json, params) => {
     ...params,
     path: [...params.path, "allOf", 1]
   });
-  const isSimpleIntersection = (val) => ("allOf" in val) && Object.keys(val).length === 1;
+  const isSimpleIntersection = (val) => "allOf" in val && Object.keys(val).length === 1;
   const allOf = [
     ...isSimpleIntersection(a) ? a.allOf : [a],
     ...isSimpleIntersection(b) ? b.allOf : [b]
@@ -26831,7 +27203,7 @@ var nonoptionalProcessor = (schema, ctx, _json, params) => {
   const seen = ctx.seen.get(schema);
   seen.ref = def.innerType;
 };
-var UNREPRESENTABLE_DEFAULT = Symbol();
+var UNREPRESENTABLE_DEFAULT = /* @__PURE__ */ Symbol();
 function serializeDefaultValue(value, schema, ctx, json, params) {
   let unrepresentable = false;
   const serialized = JSON.stringify(value, (_, val) => {
@@ -27889,7 +28261,4299 @@ function preprocess(fn, schema) {
     out: schema
   });
 }
-// node_modules/acpx/dist/ipc-CyhxsuDZ.js
+// node_modules/zod/v4/classic/iso.js
+function datetime2(params) {
+  return _isoDateTime(ZodISODateTime, params);
+}
+// node_modules/acpx/dist/queue-owner-runtime-516db15c.js
+import { createHash as createHash2, randomInt, randomUUID as randomUUID10 } from "node:crypto";
+import { Worker } from "node:worker_threads";
+import { Readable, Writable } from "node:stream";
+
+// node_modules/@agentclientprotocol/sdk/dist/core/jsonrpc.js
+var CANCEL_REQUEST_METHOD = "$/cancel_request";
+function treatSessionNotFoundAsSuccess(method, response, success) {
+  if (method !== "session/close" && method !== "session/delete") {
+    return response;
+  }
+  return response.catch((error) => {
+    if (error instanceof RequestError && error.code === -32002) {
+      return success();
+    }
+    throw error;
+  });
+}
+function isRequestMessage(value) {
+  return isJsonRpcEnvelope(value) && "id" in value && typeof value["method"] === "string" && isJsonRpcId(value["id"]);
+}
+function isResponseMessage(value) {
+  if (!isJsonRpcEnvelope(value) || "method" in value) {
+    return false;
+  }
+  if (!("id" in value) || !isJsonRpcId(value["id"])) {
+    return false;
+  }
+  const hasResult = Object.hasOwn(value, "result");
+  const hasError = Object.hasOwn(value, "error");
+  if (hasResult === hasError) {
+    return false;
+  }
+  return !hasError || isErrorResponse(value["error"]);
+}
+function isNotificationMessage(value) {
+  return isJsonRpcEnvelope(value) && !("id" in value) && typeof value["method"] === "string";
+}
+function isRecord(value) {
+  return typeof value === "object" && value !== null;
+}
+function isJsonRpcEnvelope(value) {
+  return isRecord(value) && value["jsonrpc"] === "2.0";
+}
+function isJsonRpcId(value) {
+  return value === null || typeof value === "string" || typeof value === "number" && Number.isFinite(value);
+}
+function isResponseShapedMessage(value) {
+  return isRecord(value) && !("method" in value) && (("id" in value) || ("result" in value) || ("error" in value));
+}
+function cancelRequestId(params) {
+  if (!isRecord(params) || !isJsonRpcId(params["requestId"])) {
+    return;
+  }
+  return params["requestId"];
+}
+function isErrorResponse(value) {
+  return isRecord(value) && typeof value["code"] === "number" && Number.isInteger(value["code"]) && typeof value["message"] === "string";
+}
+var Handled = {
+  yes() {
+    return { handled: true };
+  },
+  no(message, retry = false) {
+    return { handled: false, message, retry };
+  }
+};
+var taskChannel;
+var tasksAwaited = [];
+function openTaskChannel() {
+  const { port1: receiver, port2: sender } = new MessageChannel;
+  const channel = { sender, receiver };
+  receiver.onmessage = () => {
+    tasksAwaited.shift()?.();
+    if (tasksAwaited.length > 0) {
+      return;
+    }
+    if (channel.receiver.unref) {
+      channel.receiver.unref();
+    } else {
+      channel.receiver.close();
+      taskChannel = undefined;
+    }
+  };
+  return channel;
+}
+function nextTask() {
+  return new Promise((resolve) => {
+    if (typeof MessageChannel !== "function") {
+      if (typeof setImmediate === "function") {
+        setImmediate(resolve);
+      } else {
+        setTimeout(resolve, 0);
+      }
+      return;
+    }
+    taskChannel ??= openTaskChannel();
+    if (tasksAwaited.push(resolve) === 1) {
+      taskChannel.receiver.ref?.();
+    }
+    taskChannel.sender.postMessage(undefined);
+  });
+}
+function rejectedPromise(error) {
+  const promise = Promise.reject(error);
+  promise.catch(() => {});
+  return promise;
+}
+function errorDetails(error) {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === "object" && error != null && "message" in error && typeof error.message === "string") {
+    return error.message;
+  }
+  return;
+}
+var MAX_REPORTED_ISSUES = 100;
+function isZodError(error) {
+  return typeof error === "object" && error !== null && "name" in error && error.name === "ZodError" && "issues" in error && Array.isArray(error.issues) && "format" in error && typeof error.format === "function";
+}
+function describeInvalidMessage(message) {
+  if (Array.isArray(message)) {
+    return { type: "array" };
+  }
+  if (isRecord(message)) {
+    return { type: "object", keys: Object.keys(message) };
+  }
+  return { type: message === null ? "null" : typeof message };
+}
+function errorToResult(error) {
+  if (error instanceof RequestError) {
+    return error.toResult();
+  }
+  if (isZodError(error)) {
+    const { issues } = error;
+    return RequestError.invalidParams(issues.length > MAX_REPORTED_ISSUES ? {
+      _errors: [
+        `${issues.length} validation issues, starting with: ${issues[0].message}`
+      ]
+    } : error.format()).toResult();
+  }
+  const details = errorDetails(error);
+  try {
+    return RequestError.internalError(details ? JSON.parse(details) : {}).toResult();
+  } catch {
+    return RequestError.internalError({ details }).toResult();
+  }
+}
+function requestCancelledError(reason) {
+  if (reason instanceof RequestError && reason.code === -32800) {
+    return reason;
+  }
+  return RequestError.requestCancelled(reason);
+}
+function errorToRequestResult(error, signal) {
+  const requestCancelled = abortErrorToRequestCancelled(error, signal);
+  return requestCancelled ? requestCancelled.toResult() : errorToResult(error);
+}
+function abortErrorToRequestCancelled(error, signal) {
+  if (!signal.aborted || !isAbortError(error)) {
+    return;
+  }
+  return requestCancelledError(signal.reason);
+}
+function isAbortError(error) {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const maybeAbortError = error;
+  return maybeAbortError.name === "AbortError" || maybeAbortError.code === "ABORT_ERR";
+}
+
+class RequestResponder {
+  id;
+  sendResult;
+  signal;
+  finishRequest;
+  didRespond = false;
+  constructor(id, sendResult, signal = new AbortController().signal, finishRequest) {
+    this.id = id;
+    this.sendResult = sendResult;
+    this.signal = signal;
+    this.finishRequest = finishRequest;
+  }
+  get responded() {
+    return this.didRespond;
+  }
+  respond(response) {
+    return this.respondWithResult({ result: response ?? null });
+  }
+  respondWithError(error) {
+    const errorResponse = error instanceof RequestError ? error.toErrorResponse() : error;
+    return this.respondWithResult({ error: errorResponse });
+  }
+  respondWithResult(result) {
+    if (this.didRespond) {
+      return rejectedPromise(new Error("JSON-RPC request already responded"));
+    }
+    this.didRespond = true;
+    return this.sendResult(result).finally(() => {
+      this.finishRequest?.();
+    });
+  }
+}
+var nullIdResponders = new WeakSet;
+class HandlerRegistration {
+  disposeHandler;
+  active = true;
+  constructor(disposeHandler) {
+    this.disposeHandler = disposeHandler;
+  }
+  dispose() {
+    if (!this.active) {
+      return;
+    }
+    this.active = false;
+    this.disposeHandler();
+  }
+  [Symbol.dispose]() {
+    this.dispose();
+  }
+  runIndefinitely() {
+    return this;
+  }
+}
+
+class ConnectionContext {
+  connection;
+  constructor(connection) {
+    this.connection = connection;
+  }
+  sendRequest(method, params, mapResponse, options) {
+    return this.connection.sendRequest(method, params, mapResponse, options);
+  }
+  sendNotification(method, params) {
+    return this.connection.sendNotification(method, params);
+  }
+  sendCancelRequest(requestId) {
+    return this.connection.sendCancelRequest(requestId);
+  }
+  addDynamicHandler(handler) {
+    return this.connection.addDynamicHandler(handler);
+  }
+  get signal() {
+    return this.connection.signal;
+  }
+  get closed() {
+    return this.connection.closed;
+  }
+}
+
+class Connection {
+  pendingResponses = new Map;
+  incomingRequests = new Map;
+  nextRequestId = 0;
+  staticHandlers = [];
+  dynamicHandlers = new Set;
+  fallbackHandlers = [];
+  stream;
+  writeQueue = Promise.resolve();
+  abortController = new AbortController;
+  closedPromise;
+  retryQueue = [];
+  context = new ConnectionContext(this);
+  receiveReader;
+  closedLocally = false;
+  constructor(requestHandlerOrStream, notificationHandlerOrHandlers, streamOrOptions, options) {
+    if (typeof requestHandlerOrStream === "function") {
+      const requestHandler = requestHandlerOrStream;
+      const notificationHandler = notificationHandlerOrHandlers;
+      const stream = streamOrOptions;
+      this.initialize(stream, [
+        ...options?.handlers ?? [],
+        this.legacyHandler(requestHandler, notificationHandler)
+      ], options);
+      return;
+    }
+    const stream = requestHandlerOrStream;
+    const handlers = notificationHandlerOrHandlers;
+    const connectionOptions = streamOrOptions;
+    this.initialize(stream, [...connectionOptions?.handlers ?? [], ...handlers], connectionOptions);
+  }
+  static builder() {
+    return new ConnectionBuilder;
+  }
+  runUntil(op) {
+    let opSettled = false;
+    const opPromise = Promise.resolve().then(() => op(this.context)).finally(() => {
+      opSettled = true;
+    });
+    const closedPromise = this.closed.then(() => {
+      if (opSettled) {
+        return new Promise(() => {});
+      }
+      throw this.closedReason();
+    });
+    return Promise.race([opPromise, closedPromise]).finally(() => {
+      opSettled = true;
+      this.close();
+    });
+  }
+  addDynamicHandler(handler) {
+    this.dynamicHandlers.add(handler);
+    if (this.retryQueue.length > 0) {
+      for (const message of this.retryQueue.splice(0)) {
+        this.processIncomingMessage(message).catch((error) => this.shutdown(error));
+      }
+    }
+    return new HandlerRegistration(() => {
+      this.dynamicHandlers.delete(handler);
+    });
+  }
+  get signal() {
+    return this.abortController.signal;
+  }
+  get closed() {
+    return this.closedPromise;
+  }
+  getContext() {
+    return this.context;
+  }
+  sendRequest(method, params, mapResponse, options = {}) {
+    if (this.abortController.signal.aborted) {
+      return rejectedPromise(this.closedReason());
+    }
+    const request = this.prepareRequest(method, params, mapResponse, options);
+    const requestSent = this.sendMessage(request.message);
+    requestSent.catch(() => {});
+    if (options.cancellationSignal?.aborted) {
+      request.cancel();
+    }
+    return request.response;
+  }
+  sendCancelRequest(requestId) {
+    return this.sendNotification(CANCEL_REQUEST_METHOD, { requestId });
+  }
+  sendNotification(method, params) {
+    if (this.abortController.signal.aborted) {
+      return rejectedPromise(this.closedReason());
+    }
+    return this.sendMessage({ jsonrpc: "2.0", method, params });
+  }
+  prepareRequest(method, params, mapResponse, options = {}) {
+    const id = this.nextRequestId++;
+    let cancel = () => {};
+    const response = new Promise((resolve, reject) => {
+      const pendingResponse = {
+        resolve: (value) => {
+          try {
+            resolve(mapResponse ? mapResponse(value) : value);
+          } catch (error) {
+            reject(error);
+          }
+        },
+        reject
+      };
+      cancel = () => {
+        if (pendingResponse.cancellationSent) {
+          return;
+        }
+        pendingResponse.cancellationSent = true;
+        pendingResponse.cleanup?.();
+        this.sendCancelRequest(id).catch(() => {});
+        if (options.stopWaitingOnCancel) {
+          pendingResponse.abandoned = true;
+          reject(requestCancelledError(options.cancellationSignal?.reason));
+        }
+      };
+      options.cancellationSignal?.addEventListener("abort", cancel, {
+        once: true
+      });
+      pendingResponse.cleanup = () => {
+        options.cancellationSignal?.removeEventListener("abort", cancel);
+      };
+      this.pendingResponses.set(id, pendingResponse);
+    });
+    response.catch(() => {});
+    return {
+      message: { jsonrpc: "2.0", id, method, params },
+      response,
+      cancel: () => cancel()
+    };
+  }
+  close(error) {
+    if (this.abortController.signal.aborted) {
+      return;
+    }
+    this.closedLocally = true;
+    this.shutdown(error);
+  }
+  closeFromPeer(error) {
+    this.shutdown(error);
+  }
+  shutdown(error) {
+    if (this.abortController.signal.aborted) {
+      return;
+    }
+    const closeError = error ?? new Error("ACP connection closed");
+    this.abortController.abort(closeError);
+    for (const pendingResponse of this.pendingResponses.values()) {
+      pendingResponse.cleanup?.();
+      pendingResponse.reject(closeError);
+    }
+    this.pendingResponses.clear();
+    for (const controller of this.incomingRequests.values()) {
+      controller.abort(closeError);
+    }
+    this.incomingRequests.clear();
+    this.receiveReader?.cancel(closeError).catch(() => {});
+  }
+  initialize(stream, handlers, options) {
+    this.stream = stream;
+    this.staticHandlers = handlers;
+    this.fallbackHandlers = [...options?.fallbackHandlers ?? []];
+    this.closedPromise = new Promise((resolve) => {
+      this.abortController.signal.addEventListener("abort", () => resolve());
+    });
+    nextTask();
+    this.receive();
+  }
+  legacyHandler(requestHandler, notificationHandler) {
+    return {
+      handleMessage: async (message, cx) => {
+        if (message.kind === "request") {
+          const result = await requestHandler(message.method, message.params, cx);
+          await message.responder.respond(result);
+        } else {
+          await notificationHandler(message.method, message.params, cx);
+        }
+        return Handled.yes();
+      }
+    };
+  }
+  async receive() {
+    let closeError = undefined;
+    try {
+      const reader = this.stream.readable.getReader();
+      this.receiveReader = reader;
+      try {
+        while (!this.abortController.signal.aborted) {
+          const { value: message, done } = await reader.read();
+          if (this.abortController.signal.aborted) {
+            break;
+          }
+          if (done) {
+            break;
+          }
+          this.receiveUnvalidatedMessage(message);
+          await nextTask();
+        }
+      } finally {
+        if (this.receiveReader === reader) {
+          this.receiveReader = undefined;
+        }
+        reader.releaseLock();
+      }
+    } catch (error) {
+      closeError = error;
+    } finally {
+      this.shutdown(closeError);
+    }
+  }
+  receiveUnvalidatedMessage(message) {
+    if (Array.isArray(message)) {
+      this.sendMessage(protocolErrorResponse(RequestError.invalidRequest(undefined, "JSON-RPC batches are not supported"))).catch(() => {});
+      return;
+    }
+    if (!isRequestMessage(message) && !isNotificationMessage(message) && !isResponseShapedMessage(message)) {
+      this.sendMessage(protocolErrorResponse(RequestError.invalidRequest(message))).catch(() => {});
+      return;
+    }
+    this.receiveMessage(message);
+  }
+  receiveMessage(message) {
+    if (this.abortController.signal.aborted) {
+      return Promise.resolve();
+    }
+    if (!isRecord(message)) {
+      console.error("Invalid message", describeInvalidMessage(message));
+      return Promise.resolve();
+    }
+    if ("method" in message) {
+      if (!("id" in message)) {
+        this.handleProtocolNotification(message);
+      }
+      return this.processIncomingMessage(this.toIncomingMessage(message)).catch((error) => this.shutdown(error));
+    } else if ("id" in message) {
+      this.handleResponse(message);
+    } else {
+      console.error("Invalid message", describeInvalidMessage(message));
+    }
+    return Promise.resolve();
+  }
+  dispatchStopped(message) {
+    return this.abortController.signal.aborted && (this.closedLocally || message.kind === "request");
+  }
+  async processIncomingMessage(message) {
+    if (this.dispatchStopped(message)) {
+      return;
+    }
+    let current = message;
+    let retry = false;
+    try {
+      for (const handler of [
+        ...this.staticHandlers,
+        ...this.dynamicHandlers.values(),
+        ...this.fallbackHandlers
+      ]) {
+        if (this.dispatchStopped(current)) {
+          return;
+        }
+        const result = await handler.handleMessage(current, this.context) ?? {
+          handled: true
+        };
+        if (result.handled) {
+          return;
+        }
+        current = result.message ?? current;
+        retry = retry || Boolean(result.retry);
+      }
+      if (retry) {
+        this.retryQueue.push(current);
+      } else if (current.kind === "request") {
+        await current.responder.respondWithError(RequestError.methodNotFound(current.method));
+      }
+    } catch (error) {
+      if (this.dispatchStopped(current)) {
+        return;
+      }
+      if (current.kind === "request" && !current.responder.responded) {
+        await current.responder.respondWithResult(errorToRequestResult(error, current.responder.signal));
+      } else {
+        const response = errorToResult(error);
+        if ("error" in response) {
+          console.error("Error handling notification", {
+            method: message.method,
+            code: response.error.code,
+            message: response.error.message
+          });
+        }
+      }
+    }
+  }
+  toIncomingMessage(message) {
+    if ("id" in message) {
+      const abortController = new AbortController;
+      this.incomingRequests.set(message.id, abortController);
+      const finishRequest = () => {
+        if (this.incomingRequests.get(message.id) === abortController) {
+          this.incomingRequests.delete(message.id);
+        }
+      };
+      const responder = new RequestResponder(message.id, (result) => {
+        const response = {
+          jsonrpc: "2.0",
+          id: nullIdResponders.has(responder) ? null : message.id,
+          ...result
+        };
+        return this.sendMessage(response);
+      }, abortController.signal, finishRequest);
+      return {
+        kind: "request",
+        method: message.method,
+        params: message.params,
+        raw: message,
+        signal: abortController.signal,
+        responder
+      };
+    }
+    return {
+      kind: "notification",
+      method: message.method,
+      params: message.params,
+      raw: message
+    };
+  }
+  handleResponse(response) {
+    const pendingResponse = this.pendingResponses.get(response.id);
+    if (pendingResponse) {
+      this.pendingResponses.delete(response.id);
+      pendingResponse.cleanup?.();
+      if (pendingResponse.abandoned) {
+        return;
+      }
+      if (!isResponseMessage(response)) {
+        pendingResponse.reject(RequestError.invalidRequest(response));
+      } else if ("result" in response) {
+        pendingResponse.resolve(response.result);
+      } else {
+        const { code, message, data } = response.error;
+        pendingResponse.reject(new RequestError(code, message, data));
+      }
+    } else {
+      console.error("Got response to unknown request", response.id);
+    }
+  }
+  handleProtocolNotification(message) {
+    if (message.method !== CANCEL_REQUEST_METHOD) {
+      return;
+    }
+    const requestId = cancelRequestId(message.params);
+    if (requestId === undefined) {
+      return;
+    }
+    const controller = this.incomingRequests.get(requestId);
+    if (!controller || controller.signal.aborted) {
+      return;
+    }
+    controller.abort(RequestError.requestCancelled({ requestId }));
+  }
+  closedReason() {
+    return this.abortController.signal.reason ?? new Error("ACP connection closed");
+  }
+  async sendMessage(message) {
+    if (this.abortController.signal.aborted) {
+      return rejectedPromise(this.closedReason());
+    }
+    this.writeQueue = this.writeQueue.then(async () => {
+      if (this.abortController.signal.aborted) {
+        throw this.closedReason();
+      }
+      const writer = this.stream.writable.getWriter();
+      try {
+        await writer.write(message);
+      } finally {
+        writer.releaseLock();
+      }
+    }).catch((error) => {
+      this.shutdown(error);
+      throw error;
+    });
+    return this.writeQueue;
+  }
+}
+
+class ConnectionBuilder {
+  handlers = [];
+  fallbackHandlers = [];
+  connectionName;
+  name(name) {
+    this.connectionName = name;
+    return this;
+  }
+  withHandler(handler) {
+    this.handlers.push(handler);
+    return this;
+  }
+  withFallbackHandler(handler) {
+    this.fallbackHandlers.push(handler);
+    return this;
+  }
+  onReceiveMessage(handler) {
+    return this.withHandler({
+      handleMessage: async (message, cx) => await handler(message, cx) ?? Handled.no(message),
+      describe: () => this.connectionName ?? "onReceiveMessage"
+    });
+  }
+  onReceiveRequest(method, parse, handler) {
+    return this.withHandler({
+      handleMessage: async (message, cx) => {
+        if (message.kind !== "request" || message.method !== method) {
+          return Handled.no(message);
+        }
+        const request = parse(message.params);
+        return await handler(request, message.responder, cx) ?? Handled.yes();
+      },
+      describe: () => `${this.connectionName ?? "request"}:${method}`
+    });
+  }
+  onReceiveNotification(method, parse, handler) {
+    return this.withHandler({
+      handleMessage: async (message, cx) => {
+        if (message.kind !== "notification" || message.method !== method) {
+          return Handled.no(message);
+        }
+        const notification = parse(message.params);
+        return await handler(notification, cx) ?? Handled.yes();
+      },
+      describe: () => `${this.connectionName ?? "notification"}:${method}`
+    });
+  }
+  connect(stream, options) {
+    return new Connection(stream, this.handlers, {
+      ...options,
+      fallbackHandlers: [
+        ...options?.fallbackHandlers ?? [],
+        ...this.fallbackHandlers
+      ]
+    });
+  }
+  connectWith(stream, op, options) {
+    return this.connect(stream, options).runUntil(op);
+  }
+}
+
+class RequestError extends Error {
+  code;
+  data;
+  constructor(code, message, data) {
+    super(message);
+    this.code = code;
+    this.name = "RequestError";
+    this.data = data;
+  }
+  static parseError(data, additionalMessage) {
+    return new RequestError(-32700, `Parse error${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
+  }
+  static invalidRequest(data, additionalMessage) {
+    return new RequestError(-32600, `Invalid request${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
+  }
+  static methodNotFound(method) {
+    return new RequestError(-32601, `"Method not found": ${method}`, {
+      method
+    });
+  }
+  static invalidParams(data, additionalMessage) {
+    return new RequestError(-32602, `Invalid params${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
+  }
+  static internalError(data, additionalMessage) {
+    return new RequestError(-32603, `Internal error${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
+  }
+  static requestCancelled(data, additionalMessage) {
+    return new RequestError(-32800, `Request cancelled${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
+  }
+  static authRequired(data, additionalMessage) {
+    return new RequestError(-32000, `Authentication required${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
+  }
+  static resourceNotFound(uri) {
+    return new RequestError(-32002, `Resource not found${uri ? `: ${uri}` : ""}`, uri && { uri });
+  }
+  static sessionNotFound(sessionId) {
+    return new RequestError(-32002, "Resource not found", {
+      sessionId
+    });
+  }
+  static unsupportedProtocolVersion(requested, supported) {
+    return new RequestError(-32022, "Unsupported protocol version", {
+      requested,
+      supported: [...supported]
+    });
+  }
+  toResult() {
+    return {
+      error: {
+        code: this.code,
+        message: this.message,
+        data: this.data
+      }
+    };
+  }
+  toErrorResponse() {
+    return {
+      code: this.code,
+      message: this.message,
+      data: this.data
+    };
+  }
+}
+function protocolErrorResponse(error) {
+  return {
+    jsonrpc: "2.0",
+    id: null,
+    error: error.toErrorResponse()
+  };
+}
+
+// node_modules/@agentclientprotocol/sdk/dist/v1/unstable/schema/index.js
+var AGENT_METHODS = {
+  initialize: "initialize",
+  authenticate: "authenticate",
+  providers_list: "providers/list",
+  providers_set: "providers/set",
+  providers_disable: "providers/disable",
+  session_new: "session/new",
+  session_load: "session/load",
+  session_set_mode: "session/set_mode",
+  session_set_config_option: "session/set_config_option",
+  session_prompt: "session/prompt",
+  session_cancel: "session/cancel",
+  mcp_message: "mcp/message",
+  session_list: "session/list",
+  session_delete: "session/delete",
+  session_fork: "session/fork",
+  session_archive: "session/archive",
+  session_unarchive: "session/unarchive",
+  session_status: "session/status",
+  session_options: "session/options",
+  session_set_title: "session/set_title",
+  session_resume: "session/resume",
+  session_close: "session/close",
+  logout: "logout",
+  auth_status: "auth/status",
+  quota_status: "quota/status"
+};
+var CLIENT_METHODS = {
+  session_request_permission: "session/request_permission",
+  session_update: "session/update",
+  fs_write_text_file: "fs/write_text_file",
+  fs_read_text_file: "fs/read_text_file",
+  terminal_create: "terminal/create",
+  terminal_output: "terminal/output",
+  terminal_release: "terminal/release",
+  terminal_wait_for_exit: "terminal/wait_for_exit",
+  terminal_kill: "terminal/kill",
+  mcp_message: "mcp/message",
+  elicitation_create: "elicitation/create",
+  elicitation_complete: "elicitation/complete",
+  auth_status_update: "auth/status_update",
+  quota_status_update: "quota/status_update"
+};
+var PROTOCOL_METHODS = {
+  cancel_request: "$/cancel_request"
+};
+var PROTOCOL_VERSION = 1;
+
+// node_modules/@agentclientprotocol/sdk/dist/core/schema-deserialize.js
+var skippedItem = /* @__PURE__ */ Symbol("skippedItem");
+var MAX_COLLECTION_ISSUES = 20;
+function parseNested(schema, value, context, path = []) {
+  const result = schema["~standard"].validate(value);
+  if (result instanceof Promise) {
+    result.catch(() => {});
+    return schema.parse(value);
+  }
+  if (!result.issues)
+    return result.value;
+  for (const issue of result.issues) {
+    context.addIssue({
+      ...issue,
+      path: [...path, ...issue.path ?? []],
+      input: value
+    });
+  }
+  return NEVER;
+}
+function limitIssues(schema) {
+  const isArray = schema instanceof ZodArray;
+  const itemSchema = isArray ? schema.element : schema.valueType;
+  const container = isArray ? schema.clone({ ...schema.def, element: unknown() }) : schema.clone({ ...schema.def, valueType: unknown() });
+  return container.transform((value, context) => {
+    const items = value;
+    const keys = Array.isArray(value) ? value.keys() : Object.keys(items);
+    for (const key of keys) {
+      items[key] = parseNested(itemSchema, items[key], context, [key]);
+      if (context.issues.length >= MAX_COLLECTION_ISSUES)
+        break;
+    }
+    return items;
+  });
+}
+function defaultOnError(schema, fallback) {
+  return schema.catch(fallback);
+}
+function requiredDefaultOnError(schema, fallback) {
+  const schemaWithCatch = schema.catch(fallback);
+  return unknown().transform((value, context) => {
+    if (value !== undefined)
+      return schemaWithCatch.parse(value);
+    context.addIssue({
+      code: "custom",
+      message: "Required value is missing"
+    });
+    return NEVER;
+  });
+}
+function stringTag(value, key) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return;
+  }
+  const tag = value[key];
+  return typeof tag === "string" ? tag : undefined;
+}
+function excludeKnownTags(schema, key, knownTags) {
+  return schema.superRefine((value, context) => {
+    const tag = stringTag(value, key);
+    if (tag !== undefined && knownTags.includes(tag)) {
+      context.addIssue({
+        code: "custom",
+        path: [key],
+        message: `${key} ${JSON.stringify(tag)} is reserved by a known variant, ` + `but the value does not match that variant's schema`
+      });
+    }
+  });
+}
+function literalTag(option, key) {
+  if (option instanceof ZodIntersection) {
+    return literalTag(option.def.left, key) ?? literalTag(option.def.right, key);
+  }
+  if (option instanceof ZodObject) {
+    const field = option.shape[key];
+    if (field instanceof ZodLiteral)
+      return field.value;
+  }
+  return;
+}
+function selectOptionsByTag(schema, key) {
+  if (!(schema instanceof ZodUnion))
+    return () => schema;
+  const { options } = schema;
+  const tags = options.map((option) => literalTag(option, key));
+  const optionsFor = (tag) => union(options.filter((_, index) => tags[index] === undefined || tags[index] === tag));
+  const byTag = new Map;
+  for (const tag of tags) {
+    if (tag !== undefined)
+      byTag.set(tag, optionsFor(tag));
+  }
+  const untagged = optionsFor(undefined);
+  return (tag) => tag === undefined ? schema : byTag.get(tag) ?? untagged;
+}
+function preserveCustomPayload(schema, key, knownTags) {
+  const selectOptions = selectOptionsByTag(schema, key);
+  return unknown().transform((value, context) => {
+    const tag = stringTag(value, key);
+    const parsed = parseNested(selectOptions(tag), value, context);
+    if (parsed === NEVER)
+      return NEVER;
+    const output = parsed;
+    if (tag !== undefined && !knownTags.includes(tag)) {
+      const raw = value;
+      for (const [property, rawValue] of Object.entries(raw)) {
+        if (property === "__proto__")
+          continue;
+        if (!Object.hasOwn(output, property))
+          output[property] = rawValue;
+      }
+    }
+    return output;
+  });
+}
+function defaultOnErrorOptionalStringTag(schema, key) {
+  return preprocess((value) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      return value;
+    }
+    const record = value;
+    const tag = record[key];
+    if (tag === undefined || tag === null || typeof tag === "string") {
+      return value;
+    }
+    const normalized = { ...record };
+    delete normalized[key];
+    return normalized;
+  }, schema);
+}
+function vecSkipError(itemSchema) {
+  return array(itemSchema.catch(skippedItem)).transform((items) => items.filter((item) => item !== skippedItem));
+}
+function defaultOnNull(schema, empty) {
+  return preprocess((value) => value === null ? empty() : value, schema);
+}
+function wideInt() {
+  return number2().refine(Number.isInteger, {
+    error: "Invalid input: expected int, received number"
+  });
+}
+function untaggedFallback(schema, key, rule) {
+  return unknown().transform((value, context) => {
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      const tag = value[key];
+      const rejected = "reserved" in rule ? typeof tag === "string" && rule.reserved.includes(tag) : tag !== undefined && !(typeof tag === "string" && rule.allowed.includes(tag));
+      if (rejected) {
+        context.addIssue({
+          code: "custom",
+          path: [key],
+          message: "reserved" in rule ? `${key} ${JSON.stringify(tag)} is reserved by another ` + `variant, but the value does not match that variant's schema` : `${key} ${JSON.stringify(tag)} does not select this ` + `variant: omit it or use one of ${JSON.stringify(rule.allowed)}`
+        });
+        return NEVER;
+      }
+    }
+    return parseNested(schema, value, context);
+  });
+}
+function requireCompanionKey(schema, key, companion) {
+  return schema.superRefine((value, context) => {
+    if (stringTag(value, key) === undefined)
+      return;
+    if (stringTag(value, companion) !== undefined)
+      return;
+    context.addIssue({
+      code: "custom",
+      path: [companion],
+      message: `\`${companion}\` is required when \`${key}\` is present`
+    });
+  });
+}
+
+// node_modules/@agentclientprotocol/sdk/dist/v1/unstable/schema/zod.gen.js
+var zRequestId = union([wideInt(), string2()]).nullable();
+var zSessionId = string2();
+var zWriteTextFileRequest = object({
+  sessionId: zSessionId,
+  path: string2(),
+  content: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zReadTextFileRequest = object({
+  sessionId: zSessionId,
+  path: string2(),
+  line: int().gte(0).max(4294967295, {
+    error: "Invalid value: Expected uint32 to be <= 4294967295"
+  }).nullish(),
+  limit: int().gte(0).max(4294967295, {
+    error: "Invalid value: Expected uint32 to be <= 4294967295"
+  }).nullish(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zToolCallId = string2();
+var zToolKind = union([
+  literal("read"),
+  literal("edit"),
+  literal("delete"),
+  literal("move"),
+  literal("search"),
+  literal("execute"),
+  literal("think"),
+  literal("fetch"),
+  literal("switch_mode"),
+  literal("other")
+]);
+var zToolCallStatus = union([
+  literal("pending"),
+  literal("in_progress"),
+  literal("completed"),
+  literal("failed")
+]);
+var zRole = union([literal("assistant"), literal("user")]);
+var zAnnotations = object({
+  audience: defaultOnError(vecSkipError(zRole).nullish(), () => {
+    return;
+  }),
+  lastModified: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  priority: defaultOnError(number2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zTextContent = object({
+  annotations: defaultOnError(zAnnotations.nullish(), () => {
+    return;
+  }),
+  text: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zImageContent = object({
+  annotations: defaultOnError(zAnnotations.nullish(), () => {
+    return;
+  }),
+  data: string2(),
+  mimeType: string2(),
+  uri: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAudioContent = object({
+  annotations: defaultOnError(zAnnotations.nullish(), () => {
+    return;
+  }),
+  data: string2(),
+  mimeType: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zResourceLink = object({
+  annotations: defaultOnError(zAnnotations.nullish(), () => {
+    return;
+  }),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  mimeType: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  name: string2(),
+  size: defaultOnError(wideInt().nullish(), () => {
+    return;
+  }),
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  uri: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zTextResourceContents = object({
+  mimeType: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  text: string2(),
+  uri: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zBlobResourceContents = object({
+  blob: string2(),
+  mimeType: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  uri: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zEmbeddedResourceResource = union([
+  zTextResourceContents,
+  zBlobResourceContents
+]);
+var zEmbeddedResource = object({
+  annotations: defaultOnError(zAnnotations.nullish(), () => {
+    return;
+  }),
+  resource: zEmbeddedResourceResource,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zContentBlock = union([
+  zTextContent.and(object({
+    type: literal("text")
+  })),
+  zImageContent.and(object({
+    type: literal("image")
+  })),
+  zAudioContent.and(object({
+    type: literal("audio")
+  })),
+  zResourceLink.and(object({
+    type: literal("resource_link")
+  })),
+  zEmbeddedResource.and(object({
+    type: literal("resource")
+  }))
+]);
+var zContent = object({
+  content: zContentBlock,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zDiff = object({
+  path: string2(),
+  oldText: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  newText: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zTerminalId = string2();
+var zTerminal = object({
+  terminalId: zTerminalId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionReference = object({
+  sessionId: zSessionId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zToolCallContent = union([
+  zContent.and(object({
+    type: literal("content")
+  })),
+  zDiff.and(object({
+    type: literal("diff")
+  })),
+  zTerminal.and(object({
+    type: literal("terminal")
+  })),
+  zSessionReference.and(object({
+    type: literal("session")
+  }))
+]);
+var zToolCallLocation = object({
+  path: string2(),
+  line: defaultOnError(int().gte(0).max(4294967295, {
+    error: "Invalid value: Expected uint32 to be <= 4294967295"
+  }).nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zToolCallUpdate = object({
+  toolCallId: zToolCallId,
+  kind: defaultOnError(zToolKind.nullish(), () => {
+    return;
+  }),
+  status: defaultOnError(zToolCallStatus.nullish(), () => {
+    return;
+  }),
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  name: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  content: defaultOnError(vecSkipError(zToolCallContent).nullish(), () => {
+    return;
+  }),
+  locations: defaultOnError(vecSkipError(zToolCallLocation).nullish(), () => {
+    return;
+  }),
+  rawInput: defaultOnError(unknown().optional(), () => {
+    return;
+  }),
+  rawOutput: defaultOnError(unknown().optional(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPermissionOptionId = string2();
+var zPermissionOptionKind = union([
+  literal("allow_once"),
+  literal("allow_always"),
+  literal("reject_once"),
+  literal("reject_always")
+]);
+var zPermissionOption = object({
+  optionId: zPermissionOptionId,
+  name: string2(),
+  kind: zPermissionOptionKind,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zRequestPermissionRequest = object({
+  sessionId: zSessionId,
+  toolCall: zToolCallUpdate,
+  options: limitIssues(array(zPermissionOption)),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zEnvVariable = object({
+  name: string2(),
+  value: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCreateTerminalRequest = object({
+  sessionId: zSessionId,
+  command: string2(),
+  args: defaultOnNull(limitIssues(array(string2())), () => []).optional(),
+  env: defaultOnNull(limitIssues(array(zEnvVariable)), () => []).optional(),
+  cwd: string2().nullish(),
+  outputByteLimit: wideInt().gte(0).nullish(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zTerminalOutputRequest = object({
+  sessionId: zSessionId,
+  terminalId: zTerminalId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zReleaseTerminalRequest = object({
+  sessionId: zSessionId,
+  terminalId: zTerminalId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zWaitForTerminalExitRequest = object({
+  sessionId: zSessionId,
+  terminalId: zTerminalId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zKillTerminalRequest = object({
+  sessionId: zSessionId,
+  terminalId: zTerminalId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zElicitationSessionScope = object({
+  sessionId: zSessionId,
+  toolCallId: defaultOnError(zToolCallId.nullish(), () => {
+    return;
+  })
+});
+var zElicitationRequestScope = object({
+  requestId: zRequestId
+});
+var zElicitationSchemaType = literal("object");
+var zStringFormat = union([
+  literal("email"),
+  literal("uri"),
+  literal("date"),
+  literal("date-time")
+]);
+var zEnumOption = object({
+  const: string2(),
+  title: string2(),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zStringPropertySchema = object({
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  minLength: int().gte(0).max(4294967295, {
+    error: "Invalid value: Expected uint32 to be <= 4294967295"
+  }).nullish(),
+  maxLength: int().gte(0).max(4294967295, {
+    error: "Invalid value: Expected uint32 to be <= 4294967295"
+  }).nullish(),
+  pattern: string2().nullish(),
+  format: zStringFormat.nullish(),
+  default: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  enum: limitIssues(array(string2())).nullish(),
+  oneOf: limitIssues(array(zEnumOption)).nullish(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zNumberPropertySchema = object({
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  minimum: number2().nullish(),
+  maximum: number2().nullish(),
+  default: defaultOnError(number2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zIntegerPropertySchema = object({
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  minimum: wideInt().nullish(),
+  maximum: wideInt().nullish(),
+  default: defaultOnError(wideInt().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zBooleanPropertySchema = object({
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  default: defaultOnError(boolean2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zStringMultiSelectItems = object({
+  enum: limitIssues(array(string2())),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zTitledMultiSelectItems = object({
+  anyOf: limitIssues(array(zEnumOption)),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zMultiSelectItems = preserveCustomPayload(union([
+  zStringMultiSelectItems.and(object({
+    type: literal("string")
+  })),
+  excludeKnownTags(object({
+    type: string2()
+  }), "type", ["string"]),
+  zTitledMultiSelectItems
+]), "type", ["string"]);
+var zMultiSelectPropertySchema = object({
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  minItems: wideInt().gte(0).nullish(),
+  maxItems: wideInt().gte(0).nullish(),
+  items: zMultiSelectItems,
+  default: defaultOnError(vecSkipError(string2()).nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zElicitationPropertySchema = preserveCustomPayload(union([
+  zStringPropertySchema.and(object({
+    type: literal("string")
+  })),
+  zNumberPropertySchema.and(object({
+    type: literal("number")
+  })),
+  zIntegerPropertySchema.and(object({
+    type: literal("integer")
+  })),
+  zBooleanPropertySchema.and(object({
+    type: literal("boolean")
+  })),
+  zMultiSelectPropertySchema.and(object({
+    type: literal("array")
+  })),
+  excludeKnownTags(object({
+    type: string2()
+  }), "type", ["array", "boolean", "integer", "number", "string"])
+]), "type", ["array", "boolean", "integer", "number", "string"]);
+var zElicitationSchema = object({
+  type: defaultOnError(zElicitationSchemaType.optional().default("object"), () => "object"),
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  properties: limitIssues(record2(string2(), zElicitationPropertySchema)).optional().default({}),
+  required: limitIssues(array(string2())).nullish(),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zElicitationFormMode = intersection(union([zElicitationSessionScope, zElicitationRequestScope]), object({
+  requestedSchema: zElicitationSchema
+}));
+var zElicitationId = string2();
+var zElicitationUrlMode = intersection(union([zElicitationSessionScope, zElicitationRequestScope]), object({
+  elicitationId: zElicitationId,
+  url: url()
+}));
+var zCreateElicitationRequest = preserveCustomPayload(intersection(union([
+  zElicitationFormMode.and(object({
+    mode: literal("form")
+  })),
+  zElicitationUrlMode.and(object({
+    mode: literal("url")
+  })),
+  excludeKnownTags(intersection(union([zElicitationSessionScope, zElicitationRequestScope]), object({
+    mode: string2()
+  })), "mode", ["form", "url"])
+]), object({
+  message: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+})), "mode", ["form", "url"]);
+var zMcpServerAcpId = string2();
+var zMcpRequestId = string2();
+var zMessageMcpRequest = requireCompanionKey(object({
+  serverId: zMcpServerAcpId,
+  requestId: zMcpRequestId,
+  method: string2(),
+  params: record2(string2(), unknown()).nullish(),
+  sessionId: zSessionId.nullish(),
+  toolCallId: defaultOnError(zToolCallId.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+}), "toolCallId", "sessionId");
+var zExtRequest = unknown();
+var zAgentRequest = object({
+  id: zRequestId,
+  method: string2(),
+  params: union([
+    zWriteTextFileRequest,
+    zReadTextFileRequest,
+    zRequestPermissionRequest,
+    zCreateTerminalRequest,
+    zTerminalOutputRequest,
+    zReleaseTerminalRequest,
+    zWaitForTerminalExitRequest,
+    zKillTerminalRequest,
+    zCreateElicitationRequest,
+    zMessageMcpRequest,
+    zExtRequest
+  ]).nullish()
+});
+var zProtocolVersion = int().gte(0).lte(65535);
+var zPromptCapabilities = object({
+  image: defaultOnError(boolean2().optional().default(false), () => false),
+  audio: defaultOnError(boolean2().optional().default(false), () => false),
+  embeddedContext: defaultOnError(boolean2().optional().default(false), () => false),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zMcpCapabilities = object({
+  http: defaultOnError(boolean2().optional().default(false), () => false),
+  sse: defaultOnError(boolean2().optional().default(false), () => false),
+  acp: defaultOnError(boolean2().optional().default(false), () => false),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionListCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionDeleteCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionAdditionalDirectoriesCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionSystemPromptOverrideCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionSystemPromptModeCapabilities = object({
+  override: defaultOnError(zSessionSystemPromptOverrideCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionSystemPromptCapabilities = object({
+  mode: defaultOnError(zSessionSystemPromptModeCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionForkCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionArchiveCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionStatusCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionOptionsCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionTitleCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionResumeCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionCloseCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionCapabilities = object({
+  list: defaultOnError(zSessionListCapabilities.nullish(), () => {
+    return;
+  }),
+  delete: defaultOnError(zSessionDeleteCapabilities.nullish(), () => {
+    return;
+  }),
+  additionalDirectories: defaultOnError(zSessionAdditionalDirectoriesCapabilities.nullish(), () => {
+    return;
+  }),
+  systemPrompt: defaultOnError(zSessionSystemPromptCapabilities.nullish(), () => {
+    return;
+  }),
+  fork: defaultOnError(zSessionForkCapabilities.nullish(), () => {
+    return;
+  }),
+  archive: defaultOnError(zSessionArchiveCapabilities.nullish(), () => {
+    return;
+  }),
+  status: defaultOnError(zSessionStatusCapabilities.nullish(), () => {
+    return;
+  }),
+  options: defaultOnError(zSessionOptionsCapabilities.nullish(), () => {
+    return;
+  }),
+  title: defaultOnError(zSessionTitleCapabilities.nullish(), () => {
+    return;
+  }),
+  resume: defaultOnError(zSessionResumeCapabilities.nullish(), () => {
+    return;
+  }),
+  close: defaultOnError(zSessionCloseCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthStatusCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zLogoutCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAgentAuthCapabilities = object({
+  status: defaultOnError(zAuthStatusCapabilities.nullish(), () => {
+    return;
+  }),
+  logout: defaultOnError(zLogoutCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zProvidersCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zQuotaCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAgentCapabilities = object({
+  loadSession: defaultOnError(boolean2().optional().default(false), () => false),
+  promptCapabilities: defaultOnError(zPromptCapabilities.optional().default({
+    image: false,
+    audio: false,
+    embeddedContext: false
+  }), () => ({
+    image: false,
+    audio: false,
+    embeddedContext: false
+  })),
+  mcpCapabilities: defaultOnError(zMcpCapabilities.optional().default({
+    http: false,
+    sse: false,
+    acp: false
+  }), () => ({
+    http: false,
+    sse: false,
+    acp: false
+  })),
+  sessionCapabilities: defaultOnError(zSessionCapabilities.optional().default({}), () => ({})),
+  auth: defaultOnError(zAgentAuthCapabilities.optional().default({}), () => ({})),
+  providers: defaultOnError(zProvidersCapabilities.nullish(), () => {
+    return;
+  }),
+  quota: defaultOnError(zQuotaCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthMethodId = string2();
+var zAuthMethodTerminal = object({
+  id: zAuthMethodId,
+  name: string2(),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  args: defaultOnNull(limitIssues(array(string2())), () => []).optional(),
+  env: defaultOnNull(limitIssues(record2(string2(), string2())), () => ({})).optional(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthMethodAgent = object({
+  id: zAuthMethodId,
+  name: string2(),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthMethod = union([
+  zAuthMethodTerminal.and(object({
+    type: literal("terminal")
+  })),
+  zAuthMethodAgent
+]);
+var zImplementation = object({
+  name: string2(),
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  version: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zInitializeResponse = object({
+  protocolVersion: zProtocolVersion,
+  agentCapabilities: defaultOnError(zAgentCapabilities.optional().default({
+    loadSession: false,
+    promptCapabilities: {
+      image: false,
+      audio: false,
+      embeddedContext: false
+    },
+    mcpCapabilities: {
+      http: false,
+      sse: false,
+      acp: false
+    },
+    sessionCapabilities: {},
+    auth: {}
+  }), () => ({
+    loadSession: false,
+    promptCapabilities: {
+      image: false,
+      audio: false,
+      embeddedContext: false
+    },
+    mcpCapabilities: {
+      http: false,
+      sse: false,
+      acp: false
+    },
+    sessionCapabilities: {},
+    auth: {}
+  })),
+  authMethods: defaultOnError(vecSkipError(zAuthMethod).optional().default([]), () => []),
+  agentInfo: defaultOnError(zImplementation.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthenticateResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zProviderId = string2();
+var zLlmProtocol = union([
+  literal("anthropic"),
+  literal("openai"),
+  literal("azure"),
+  literal("vertex"),
+  literal("bedrock"),
+  string2()
+]);
+var zProviderCurrentConfig = object({
+  apiType: zLlmProtocol,
+  baseUrl: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zProviderInfo = object({
+  providerId: zProviderId,
+  supported: requiredDefaultOnError(vecSkipError(zLlmProtocol), () => []),
+  required: boolean2(),
+  current: zProviderCurrentConfig.nullish(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zListProvidersResponse = object({
+  providers: limitIssues(array(zProviderInfo)),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSetProviderResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zDisableProviderResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zLogoutResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthState = union([
+  literal("authenticated"),
+  literal("unauthenticated"),
+  literal("not_required"),
+  literal("unknown"),
+  string2()
+]);
+var zAuthAccount = object({
+  label: string2(),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  active: defaultOnError(boolean2().nullish(), () => {
+    return;
+  }),
+  name: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  email: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  organization: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthStatusResponse = object({
+  state: zAuthState,
+  accounts: defaultOnError(vecSkipError(zAuthAccount).optional(), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zQuotaPoolId = string2();
+var zQuotaPoolState = union([
+  literal("available"),
+  literal("exhausted"),
+  literal("unavailable"),
+  string2()
+]);
+var zQuotaMeterId = string2();
+var zQuotaMeterStatus = union([
+  literal("ok"),
+  literal("warning"),
+  literal("exceeded"),
+  string2()
+]);
+var zQuotaMeter = object({
+  meterId: zQuotaMeterId,
+  label: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  usedPercent: defaultOnError(number2().nullish(), () => {
+    return;
+  }),
+  used: defaultOnError(number2().nullish(), () => {
+    return;
+  }),
+  limit: defaultOnError(number2().nullish(), () => {
+    return;
+  }),
+  remaining: defaultOnError(number2().nullish(), () => {
+    return;
+  }),
+  unit: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  window: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  resetsAt: defaultOnError(datetime2({ offset: true }).nullish(), () => {
+    return;
+  }),
+  status: defaultOnError(zQuotaMeterStatus.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zQuotaPool = object({
+  poolId: zQuotaPoolId,
+  label: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  url: defaultOnError(url().nullish(), () => {
+    return;
+  }),
+  state: defaultOnError(zQuotaPoolState.nullish(), () => {
+    return;
+  }),
+  meters: requiredDefaultOnError(vecSkipError(zQuotaMeter), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zQuotaStatusResponse = object({
+  pools: requiredDefaultOnError(vecSkipError(zQuotaPool), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionModeId = string2();
+var zSessionMode = object({
+  id: zSessionModeId,
+  name: string2(),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionModeState = object({
+  currentModeId: zSessionModeId,
+  availableModes: requiredDefaultOnError(vecSkipError(zSessionMode), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionConfigId = string2();
+var zSessionConfigOptionCategory = union([
+  literal("mode"),
+  literal("model"),
+  literal("model_config"),
+  literal("speed"),
+  literal("thought_level"),
+  string2()
+]);
+var zSessionConfigValueId = string2();
+var zSessionConfigSelectOption = object({
+  value: zSessionConfigValueId,
+  name: string2(),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionConfigGroupId = string2();
+var zSessionConfigSelectGroup = object({
+  group: zSessionConfigGroupId,
+  name: string2(),
+  options: requiredDefaultOnError(vecSkipError(zSessionConfigSelectOption), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionConfigSelectOptions = union([
+  limitIssues(array(zSessionConfigSelectOption)),
+  limitIssues(array(zSessionConfigSelectGroup))
+]);
+var zSessionConfigSelect = object({
+  currentValue: zSessionConfigValueId,
+  options: zSessionConfigSelectOptions
+});
+var zSessionConfigBoolean = object({
+  currentValue: boolean2()
+});
+var zSessionConfigOption = intersection(union([
+  zSessionConfigSelect.and(object({
+    type: literal("select")
+  })),
+  zSessionConfigBoolean.and(object({
+    type: literal("boolean")
+  }))
+]), object({
+  id: zSessionConfigId,
+  name: string2(),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  category: defaultOnError(zSessionConfigOptionCategory.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+}));
+var zNewSessionResponse = object({
+  sessionId: zSessionId,
+  modes: defaultOnError(zSessionModeState.nullish(), () => {
+    return;
+  }),
+  configOptions: defaultOnError(vecSkipError(zSessionConfigOption).nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zLoadSessionResponse = object({
+  modes: defaultOnError(zSessionModeState.nullish(), () => {
+    return;
+  }),
+  configOptions: defaultOnError(vecSkipError(zSessionConfigOption).nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionInfo = object({
+  sessionId: zSessionId,
+  cwd: string2(),
+  additionalDirectories: defaultOnError(vecSkipError(string2()).optional(), () => []),
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  updatedAt: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  archived: defaultOnError(boolean2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zListSessionsResponse = object({
+  sessions: requiredDefaultOnError(vecSkipError(zSessionInfo), () => []),
+  nextCursor: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zDeleteSessionResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zForkSessionResponse = object({
+  sessionId: zSessionId,
+  modes: defaultOnError(zSessionModeState.nullish(), () => {
+    return;
+  }),
+  configOptions: defaultOnError(vecSkipError(zSessionConfigOption).nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zArchiveSessionResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zUnarchiveSessionResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionStatus = union([
+  literal("open"),
+  literal("saved"),
+  string2()
+]);
+var zSessionStatusResponse = object({
+  status: zSessionStatus,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionOptionsResponse = object({
+  modes: defaultOnError(zSessionModeState.nullish(), () => {
+    return;
+  }),
+  configOptions: defaultOnError(vecSkipError(zSessionConfigOption).nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSetSessionTitleResponse = object({
+  title: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zResumeSessionResponse = object({
+  modes: defaultOnError(zSessionModeState.nullish(), () => {
+    return;
+  }),
+  configOptions: defaultOnError(vecSkipError(zSessionConfigOption).nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCloseSessionResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSetSessionModeResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSetSessionConfigOptionResponse = object({
+  configOptions: requiredDefaultOnError(vecSkipError(zSessionConfigOption), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zStopReason = union([
+  literal("end_turn"),
+  literal("max_tokens"),
+  literal("max_turn_requests"),
+  literal("refusal"),
+  literal("cancelled")
+]);
+var zPromptResponse = object({
+  stopReason: zStopReason,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zExtResponse = unknown();
+var zErrorCode = union([
+  literal(-32700),
+  literal(-32600),
+  literal(-32601),
+  literal(-32602),
+  literal(-32603),
+  literal(-32800),
+  literal(-32000),
+  literal(-32002),
+  literal(-32003),
+  literal(-32004),
+  int().min(-2147483648, {
+    error: "Invalid value: Expected int32 to be >= -2147483648"
+  }).max(2147483647, {
+    error: "Invalid value: Expected int32 to be <= 2147483647"
+  })
+]);
+var zError = object({
+  code: zErrorCode,
+  message: string2(),
+  data: defaultOnError(unknown().optional(), () => {
+    return;
+  })
+});
+var zAgentResponse = union([
+  object({
+    id: zRequestId,
+    result: union([
+      zInitializeResponse,
+      zAuthenticateResponse,
+      zListProvidersResponse,
+      zSetProviderResponse,
+      zDisableProviderResponse,
+      zLogoutResponse,
+      zAuthStatusResponse,
+      zQuotaStatusResponse,
+      zNewSessionResponse,
+      zLoadSessionResponse,
+      zListSessionsResponse,
+      zDeleteSessionResponse,
+      zForkSessionResponse,
+      zArchiveSessionResponse,
+      zUnarchiveSessionResponse,
+      zSessionStatusResponse,
+      zSessionOptionsResponse,
+      zSetSessionTitleResponse,
+      zResumeSessionResponse,
+      zCloseSessionResponse,
+      zSetSessionModeResponse,
+      zSetSessionConfigOptionResponse,
+      zPromptResponse,
+      zExtResponse
+    ])
+  }),
+  object({
+    id: zRequestId,
+    error: zError
+  })
+]);
+var zMessageId = string2();
+var zContentChunk = object({
+  content: zContentBlock,
+  messageId: defaultOnError(zMessageId.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zToolCall = object({
+  toolCallId: zToolCallId,
+  title: string2(),
+  name: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  kind: defaultOnError(zToolKind.optional(), () => {
+    return;
+  }),
+  status: defaultOnError(zToolCallStatus.optional(), () => {
+    return;
+  }),
+  content: defaultOnError(vecSkipError(zToolCallContent).optional(), () => []),
+  locations: defaultOnError(vecSkipError(zToolCallLocation).optional(), () => []),
+  rawInput: defaultOnError(unknown().optional(), () => {
+    return;
+  }),
+  rawOutput: defaultOnError(unknown().optional(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPlanEntryPriority = union([
+  literal("high"),
+  literal("medium"),
+  literal("low")
+]);
+var zPlanEntryStatus = union([
+  literal("pending"),
+  literal("in_progress"),
+  literal("completed")
+]);
+var zPlanEntry = object({
+  content: string2(),
+  priority: zPlanEntryPriority,
+  status: zPlanEntryStatus,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPlan = object({
+  entries: requiredDefaultOnError(vecSkipError(zPlanEntry), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPlanId = string2();
+var zPlanItems = object({
+  planId: zPlanId,
+  entries: requiredDefaultOnError(vecSkipError(zPlanEntry), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPlanMarkdown = object({
+  planId: zPlanId,
+  content: string2(),
+  path: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPlanUpdateContent = union([
+  zPlanItems.and(object({
+    type: literal("items")
+  })),
+  zPlanMarkdown.and(object({
+    type: literal("markdown")
+  }))
+]);
+var zPlanUpdate = object({
+  plan: zPlanUpdateContent,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPlanRemoved = object({
+  planId: zPlanId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zUnstructuredCommandInput = object({
+  hint: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAvailableCommandInput = zUnstructuredCommandInput;
+var zAvailableCommand = object({
+  name: string2(),
+  description: string2(),
+  input: defaultOnError(zAvailableCommandInput.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAvailableCommandsUpdate = object({
+  availableCommands: requiredDefaultOnError(vecSkipError(zAvailableCommand), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCurrentModeUpdate = object({
+  currentModeId: zSessionModeId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zConfigOptionUpdate = object({
+  configOptions: requiredDefaultOnError(vecSkipError(zSessionConfigOption), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionInfoUpdate = object({
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  updatedAt: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCost = object({
+  amount: number2(),
+  currency: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zUsage = object({
+  totalTokens: wideInt().gte(0),
+  inputTokens: defaultOnError(wideInt().gte(0).nullish(), () => {
+    return;
+  }),
+  outputTokens: defaultOnError(wideInt().gte(0).nullish(), () => {
+    return;
+  }),
+  thoughtTokens: defaultOnError(wideInt().gte(0).nullish(), () => {
+    return;
+  }),
+  cachedReadTokens: defaultOnError(wideInt().gte(0).nullish(), () => {
+    return;
+  }),
+  cachedWriteTokens: defaultOnError(wideInt().gte(0).nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zModelUsage = object({
+  model: string2(),
+  usage: zUsage,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCumulativeUsage = object({
+  totalTokens: wideInt().gte(0),
+  inputTokens: defaultOnError(wideInt().gte(0).nullish(), () => {
+    return;
+  }),
+  outputTokens: defaultOnError(wideInt().gte(0).nullish(), () => {
+    return;
+  }),
+  thoughtTokens: defaultOnError(wideInt().gte(0).nullish(), () => {
+    return;
+  }),
+  cachedReadTokens: defaultOnError(wideInt().gte(0).nullish(), () => {
+    return;
+  }),
+  cachedWriteTokens: defaultOnError(wideInt().gte(0).nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  }),
+  models: defaultOnError(limitIssues(array(zModelUsage)).nullish(), () => {
+    return;
+  })
+});
+var zUsageUpdate = object({
+  used: wideInt().gte(0),
+  size: wideInt().gte(0),
+  cost: defaultOnError(zCost.nullish(), () => {
+    return;
+  }),
+  cumulativeUsage: defaultOnError(zCumulativeUsage.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zNoticeSeverity = union([
+  literal("info"),
+  literal("warning"),
+  literal("error"),
+  string2()
+]);
+var zNotice = object({
+  severity: zNoticeSeverity,
+  title: string2().min(1),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCompactionId = string2();
+var zCompactionStatus = union([
+  literal("in_progress"),
+  literal("completed"),
+  literal("failed"),
+  literal("cancelled"),
+  string2()
+]);
+var zCompactionUpdate = object({
+  compactionId: zCompactionId,
+  status: zCompactionStatus,
+  summary: defaultOnError(vecSkipError(zContentBlock).nullish(), () => {
+    return;
+  }),
+  error: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCompactionSummaryChunk = object({
+  compactionId: zCompactionId,
+  content: zContentBlock,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPromptSuggestion = object({
+  prompt: limitIssues(array(zContentBlock).min(1)),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPromptSuggestionsUpdate = object({
+  suggestions: vecSkipError(zPromptSuggestion),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCursorId = string2();
+var zCursorForkCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCursorCapabilities = object({
+  fork: defaultOnError(zCursorForkCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCursorAnchorPosition = union([
+  literal("before"),
+  literal("after"),
+  string2()
+]);
+var zCursorMessageAnchor = object({
+  messageId: zMessageId,
+  position: zCursorAnchorPosition,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCursorToolCallAnchor = object({
+  toolCallId: zToolCallId,
+  position: zCursorAnchorPosition,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCursorCompactionAnchor = object({
+  compactionId: zCompactionId,
+  position: zCursorAnchorPosition,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCursorAnchor = preserveCustomPayload(union([
+  zCursorMessageAnchor.and(object({
+    type: literal("user_message")
+  })),
+  zCursorMessageAnchor.and(object({
+    type: literal("agent_message")
+  })),
+  zCursorMessageAnchor.and(object({
+    type: literal("agent_thought")
+  })),
+  zCursorMessageAnchor.and(object({
+    type: literal("session_message")
+  })),
+  zCursorToolCallAnchor.and(object({
+    type: literal("tool_call")
+  })),
+  zCursorCompactionAnchor.and(object({
+    type: literal("compaction")
+  })),
+  excludeKnownTags(object({
+    type: string2()
+  }), "type", [
+    "agent_message",
+    "agent_thought",
+    "compaction",
+    "session_message",
+    "tool_call",
+    "user_message"
+  ])
+]), "type", [
+  "agent_message",
+  "agent_thought",
+  "compaction",
+  "session_message",
+  "tool_call",
+  "user_message"
+]);
+var zCursorUpdate = object({
+  cursorId: zCursorId,
+  capabilities: defaultOnError(zCursorCapabilities.nullish(), () => {
+    return;
+  }),
+  anchor: zCursorAnchor.nullish(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zTokenUsage = object({
+  usage: zUsage,
+  model: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionCancelCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSubagentSessionCapabilities = object({
+  cancel: defaultOnError(zSessionCancelCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zRunningStateUpdate = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zErrorStopReason = object({
+  error: defaultOnError(zError.nullish(), () => {
+    return;
+  })
+});
+var zIdleStateUpdate = defaultOnErrorOptionalStringTag(preserveCustomPayload(intersection(union([
+  object({
+    stopReason: literal("end_turn")
+  }),
+  object({
+    stopReason: literal("max_tokens")
+  }),
+  object({
+    stopReason: literal("max_turn_requests")
+  }),
+  object({
+    stopReason: literal("refusal")
+  }),
+  object({
+    stopReason: literal("cancelled")
+  }),
+  zErrorStopReason.and(object({
+    stopReason: literal("error")
+  })),
+  excludeKnownTags(object({
+    stopReason: string2()
+  }), "stopReason", [
+    "cancelled",
+    "end_turn",
+    "error",
+    "max_tokens",
+    "max_turn_requests",
+    "refusal"
+  ]),
+  object({
+    stopReason: _null3().optional()
+  })
+]), object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  }),
+  stopReason: defaultOnError(string2().nullish(), () => {
+    return;
+  })
+})), "stopReason", [
+  "cancelled",
+  "end_turn",
+  "error",
+  "max_tokens",
+  "max_turn_requests",
+  "refusal"
+]), "stopReason");
+var zRequiresActionStateUpdate = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zUnknownStateUpdate = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zStateUpdate = preserveCustomPayload(union([
+  zRunningStateUpdate.and(object({
+    state: literal("running")
+  })),
+  zIdleStateUpdate.and(object({
+    state: literal("idle")
+  })),
+  zRequiresActionStateUpdate.and(object({
+    state: literal("requires_action")
+  })),
+  zUnknownStateUpdate.and(object({
+    state: literal("unknown")
+  })),
+  excludeKnownTags(object({
+    state: string2()
+  }), "state", ["idle", "requires_action", "running", "unknown"])
+]), "state", ["idle", "requires_action", "running", "unknown"]);
+var zSubagentUpdate = object({
+  sessionId: zSessionId,
+  title: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  description: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  capabilities: defaultOnError(zSubagentSessionCapabilities.nullish(), () => {
+    return;
+  }),
+  state: defaultOnError(zStateUpdate.nullish(), () => {
+    return;
+  }),
+  cwd: string2().nullish(),
+  additionalDirectories: limitIssues(array(string2())).nullish(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionMessage = object({
+  messageId: zMessageId,
+  senderSessionId: defaultOnError(zSessionId.nullish(), () => {
+    return;
+  }),
+  recipientSessionId: defaultOnError(zSessionId.nullish(), () => {
+    return;
+  }),
+  senderMessageId: defaultOnError(zMessageId.nullish(), () => {
+    return;
+  }),
+  recipientMessageId: defaultOnError(zMessageId.nullish(), () => {
+    return;
+  }),
+  content: defaultOnError(vecSkipError(zContentBlock).nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionMessageChunk = object({
+  messageId: zMessageId,
+  content: zContentBlock,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionUpdate = union([
+  zContentChunk.and(object({
+    sessionUpdate: literal("user_message_chunk")
+  })),
+  zContentChunk.and(object({
+    sessionUpdate: literal("agent_message_chunk")
+  })),
+  zContentChunk.and(object({
+    sessionUpdate: literal("agent_thought_chunk")
+  })),
+  zToolCall.and(object({
+    sessionUpdate: literal("tool_call")
+  })),
+  zToolCallUpdate.and(object({
+    sessionUpdate: literal("tool_call_update")
+  })),
+  zPlan.and(object({
+    sessionUpdate: literal("plan")
+  })),
+  zPlanUpdate.and(object({
+    sessionUpdate: literal("plan_update")
+  })),
+  zPlanRemoved.and(object({
+    sessionUpdate: literal("plan_removed")
+  })),
+  zAvailableCommandsUpdate.and(object({
+    sessionUpdate: literal("available_commands_update")
+  })),
+  zCurrentModeUpdate.and(object({
+    sessionUpdate: literal("current_mode_update")
+  })),
+  zConfigOptionUpdate.and(object({
+    sessionUpdate: literal("config_option_update")
+  })),
+  zSessionInfoUpdate.and(object({
+    sessionUpdate: literal("session_info_update")
+  })),
+  zUsageUpdate.and(object({
+    sessionUpdate: literal("usage_update")
+  })),
+  zNotice.and(object({
+    sessionUpdate: literal("notice")
+  })),
+  zCompactionUpdate.and(object({
+    sessionUpdate: literal("compaction_update")
+  })),
+  zCompactionSummaryChunk.and(object({
+    sessionUpdate: literal("compaction_summary_chunk")
+  })),
+  zPromptSuggestionsUpdate.and(object({
+    sessionUpdate: literal("prompt_suggestions_update")
+  })),
+  zCursorUpdate.and(object({
+    sessionUpdate: literal("cursor_update")
+  })),
+  zTokenUsage.and(object({
+    sessionUpdate: literal("token_usage")
+  })),
+  zSubagentUpdate.and(object({
+    sessionUpdate: literal("subagent_update")
+  })),
+  zSessionMessage.and(object({
+    sessionUpdate: literal("session_message")
+  })),
+  zSessionMessageChunk.and(object({
+    sessionUpdate: literal("session_message_chunk")
+  }))
+]);
+var zSessionNotification = object({
+  sessionId: zSessionId,
+  update: zSessionUpdate,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCompleteElicitationNotification = object({
+  elicitationId: zElicitationId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthStatusUpdateNotification = object({
+  state: zAuthState,
+  accounts: defaultOnError(vecSkipError(zAuthAccount).optional(), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zQuotaStatusUpdateNotification = object({
+  pools: requiredDefaultOnError(vecSkipError(zQuotaPool), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zExtNotification = unknown();
+var zAgentNotification = object({
+  method: string2(),
+  params: union([
+    zSessionNotification,
+    zCompleteElicitationNotification,
+    zAuthStatusUpdateNotification,
+    zQuotaStatusUpdateNotification,
+    zExtNotification
+  ]).nullish()
+});
+var zFileSystemCapabilities = object({
+  readTextFile: defaultOnError(boolean2().optional().default(false), () => false),
+  writeTextFile: defaultOnError(boolean2().optional().default(false), () => false),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCompactionCapabilities = record2(string2(), unknown());
+var zBooleanConfigOptionCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionConfigOptionsCapabilities = object({
+  boolean: defaultOnError(zBooleanConfigOptionCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zNoticeCapabilities = record2(string2(), unknown());
+var zPromptSuggestionsImageCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPromptSuggestionsAudioCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPromptSuggestionsEmbeddedContextCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPromptSuggestionsCapabilities = object({
+  image: defaultOnError(zPromptSuggestionsImageCapabilities.nullish(), () => {
+    return;
+  }),
+  audio: defaultOnError(zPromptSuggestionsAudioCapabilities.nullish(), () => {
+    return;
+  }),
+  embeddedContext: defaultOnError(zPromptSuggestionsEmbeddedContextCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionCursorsCapabilities = record2(string2(), unknown());
+var zTokenUsageCapabilities = record2(string2(), unknown());
+var zClientSessionCapabilities = object({
+  compaction: defaultOnError(zCompactionCapabilities.nullish(), () => {
+    return;
+  }),
+  configOptions: defaultOnError(zSessionConfigOptionsCapabilities.nullish(), () => {
+    return;
+  }),
+  notices: defaultOnError(zNoticeCapabilities.nullish(), () => {
+    return;
+  }),
+  promptSuggestions: defaultOnError(zPromptSuggestionsCapabilities.nullish(), () => {
+    return;
+  }),
+  cursors: defaultOnError(zSessionCursorsCapabilities.nullish(), () => {
+    return;
+  }),
+  tokenUsage: defaultOnError(zTokenUsageCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSubagentCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zPlanCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthCapabilities = object({
+  terminal: defaultOnError(boolean2().optional().default(false), () => false),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zElicitationFormCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zElicitationUrlCapabilities = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zElicitationCapabilities = object({
+  form: defaultOnError(zElicitationFormCapabilities.nullish(), () => {
+    return;
+  }),
+  url: defaultOnError(zElicitationUrlCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zClientCapabilities = object({
+  fs: defaultOnError(zFileSystemCapabilities.optional().default({ readTextFile: false, writeTextFile: false }), () => ({ readTextFile: false, writeTextFile: false })),
+  terminal: defaultOnError(boolean2().optional().default(false), () => false),
+  session: defaultOnError(zClientSessionCapabilities.nullish(), () => {
+    return;
+  }),
+  subagents: defaultOnError(zSubagentCapabilities.nullish(), () => {
+    return;
+  }),
+  plan: defaultOnError(zPlanCapabilities.nullish(), () => {
+    return;
+  }),
+  auth: defaultOnError(zAuthCapabilities.optional().default({ terminal: false }), () => ({ terminal: false })),
+  elicitation: defaultOnError(zElicitationCapabilities.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zInitializeRequest = object({
+  protocolVersion: zProtocolVersion,
+  clientCapabilities: defaultOnError(zClientCapabilities.optional().default({
+    fs: { readTextFile: false, writeTextFile: false },
+    terminal: false,
+    auth: { terminal: false }
+  }), () => ({
+    fs: { readTextFile: false, writeTextFile: false },
+    terminal: false,
+    auth: { terminal: false }
+  })),
+  clientInfo: defaultOnError(zImplementation.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthenticateRequest = object({
+  methodId: zAuthMethodId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zListProvidersRequest = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSetProviderRequest = object({
+  providerId: zProviderId,
+  apiType: zLlmProtocol,
+  baseUrl: string2(),
+  headers: limitIssues(record2(string2(), string2())).optional(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zDisableProviderRequest = object({
+  providerId: zProviderId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zLogoutRequest = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zAuthStatusRequest = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zQuotaStatusRequest = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zHttpHeader = object({
+  name: string2(),
+  value: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zMcpServerHttp = object({
+  name: string2(),
+  url: string2(),
+  headers: defaultOnNull(limitIssues(array(zHttpHeader)), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zMcpServerSse = object({
+  name: string2(),
+  url: string2(),
+  headers: defaultOnNull(limitIssues(array(zHttpHeader)), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zMcpServerAcp = object({
+  name: string2(),
+  serverId: zMcpServerAcpId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zMcpServerStdio = object({
+  name: string2(),
+  command: string2(),
+  args: defaultOnNull(limitIssues(array(string2())), () => []),
+  env: defaultOnNull(limitIssues(array(zEnvVariable)), () => []),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zMcpServer = union([
+  zMcpServerHttp.and(object({
+    type: literal("http")
+  })),
+  zMcpServerSse.and(object({
+    type: literal("sse")
+  })),
+  zMcpServerAcp.and(object({
+    type: literal("acp")
+  })),
+  untaggedFallback(zMcpServerStdio, "type", { allowed: ["stdio"] })
+]);
+var zSystemPromptMode = union([
+  literal("append"),
+  literal("override"),
+  string2()
+]);
+var zSystemPrompt = object({
+  mode: zSystemPromptMode,
+  content: limitIssues(array(zContentBlock)),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zInitialSessionConfigOption = intersection(union([
+  object({
+    type: literal("boolean"),
+    value: boolean2()
+  }),
+  untaggedFallback(object({
+    value: zSessionConfigValueId
+  }), "type", { reserved: ["boolean"] })
+]), object({
+  configId: zSessionConfigId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+}));
+var zNewSessionRequest = object({
+  cwd: string2(),
+  additionalDirectories: defaultOnNull(limitIssues(array(string2())), () => []).optional(),
+  mcpServers: defaultOnNull(limitIssues(array(zMcpServer)), () => []),
+  systemPrompt: zSystemPrompt.nullish(),
+  configOptions: defaultOnNull(limitIssues(array(zInitialSessionConfigOption)), () => []).optional(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zLoadSessionRequest = object({
+  mcpServers: defaultOnNull(limitIssues(array(zMcpServer)), () => []),
+  cwd: string2(),
+  additionalDirectories: defaultOnNull(limitIssues(array(string2())), () => []).optional(),
+  sessionId: zSessionId,
+  systemPrompt: zSystemPrompt.nullish(),
+  configOptions: defaultOnNull(limitIssues(array(zInitialSessionConfigOption)), () => []).optional(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionArchiveFilter = union([
+  literal("exclude"),
+  literal("include"),
+  literal("only"),
+  string2()
+]);
+var zListSessionsRequest = object({
+  cwd: string2().nullish(),
+  cursor: string2().nullish(),
+  archived: zSessionArchiveFilter.nullish(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zDeleteSessionRequest = object({
+  sessionId: zSessionId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zForkSessionRequest = object({
+  sessionId: zSessionId,
+  cursorId: zCursorId.nullish(),
+  cwd: string2(),
+  additionalDirectories: defaultOnNull(limitIssues(array(string2())), () => []).optional(),
+  mcpServers: defaultOnNull(limitIssues(array(zMcpServer)), () => []).optional(),
+  systemPrompt: zSystemPrompt.nullish(),
+  configOptions: defaultOnNull(limitIssues(array(zInitialSessionConfigOption)), () => []).optional(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zArchiveSessionRequest = object({
+  sessionId: zSessionId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zUnarchiveSessionRequest = object({
+  sessionId: zSessionId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionStatusRequest = object({
+  sessionId: zSessionId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSessionOptionsRequest = object({
+  cwd: string2(),
+  additionalDirectories: defaultOnNull(limitIssues(array(string2())), () => []).optional(),
+  sessionId: zSessionId.nullish(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSetSessionTitleRequest = object({
+  sessionId: zSessionId,
+  title: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zResumeSessionRequest = object({
+  sessionId: zSessionId,
+  cwd: string2(),
+  additionalDirectories: defaultOnNull(limitIssues(array(string2())), () => []).optional(),
+  mcpServers: defaultOnNull(limitIssues(array(zMcpServer)), () => []).optional(),
+  systemPrompt: zSystemPrompt.nullish(),
+  configOptions: defaultOnNull(limitIssues(array(zInitialSessionConfigOption)), () => []).optional(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCloseSessionRequest = object({
+  sessionId: zSessionId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSetSessionModeRequest = object({
+  sessionId: zSessionId,
+  modeId: zSessionModeId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSetSessionConfigOptionRequest = intersection(union([
+  object({
+    type: literal("boolean"),
+    value: boolean2()
+  }),
+  untaggedFallback(object({
+    value: zSessionConfigValueId
+  }), "type", { reserved: ["boolean"] })
+]), object({
+  sessionId: zSessionId,
+  configId: zSessionConfigId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+}));
+var zPromptRequest = object({
+  sessionId: zSessionId,
+  prompt: limitIssues(array(zContentBlock)),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zClientRequest = object({
+  id: zRequestId,
+  method: string2(),
+  params: union([
+    zInitializeRequest,
+    zAuthenticateRequest,
+    zListProvidersRequest,
+    zSetProviderRequest,
+    zDisableProviderRequest,
+    zLogoutRequest,
+    zAuthStatusRequest,
+    zQuotaStatusRequest,
+    zNewSessionRequest,
+    zLoadSessionRequest,
+    zListSessionsRequest,
+    zDeleteSessionRequest,
+    zForkSessionRequest,
+    zArchiveSessionRequest,
+    zUnarchiveSessionRequest,
+    zSessionStatusRequest,
+    zSessionOptionsRequest,
+    zSetSessionTitleRequest,
+    zResumeSessionRequest,
+    zCloseSessionRequest,
+    zSetSessionModeRequest,
+    zSetSessionConfigOptionRequest,
+    zPromptRequest,
+    zExtRequest
+  ]).nullish()
+});
+var zWriteTextFileResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zReadTextFileResponse = object({
+  content: string2(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zSelectedPermissionOutcome = object({
+  optionId: zPermissionOptionId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zRequestPermissionOutcome = union([
+  object({
+    outcome: literal("cancelled")
+  }),
+  zSelectedPermissionOutcome.and(object({
+    outcome: literal("selected")
+  }))
+]);
+var zRequestPermissionResponse = object({
+  outcome: zRequestPermissionOutcome,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zCreateTerminalResponse = object({
+  terminalId: zTerminalId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zTerminalExitStatus = object({
+  exitCode: defaultOnError(int().gte(0).max(4294967295, {
+    error: "Invalid value: Expected uint32 to be <= 4294967295"
+  }).nullish(), () => {
+    return;
+  }),
+  signal: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zTerminalOutputResponse = object({
+  output: string2(),
+  truncated: boolean2(),
+  exitStatus: defaultOnError(zTerminalExitStatus.nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zReleaseTerminalResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zWaitForTerminalExitResponse = object({
+  exitCode: defaultOnError(int().gte(0).max(4294967295, {
+    error: "Invalid value: Expected uint32 to be <= 4294967295"
+  }).nullish(), () => {
+    return;
+  }),
+  signal: defaultOnError(string2().nullish(), () => {
+    return;
+  }),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zKillTerminalResponse = object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zElicitationContentValue = union([
+  string2(),
+  wideInt(),
+  number2(),
+  boolean2(),
+  limitIssues(array(string2()))
+]);
+var zElicitationAcceptAction = object({
+  content: limitIssues(record2(string2(), zElicitationContentValue)).nullish()
+});
+var zCreateElicitationResponse = preserveCustomPayload(intersection(union([
+  zElicitationAcceptAction.and(object({
+    action: literal("accept")
+  })),
+  object({
+    action: literal("decline")
+  }),
+  object({
+    action: literal("cancel")
+  }),
+  excludeKnownTags(object({
+    action: string2()
+  }), "action", ["accept", "cancel", "decline"])
+]), object({
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+})), "action", ["accept", "cancel", "decline"]);
+var zMcpError = looseObject({
+  code: int().min(-2147483648, {
+    error: "Invalid value: Expected int32 to be >= -2147483648"
+  }).max(2147483647, {
+    error: "Invalid value: Expected int32 to be <= 2147483647"
+  }),
+  message: string2(),
+  data: unknown().optional()
+});
+var zMessageMcpResponse = union([
+  object({
+    result: unknown(),
+    _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+      return;
+    })
+  }),
+  object({
+    error: zMcpError,
+    _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+      return;
+    })
+  })
+]);
+var zClientResponse = union([
+  object({
+    id: zRequestId,
+    result: union([
+      zWriteTextFileResponse,
+      zReadTextFileResponse,
+      zRequestPermissionResponse,
+      zCreateTerminalResponse,
+      zTerminalOutputResponse,
+      zReleaseTerminalResponse,
+      zWaitForTerminalExitResponse,
+      zKillTerminalResponse,
+      zCreateElicitationResponse,
+      zMessageMcpResponse,
+      zExtResponse
+    ])
+  }),
+  object({
+    id: zRequestId,
+    error: zError
+  })
+]);
+var zCancelNotification = object({
+  sessionId: zSessionId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zMessageMcpNotification = object({
+  serverId: zMcpServerAcpId,
+  requestId: zMcpRequestId,
+  method: string2(),
+  params: record2(string2(), unknown()).nullish(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zClientNotification = object({
+  method: string2(),
+  params: union([zCancelNotification, zMessageMcpNotification, zExtNotification]).nullish()
+});
+var zCancelRequestNotification = object({
+  requestId: zRequestId,
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zInitializeProxyRequest = zInitializeRequest;
+var zProxySuccessorRequest = object({
+  method: string2(),
+  params: unknown().optional(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zProxyRequest = object({
+  id: zRequestId,
+  method: string2(),
+  params: union([zInitializeProxyRequest, zProxySuccessorRequest]).nullish()
+});
+var zInitializeProxyResponse = zInitializeResponse;
+var zProxySuccessorResponse = unknown();
+var zProxyResponse = union([
+  object({
+    id: zRequestId,
+    result: union([zInitializeProxyResponse, zProxySuccessorResponse])
+  }),
+  object({
+    id: zRequestId,
+    error: zError
+  })
+]);
+var zProxySuccessorNotification = object({
+  method: string2(),
+  params: unknown().optional(),
+  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
+    return;
+  })
+});
+var zProxyNotification = object({
+  method: string2(),
+  params: zProxySuccessorNotification.nullish()
+});
+
+// node_modules/@agentclientprotocol/sdk/dist/core/app-handlers.js
+function parseParams(parser, params) {
+  if (!parser) {
+    return params;
+  }
+  if (typeof parser === "function") {
+    return parser(params);
+  }
+  return parser.parse(params);
+}
+function sharedParamsParser(parser) {
+  const results = new WeakMap;
+  return {
+    parseAndShare(params) {
+      const result = parser.parse(params);
+      results.set(params, result);
+      return result;
+    },
+    parse(params) {
+      return results.get(params) ?? parser.parse(params);
+    }
+  };
+}
+function registerAppRequest(builder, spec, context, handler, serializeResponse, lifecycle) {
+  const handle = async (params, responder, cx, method) => {
+    try {
+      const response = await handler(context(params, cx, responder.signal, responder.id, method));
+      const sentResponse = serializeResponse ? serializeResponse(response) : response;
+      lifecycle?.beforeResponse(params, sentResponse, cx);
+      await responder.respond(sentResponse);
+    } catch (error) {
+      lifecycle?.onError(cx, error);
+      throw error;
+    }
+  };
+  if (spec.method === "*") {
+    builder.withFallbackHandler({
+      handleMessage: async (message, cx) => {
+        if (message.kind !== "request")
+          return Handled.no(message);
+        await handle(message.params, message.responder, cx, message.method);
+        return Handled.yes();
+      }
+    });
+  } else {
+    builder.onReceiveRequest(spec.method, (params) => parseParams(spec.params, params), (params, responder, cx) => handle(params, responder, cx, spec.method));
+  }
+}
+function registerAppNotification(builder, spec, context, handler) {
+  if (spec.method === "*") {
+    builder.withFallbackHandler({
+      handleMessage: async (message, cx) => {
+        if (message.kind !== "notification")
+          return Handled.no(message);
+        await handler(context(message.params, cx, cx.signal, message.method));
+        return Handled.yes();
+      }
+    });
+  } else {
+    builder.onReceiveNotification(spec.method, (params) => parseParams(spec.params, params), (params, cx) => handler(context(params, cx, cx.signal, spec.method)));
+  }
+}
+
+// node_modules/@agentclientprotocol/sdk/dist/core/connection-access.js
+var connectionContextOf = /* @__PURE__ */ Symbol("connectionContextOf");
+
+// node_modules/@agentclientprotocol/sdk/dist/v1/bindings.js
+var initializedConnections = new WeakSet;
+function emptyObjectResponse(response) {
+  return response ?? {};
+}
+function isStream(value) {
+  return typeof value === "object" && value !== null && "readable" in value && "writable" in value;
+}
+function memoryStreamPair() {
+  const leftToRight = new TransformStream;
+  const rightToLeft = new TransformStream;
+  return [
+    {
+      readable: rightToLeft.readable,
+      writable: leftToRight.writable
+    },
+    {
+      readable: leftToRight.readable,
+      writable: rightToLeft.writable
+    }
+  ];
+}
+var startActiveSession = /* @__PURE__ */ Symbol("startActiveSession");
+
+class AcpContext {
+  cx;
+  currentRequestId;
+  constructor(cx, currentRequestId) {
+    this.cx = cx;
+    this.currentRequestId = currentRequestId;
+  }
+  get requestId() {
+    return this.currentRequestId;
+  }
+  get connectionContext() {
+    return this.cx;
+  }
+  [connectionContextOf]() {
+    return this.cx;
+  }
+  sendRequest(method, params, mapResponse, options) {
+    return this.cx.sendRequest(method, params, mapResponse, options);
+  }
+  sendNotification(method, params) {
+    return this.cx.sendNotification(method, params);
+  }
+  addDynamicHandler(handler) {
+    return this.cx.addDynamicHandler(handler);
+  }
+}
+
+class AgentContext extends AcpContext {
+  constructor(cx, requestId) {
+    super(cx, requestId);
+  }
+  static create(cx, requestId) {
+    return new AgentContext(cx, requestId);
+  }
+  async createTerminal(params, options) {
+    const response = await this.request(CLIENT_METHODS.terminal_create, params, options);
+    return TerminalHandle.create(response.terminalId, params.sessionId, this.connectionContext);
+  }
+  request(method, params, options) {
+    const spec = clientRequestSpecsByMethod[method];
+    return this.sendRequest(method, params, spec?.mapResponse, options);
+  }
+  notify(method, params) {
+    return this.sendNotification(method, params);
+  }
+}
+
+class ClientContext extends AcpContext {
+  constructor(cx, requestId) {
+    super(cx, requestId);
+  }
+  static create(cx, requestId) {
+    return new ClientContext(cx, requestId);
+  }
+  [startActiveSession](params, options) {
+    return this.sendRequest(AGENT_METHODS.session_new, params, (response) => this.attachSession(response), options);
+  }
+  buildSession(cwdOrRequest) {
+    if (typeof cwdOrRequest === "string") {
+      return SessionBuilder.create(this, {
+        cwd: cwdOrRequest,
+        mcpServers: []
+      });
+    }
+    return SessionBuilder.create(this, cwdOrRequest);
+  }
+  attachSession(response) {
+    const updates = new AsyncQueue;
+    const closeSignal = this.connectionContext.signal;
+    const failUpdatesOnClose = () => {
+      updates.fail(closeSignal.reason ?? new Error("ACP connection closed"));
+    };
+    if (closeSignal.aborted) {
+      failUpdatesOnClose();
+    } else {
+      closeSignal.addEventListener("abort", failUpdatesOnClose);
+    }
+    const sessionRegistration = sessionUpdateRouter(this.connectionContext).attach(response, updates);
+    const closeRegistration = new HandlerRegistration(() => {
+      closeSignal.removeEventListener("abort", failUpdatesOnClose);
+    });
+    return ActiveSession.create(this, response, updates, [
+      sessionRegistration,
+      closeRegistration
+    ]);
+  }
+  request(method, params, options) {
+    const spec = agentRequestSpecsByMethod[method];
+    return treatSessionNotFoundAsSuccess(method, this.sendRequest(method, params, spec?.mapResponse, options), () => spec?.mapResponse ? spec.mapResponse({}) : {});
+  }
+  notify(method, params) {
+    return this.sendNotification(method, params);
+  }
+}
+
+class AcpConnectionHandle {
+  connection;
+  constructor(connection) {
+    this.connection = connection;
+  }
+  get signal() {
+    return this.connection.signal;
+  }
+  get closed() {
+    return this.connection.closed;
+  }
+  close(error) {
+    this.connection.close(error);
+  }
+}
+
+class AgentConnectionHandle extends AcpConnectionHandle {
+  connectHandlers;
+  client;
+  didStartConnectHandlers = false;
+  constructor(connection, connectHandlers = []) {
+    super(connection);
+    this.connectHandlers = connectHandlers;
+    this.client = AgentContext.create(connection.getContext());
+  }
+  startConnectHandlers() {
+    if (this.didStartConnectHandlers) {
+      return;
+    }
+    this.didStartConnectHandlers = true;
+    runConnectHandlers(this, this.connectHandlers);
+  }
+}
+
+class ClientConnectionHandle extends AcpConnectionHandle {
+  connectHandlers;
+  agent;
+  didStartConnectHandlers = false;
+  constructor(connection, connectHandlers = []) {
+    super(connection);
+    this.connectHandlers = connectHandlers;
+    this.agent = ClientContext.create(connection.getContext());
+  }
+  startConnectHandlers() {
+    if (this.didStartConnectHandlers) {
+      return;
+    }
+    this.didStartConnectHandlers = true;
+    runConnectHandlers(this, this.connectHandlers);
+  }
+}
+function agentConnection(connection, connectHandlers = []) {
+  return new AgentConnectionHandle(connection, connectHandlers);
+}
+function clientConnection(connection, connectHandlers = []) {
+  return new ClientConnectionHandle(connection, connectHandlers);
+}
+
+class AsyncQueue {
+  values = [];
+  waiters = [];
+  failed = false;
+  failure;
+  enqueue(value) {
+    if (this.failed) {
+      return;
+    }
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      waiter.resolve(value);
+    } else {
+      this.values.push({ kind: "value", value });
+    }
+  }
+  reject(error) {
+    if (this.failed) {
+      return;
+    }
+    if (this.waiters.length > 0) {
+      for (const waiter of this.waiters.splice(0)) {
+        waiter.reject(error);
+      }
+      return;
+    }
+    this.values.push({ kind: "error", error });
+  }
+  clearErrors() {
+    this.values = this.values.filter((entry) => entry.kind === "value");
+  }
+  fail(error) {
+    if (this.failed) {
+      return;
+    }
+    this.failed = true;
+    this.failure = error;
+    for (const waiter of this.waiters.splice(0)) {
+      waiter.reject(error);
+    }
+  }
+  next() {
+    if (this.values.length > 0) {
+      const entry = this.values.shift();
+      if (entry.kind === "error") {
+        return Promise.reject(entry.error);
+      }
+      return Promise.resolve(entry.value);
+    }
+    if (this.failed) {
+      return Promise.reject(this.failure);
+    }
+    return new Promise((resolve, reject) => {
+      this.waiters.push({ resolve, reject });
+    });
+  }
+}
+
+class SessionBuilder {
+  cx;
+  request;
+  constructor(cx, request) {
+    this.cx = cx;
+    this.request = structuredClone(request);
+  }
+  static create(cx, request) {
+    return new SessionBuilder(cx, request);
+  }
+  toRequest() {
+    return structuredClone(this.request);
+  }
+  withAdditionalDirectories(additionalDirectories) {
+    this.request = {
+      ...this.request,
+      additionalDirectories: [...additionalDirectories]
+    };
+    return this;
+  }
+  withMcpServer(mcpServer) {
+    this.request = {
+      ...this.request,
+      mcpServers: [...this.request.mcpServers, mcpServer]
+    };
+    return this;
+  }
+  async start(options) {
+    return this.cx[startActiveSession](this.toRequest(), options);
+  }
+  async withSession(op) {
+    const session = await this.start();
+    try {
+      return await op(session);
+    } finally {
+      session.dispose();
+    }
+  }
+}
+
+class ActiveSession {
+  cx;
+  sessionResponse;
+  updates;
+  registrations;
+  constructor(cx, sessionResponse, updates, registrations) {
+    this.cx = cx;
+    this.sessionResponse = sessionResponse;
+    this.updates = updates;
+    this.registrations = registrations;
+  }
+  static create(cx, sessionResponse, updates, registrations) {
+    return new ActiveSession(cx, sessionResponse, updates, registrations);
+  }
+  get sessionId() {
+    return this.sessionResponse.sessionId;
+  }
+  get modes() {
+    return this.sessionResponse.modes;
+  }
+  get meta() {
+    return this.sessionResponse._meta;
+  }
+  get newSessionResponse() {
+    return this.sessionResponse;
+  }
+  prompt(prompt, options) {
+    this.updates.clearErrors();
+    const response = this.cx.request(AGENT_METHODS.session_prompt, {
+      sessionId: this.sessionId,
+      prompt: this.promptBlocks(prompt)
+    }, options);
+    response.then((value) => {
+      this.updates.enqueue({
+        kind: "stop",
+        response: value,
+        stopReason: value.stopReason
+      });
+    }, (error) => {
+      this.updates.reject(error);
+    });
+    return response;
+  }
+  nextUpdate() {
+    return this.updates.next();
+  }
+  async readText() {
+    let output = "";
+    for (;; ) {
+      const message = await this.nextUpdate();
+      if (message.kind === "stop") {
+        return output;
+      }
+      const { update } = message;
+      if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+        output += update.content.text;
+      }
+    }
+  }
+  dispose() {
+    for (const registration of this.registrations.splice(0)) {
+      registration.dispose();
+    }
+    this.updates.fail(new Error("Active session disposed"));
+  }
+  [Symbol.dispose]() {
+    this.dispose();
+  }
+  promptBlocks(prompt) {
+    if (typeof prompt === "string") {
+      return [{ type: "text", text: prompt }];
+    }
+    if (Array.isArray(prompt)) {
+      return prompt;
+    }
+    return [prompt];
+  }
+}
+function requestSpec(method, params, mapResponse) {
+  return {
+    method,
+    params: (value) => parseParams(params, value ?? {}),
+    mapResponse
+  };
+}
+function notificationSpec(method, params) {
+  return { method, params };
+}
+function specsByMethod(specs) {
+  const byMethod = {};
+  for (const spec of Object.values(specs)) {
+    byMethod[spec.method] = spec;
+  }
+  return byMethod;
+}
+var agentRequestSpecs = {
+  initialize: requestSpec(AGENT_METHODS.initialize, zInitializeRequest),
+  newSession: requestSpec(AGENT_METHODS.session_new, zNewSessionRequest),
+  loadSession: requestSpec(AGENT_METHODS.session_load, zLoadSessionRequest, emptyObjectResponse),
+  unstable_forkSession: requestSpec(AGENT_METHODS.session_fork, zForkSessionRequest),
+  listSessions: requestSpec(AGENT_METHODS.session_list, zListSessionsRequest),
+  deleteSession: requestSpec(AGENT_METHODS.session_delete, zDeleteSessionRequest, emptyObjectResponse),
+  unstable_archiveSession: requestSpec(AGENT_METHODS.session_archive, zArchiveSessionRequest, emptyObjectResponse),
+  unstable_unarchiveSession: requestSpec(AGENT_METHODS.session_unarchive, zUnarchiveSessionRequest, emptyObjectResponse),
+  unstable_sessionStatus: requestSpec(AGENT_METHODS.session_status, zSessionStatusRequest),
+  sessionOptions: requestSpec(AGENT_METHODS.session_options, zSessionOptionsRequest, (response) => zSessionOptionsResponse.parse(response)),
+  setSessionTitle: requestSpec(AGENT_METHODS.session_set_title, zSetSessionTitleRequest),
+  resumeSession: requestSpec(AGENT_METHODS.session_resume, zResumeSessionRequest),
+  closeSession: requestSpec(AGENT_METHODS.session_close, zCloseSessionRequest, emptyObjectResponse),
+  setSessionMode: requestSpec(AGENT_METHODS.session_set_mode, zSetSessionModeRequest, emptyObjectResponse),
+  setSessionConfigOption: requestSpec(AGENT_METHODS.session_set_config_option, zSetSessionConfigOptionRequest),
+  authenticate: requestSpec(AGENT_METHODS.authenticate, zAuthenticateRequest, emptyObjectResponse),
+  unstable_listProviders: requestSpec(AGENT_METHODS.providers_list, zListProvidersRequest),
+  unstable_setProvider: requestSpec(AGENT_METHODS.providers_set, zSetProviderRequest, emptyObjectResponse),
+  unstable_disableProvider: requestSpec(AGENT_METHODS.providers_disable, zDisableProviderRequest, emptyObjectResponse),
+  logout: requestSpec(AGENT_METHODS.logout, zLogoutRequest, emptyObjectResponse),
+  authStatus: requestSpec(AGENT_METHODS.auth_status, zAuthStatusRequest, (response) => zAuthStatusResponse.parse(response)),
+  unstable_quotaStatus: requestSpec(AGENT_METHODS.quota_status, zQuotaStatusRequest, (response) => zQuotaStatusResponse.parse(response)),
+  prompt: requestSpec(AGENT_METHODS.session_prompt, zPromptRequest)
+};
+var agentNotificationSpecs = {
+  cancel: notificationSpec(AGENT_METHODS.session_cancel, zCancelNotification),
+  unstable_messageMcp: notificationSpec(AGENT_METHODS.mcp_message, zMessageMcpNotification)
+};
+var clientRequestSpecs = {
+  requestPermission: requestSpec(CLIENT_METHODS.session_request_permission, zRequestPermissionRequest),
+  writeTextFile: requestSpec(CLIENT_METHODS.fs_write_text_file, zWriteTextFileRequest, emptyObjectResponse),
+  readTextFile: requestSpec(CLIENT_METHODS.fs_read_text_file, zReadTextFileRequest),
+  createTerminal: requestSpec(CLIENT_METHODS.terminal_create, zCreateTerminalRequest),
+  terminalOutput: requestSpec(CLIENT_METHODS.terminal_output, zTerminalOutputRequest),
+  releaseTerminal: requestSpec(CLIENT_METHODS.terminal_release, zReleaseTerminalRequest, emptyObjectResponse),
+  waitForTerminalExit: requestSpec(CLIENT_METHODS.terminal_wait_for_exit, zWaitForTerminalExitRequest),
+  killTerminal: requestSpec(CLIENT_METHODS.terminal_kill, zKillTerminalRequest, emptyObjectResponse),
+  createElicitation: requestSpec(CLIENT_METHODS.elicitation_create, zCreateElicitationRequest),
+  unstable_messageMcp: requestSpec(CLIENT_METHODS.mcp_message, zMessageMcpRequest)
+};
+var sessionUpdateParser = sharedParamsParser(zSessionNotification);
+var clientNotificationSpecs = {
+  sessionUpdate: notificationSpec(CLIENT_METHODS.session_update, sessionUpdateParser),
+  completeElicitation: notificationSpec(CLIENT_METHODS.elicitation_complete, zCompleteElicitationNotification),
+  authStatusUpdate: notificationSpec(CLIENT_METHODS.auth_status_update, zAuthStatusUpdateNotification),
+  unstable_quotaStatusUpdate: notificationSpec(CLIENT_METHODS.quota_status_update, zQuotaStatusUpdateNotification)
+};
+var agentRequestSpecsByMethod = specsByMethod(agentRequestSpecs);
+var agentNotificationSpecsByMethod = specsByMethod(agentNotificationSpecs);
+var clientRequestSpecsByMethod = specsByMethod(clientRequestSpecs);
+var clientNotificationSpecsByMethod = specsByMethod(clientNotificationSpecs);
+function clientRequestContext(params, agent, signal, requestId, method) {
+  return {
+    method,
+    params,
+    requestId,
+    signal,
+    agent
+  };
+}
+function clientNotificationContext(params, agent, signal, method) {
+  return {
+    method,
+    params,
+    signal,
+    agent
+  };
+}
+
+class SessionUpdateRouter {
+  activeSessions = new Map;
+  handleMessage(message) {
+    if (message.kind !== "notification" || message.method !== CLIENT_METHODS.session_update) {
+      return Handled.no(message);
+    }
+    const notification = sessionUpdateParser.parseAndShare(message.params);
+    const update = {
+      kind: "session_update",
+      notification,
+      update: notification.update
+    };
+    const activeSessions = this.activeSessions.get(notification.sessionId);
+    if (activeSessions && activeSessions.size > 0) {
+      for (const session of activeSessions) {
+        session.enqueue(update);
+      }
+    }
+    return Handled.no(message);
+  }
+  attach(response, updates) {
+    const sessions = this.activeSessions.get(response.sessionId) ?? new Set;
+    sessions.add(updates);
+    this.activeSessions.set(response.sessionId, sessions);
+    return new HandlerRegistration(() => {
+      sessions.delete(updates);
+      if (sessions.size === 0) {
+        this.activeSessions.delete(response.sessionId);
+      }
+    });
+  }
+}
+var sessionUpdateRouters = new WeakMap;
+function sessionUpdateRouter(cx) {
+  let router = sessionUpdateRouters.get(cx);
+  if (!router) {
+    router = new SessionUpdateRouter;
+    sessionUpdateRouters.set(cx, router);
+  }
+  return router;
+}
+function runConnectHandlers(connection, handlers) {
+  for (const handler of handlers) {
+    let result;
+    try {
+      result = handler(connection);
+    } catch (error) {
+      connection.close(error);
+      throw error;
+    }
+    Promise.resolve(result).catch((error) => {
+      connection.close(error);
+    });
+  }
+}
+var appBuilder = /* @__PURE__ */ Symbol("appBuilder");
+var runAgentConnectHandlers = /* @__PURE__ */ Symbol("runAgentConnectHandlers");
+var runClientConnectHandlers = /* @__PURE__ */ Symbol("runClientConnectHandlers");
+function client(options) {
+  return new ClientApp(options);
+}
+
+class ClientApp {
+  builder = Connection.builder();
+  connectHandlers = [];
+  fallbackKinds = new Set;
+  constructor(options = {}) {
+    if (options.name) {
+      this.builder.name(options.name);
+    }
+    this.builder.withHandler({
+      handleMessage: (message, cx) => sessionUpdateRouter(cx).handleMessage(message),
+      describe: () => "client-session-update-router"
+    });
+  }
+  [appBuilder]() {
+    return this.builder;
+  }
+  [runClientConnectHandlers](connection) {
+    runConnectHandlers(connection, this.connectHandlers);
+  }
+  connect(target) {
+    return this.connectConnection(target).connection;
+  }
+  connectWith(target, op) {
+    const { rawConnection, connection } = this.connectConnection(target);
+    return rawConnection.runUntil(() => op(connection.agent));
+  }
+  onConnect(handler) {
+    this.connectHandlers.push(handler);
+    return this;
+  }
+  onRequest(method, handlerOrParams, handler) {
+    if (method === "*") {
+      if (handler)
+        throw new Error("Wildcard handlers receive raw params; omit the parser.");
+      if (this.fallbackKinds.has("request"))
+        throw new Error("A request fallback is already registered.");
+      this.fallbackKinds.add("request");
+      return this.request({ method }, handlerOrParams);
+    }
+    if (handler) {
+      return this.request({ method, params: handlerOrParams }, handler);
+    }
+    const spec = clientRequestSpecsByMethod[method];
+    if (!spec) {
+      throw new Error(`Unknown ACP request method '${method}'. Pass a params parser for custom methods.`);
+    }
+    return this.request(spec, handlerOrParams);
+  }
+  onNotification(method, handlerOrParams, handler) {
+    if (method === "*") {
+      if (handler)
+        throw new Error("Wildcard handlers receive raw params; omit the parser.");
+      if (this.fallbackKinds.has("notification"))
+        throw new Error("A notification fallback is already registered.");
+      this.fallbackKinds.add("notification");
+      return this.notification({ method }, handlerOrParams);
+    }
+    if (handler) {
+      return this.notification({ method, params: handlerOrParams }, handler);
+    }
+    const spec = clientNotificationSpecsByMethod[method];
+    if (!spec) {
+      throw new Error(`Unknown ACP notification method '${method}'. Pass a params parser for custom methods.`);
+    }
+    return this.notification(spec, handlerOrParams);
+  }
+  request(spec, handler) {
+    registerAppRequest(this.builder, spec, (params, cx, signal, requestId, method) => clientRequestContext(params, ClientContext.create(cx, requestId), signal, requestId, method), handler, spec.mapResponse);
+    return this;
+  }
+  notification(spec, handler) {
+    registerAppNotification(this.builder, spec, (params, cx, signal, method) => clientNotificationContext(params, ClientContext.create(cx), signal, method), handler);
+    return this;
+  }
+  connectConnection(target) {
+    if (isStream(target)) {
+      const state = this.openStreamConnection(target);
+      this[runClientConnectHandlers](state.connection);
+      return state;
+    }
+    const [thisStream, peerStream] = memoryStreamPair();
+    const peerRawConnection = target[appBuilder]().connect(peerStream);
+    const peerConnection = agentConnection(peerRawConnection);
+    const state = this.openStreamConnection(thisStream);
+    state.rawConnection.closed.then(() => peerRawConnection.closeFromPeer());
+    peerRawConnection.closed.then(() => state.rawConnection.closeFromPeer());
+    try {
+      target[runAgentConnectHandlers](peerConnection);
+      this[runClientConnectHandlers](state.connection);
+    } catch (error) {
+      peerConnection.close(error);
+      state.connection.close(error);
+      throw error;
+    }
+    return state;
+  }
+  openStreamConnection(stream) {
+    const rawConnection = this.builder.connect(stream);
+    return {
+      rawConnection,
+      connection: clientConnection(rawConnection, this.connectHandlers)
+    };
+  }
+}
+
+class TerminalHandle {
+  id;
+  sessionId;
+  connection;
+  constructor(id, sessionId, conn) {
+    this.id = id;
+    this.sessionId = sessionId;
+    this.connection = conn;
+  }
+  static create(id, sessionId, conn) {
+    return new TerminalHandle(id, sessionId, conn);
+  }
+  currentOutput() {
+    return this.connection.sendRequest(CLIENT_METHODS.terminal_output, {
+      sessionId: this.sessionId,
+      terminalId: this.id
+    });
+  }
+  waitForExit() {
+    return this.connection.sendRequest(CLIENT_METHODS.terminal_wait_for_exit, {
+      sessionId: this.sessionId,
+      terminalId: this.id
+    });
+  }
+  kill() {
+    return this.connection.sendRequest(CLIENT_METHODS.terminal_kill, {
+      sessionId: this.sessionId,
+      terminalId: this.id
+    }, emptyObjectResponse);
+  }
+  release() {
+    return this.connection.sendRequest(CLIENT_METHODS.terminal_release, {
+      sessionId: this.sessionId,
+      terminalId: this.id
+    }, emptyObjectResponse);
+  }
+  async [Symbol.asyncDispose]() {
+    await this.release();
+  }
+}
+// node_modules/@agentclientprotocol/sdk/dist/v1/methods.js
+var methods = {
+  agent: {
+    initialize: AGENT_METHODS.initialize,
+    authenticate: AGENT_METHODS.authenticate,
+    logout: AGENT_METHODS.logout,
+    auth: {
+      status: AGENT_METHODS.auth_status
+    },
+    quota: {
+      status: AGENT_METHODS.quota_status
+    },
+    providers: {
+      list: AGENT_METHODS.providers_list,
+      set: AGENT_METHODS.providers_set,
+      disable: AGENT_METHODS.providers_disable
+    },
+    session: {
+      new: AGENT_METHODS.session_new,
+      load: AGENT_METHODS.session_load,
+      list: AGENT_METHODS.session_list,
+      delete: AGENT_METHODS.session_delete,
+      fork: AGENT_METHODS.session_fork,
+      archive: AGENT_METHODS.session_archive,
+      unarchive: AGENT_METHODS.session_unarchive,
+      status: AGENT_METHODS.session_status,
+      options: AGENT_METHODS.session_options,
+      setTitle: AGENT_METHODS.session_set_title,
+      resume: AGENT_METHODS.session_resume,
+      close: AGENT_METHODS.session_close,
+      setMode: AGENT_METHODS.session_set_mode,
+      setConfigOption: AGENT_METHODS.session_set_config_option,
+      prompt: AGENT_METHODS.session_prompt,
+      cancel: AGENT_METHODS.session_cancel
+    },
+    mcp: {
+      message: AGENT_METHODS.mcp_message
+    }
+  },
+  client: {
+    session: {
+      requestPermission: CLIENT_METHODS.session_request_permission,
+      update: CLIENT_METHODS.session_update
+    },
+    fs: {
+      writeTextFile: CLIENT_METHODS.fs_write_text_file,
+      readTextFile: CLIENT_METHODS.fs_read_text_file
+    },
+    terminal: {
+      create: CLIENT_METHODS.terminal_create,
+      output: CLIENT_METHODS.terminal_output,
+      release: CLIENT_METHODS.terminal_release,
+      waitForExit: CLIENT_METHODS.terminal_wait_for_exit,
+      kill: CLIENT_METHODS.terminal_kill
+    },
+    mcp: {
+      message: CLIENT_METHODS.mcp_message
+    },
+    elicitation: {
+      create: CLIENT_METHODS.elicitation_create,
+      complete: CLIENT_METHODS.elicitation_complete
+    },
+    auth: {
+      statusUpdate: CLIENT_METHODS.auth_status_update
+    },
+    quota: {
+      statusUpdate: CLIENT_METHODS.quota_status_update
+    }
+  },
+  protocol: {
+    cancelRequest: PROTOCOL_METHODS.cancel_request
+  }
+};
+// node_modules/acpx/dist/queue-owner-runtime-516db15c.js
+init_errors();
+init_path();
+import readline from "node:readline/promises";
 var AcpxOperationalError = class extends Error {
   outputCode;
   detailCode;
@@ -27908,14 +32572,16 @@ var AcpxOperationalError = class extends Error {
     this.outputAlreadyEmitted = options?.outputAlreadyEmitted;
   }
 };
+var SessionResolutionError = class extends AcpxOperationalError {
+};
 function spawnEnoentHint(context) {
   try {
-    if (!fs71.statSync(context.cwd, { throwIfNoEntry: false })?.isDirectory())
+    if (!fs73.statSync(context.cwd, { throwIfNoEntry: false })?.isDirectory())
       return `Working directory is unavailable: ${context.cwd}. `;
     if (resolveInstalledExecutable(context.command, context))
       return "";
-    if (path70.parse(context.command).dir.length > 0)
-      return `Executable path could not be resolved: ${path70.resolve(context.cwd, context.command)}. `;
+    if (path72.parse(context.command).dir.length > 0)
+      return `Executable path could not be resolved: ${path72.resolve(context.cwd, context.command)}. `;
     return (process.platform === "win32" ? readWindowsEnvValue(context.env, "PATH") : context.env.PATH) === undefined ? "" : `No runnable executable named ${JSON.stringify(context.command)} was found on the child PATH. `;
   } catch {
     return "";
@@ -28102,13 +32768,13 @@ var OUTPUT_ERROR_ORIGINS = [
 ];
 var SESSION_RECORD_SCHEMA = "acpx.session.v1";
 var RESOURCE_NOT_FOUND_ACP_CODES = /* @__PURE__ */ new Set([-32001, -32002]);
-function asRecord$5(value) {
+function asRecord$8(value) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return;
   return value;
 }
 function toAcpErrorPayload(value) {
-  const record = asRecord$5(value);
+  const record = asRecord$8(value);
   if (!record)
     return;
   if (typeof record.code !== "number" || !Number.isFinite(record.code))
@@ -28127,7 +32793,7 @@ function extractAcpErrorInternal(value, depth) {
   const direct = toAcpErrorPayload(value);
   if (direct)
     return direct;
-  const record = asRecord$5(value);
+  const record = asRecord$8(value);
   if (!record)
     return;
   return extractNestedAcpError(record, depth);
@@ -28171,7 +32837,7 @@ function hasSessionNotFoundHint(value, depth = 0) {
     return true;
   if (Array.isArray(value))
     return value.some((entry) => hasSessionNotFoundHint(entry, depth + 1));
-  const record = asRecord$5(value);
+  const record = asRecord$8(value);
   if (!record)
     return false;
   return Object.values(record).some((entry) => hasSessionNotFoundHint(entry, depth + 1));
@@ -28192,7 +32858,7 @@ function isAcpResourceNotFoundError(error) {
   return isSessionNotFoundText(formatUnknownErrorMessage(error));
 }
 var AUTH_REQUIRED_ACP_CODES = /* @__PURE__ */ new Set([-32000]);
-function asRecord$4(value) {
+function asRecord$7(value) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return;
   return value;
@@ -28218,7 +32884,7 @@ function isAcpAuthRequiredPayload(acp) {
     return false;
   if (isAuthRequiredMessage(acp.message))
     return true;
-  const data = asRecord$4(acp.data);
+  const data = asRecord$7(acp.data);
   if (!data)
     return false;
   return hasAuthRequiredData(data);
@@ -28239,7 +32905,7 @@ function isOutputErrorOrigin$1(value) {
   return typeof value === "string" && OUTPUT_ERROR_ORIGINS.includes(value);
 }
 function readOutputErrorMeta(error) {
-  const record = asRecord$4(error);
+  const record = asRecord$7(error);
   if (!record)
     return {};
   return {
@@ -28256,10 +32922,13 @@ function isTimeoutLike(error) {
 function isNoSessionLike(error) {
   return error instanceof Error && error.name === "NoSessionError";
 }
+function isSessionNotFoundLike(error) {
+  return !(error instanceof SessionResolutionError) && isAcpResourceNotFoundError(error);
+}
 function isUsageLike(error) {
   if (!(error instanceof Error))
     return false;
-  return error.name === "CommanderError" || error.name === "InvalidArgumentError" || asRecord$4(error)?.code === "commander.invalidArgument";
+  return error.name === "CommanderError" || error.name === "InvalidArgumentError" || asRecord$7(error)?.code === "commander.invalidArgument";
 }
 function formatErrorMessage(error) {
   return formatUnknownErrorMessage(error);
@@ -28271,7 +32940,7 @@ function mapErrorCode(error) {
     return "PERMISSION_DENIED";
   if (isTimeoutLike(error))
     return "TIMEOUT";
-  if (isNoSessionLike(error) || isAcpResourceNotFoundError(error))
+  if (isNoSessionLike(error) || isSessionNotFoundLike(error))
     return "NO_SESSION";
   if (isUsageLike(error))
     return "USAGE";
@@ -28291,12 +32960,620 @@ function normalizeOutputError(error, options = {}) {
 }
 function resolveOutputErrorCode(error, options, meta) {
   const code = meta.outputCode ?? mapErrorCode(error) ?? options.defaultCode ?? "RUNTIME";
-  if (code === "RUNTIME" && isAcpResourceNotFoundError(error))
+  if (code === "RUNTIME" && isSessionNotFoundLike(error))
     return "NO_SESSION";
   return code;
 }
 function resolveDetailCode(error, acp, options, meta) {
   return meta.detailCode ?? options.detailCode ?? (error instanceof AuthPolicyError || isAcpAuthRequiredPayload(acp) ? "AUTH_REQUIRED" : undefined);
+}
+var TimeoutError = class extends Error {
+  constructor(timeoutMs) {
+    super(`Timed out after ${timeoutMs}ms`);
+    this.name = "TimeoutError";
+  }
+};
+var InterruptedError = class extends Error {
+  constructor() {
+    super("Interrupted");
+    this.name = "InterruptedError";
+  }
+};
+function assertControlAuthority(authority) {
+  authority?.signal?.throwIfAborted();
+  authority?.assertActive?.();
+}
+async function withTimeout2(promise, timeoutMs) {
+  if (timeoutMs == null || timeoutMs <= 0)
+    return await promise;
+  let timer;
+  const timeoutPromise = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new TimeoutError(timeoutMs));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer)
+      clearTimeout(timer);
+  }
+}
+async function withInterrupt(run, onInterrupt) {
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let interrupting = false;
+    const finish = (cb) => {
+      if (settled)
+        return;
+      settled = true;
+      process.off("SIGINT", onSigint);
+      process.off("SIGTERM", onSigterm);
+      process.off("SIGHUP", onSighup);
+      cb();
+    };
+    const rejectInterrupted = (signal) => {
+      if (settled || interrupting)
+        return;
+      interrupting = true;
+      onInterrupt(signal).then(() => finish(() => reject(new InterruptedError)), (error) => finish(() => reject(error)));
+    };
+    const onSigint = () => {
+      rejectInterrupted("SIGINT");
+    };
+    const onSigterm = () => {
+      rejectInterrupted("SIGTERM");
+    };
+    const onSighup = () => {
+      rejectInterrupted("SIGHUP");
+    };
+    process.once("SIGINT", onSigint);
+    process.once("SIGTERM", onSigterm);
+    process.once("SIGHUP", onSighup);
+    run().then((result) => {
+      if (!interrupting)
+        finish(() => resolve(result));
+    }, (error) => {
+      if (!interrupting)
+        finish(() => reject(error));
+    });
+  });
+}
+function preferCodexPermissionRefusal(request, agentName) {
+  if (agentName !== "@agentclientprotocol/codex-acp")
+    return request;
+  const preferred = request.options.find((option) => option.kind === "reject_once" && ["decline", "reject_permissions"].includes(option.optionId));
+  return preferred ? {
+    ...request,
+    options: [preferred, ...request.options.filter((option) => option !== preferred)]
+  } : request;
+}
+function codexPermissionNotice(request, response, agentName) {
+  if (agentName !== "@agentclientprotocol/codex-acp")
+    return;
+  if (response.outcome.outcome === "cancelled")
+    return "No matching permission option was available. The request was safely cancelled; Codex may end the current turn.";
+  const selectedId = response.outcome.optionId;
+  return request.options.find((option) => option.optionId === selectedId)?.kind === "reject_once" && selectedId === "cancel" ? "Permission refused using Codex's cancellation option; this can end the current turn. The operation was not approved." : undefined;
+}
+function speedChoices(options) {
+  const speed = options.find((option) => (option.id === "fast-mode" || option.id === "ultrafast-mode") && (option.category === "speed" || option.category === "model_config"));
+  if (speed?.type !== "select")
+    return {
+      current: "off",
+      values: /* @__PURE__ */ new Set
+    };
+  const choices = speed.options.flatMap((item) => "options" in item ? item.options : [item]);
+  return {
+    current: speed.currentValue,
+    values: new Set(choices.map((item) => item.value))
+  };
+}
+function hasLegacyCodexSpeedOptions(options = []) {
+  return speedChoices(options).values.has("on");
+}
+function replayCatalogForSpeed(options, replacing) {
+  return replacing && !hasLegacyCodexSpeedOptions(options) ? [] : options;
+}
+function disabledLegacyTier(fast, ultra, legacy) {
+  if (ultra === "off" && fast === undefined)
+    return "ultrafast";
+  if (fast === "off" && ultra === undefined && legacy)
+    return "fast";
+}
+function selectedSpeed(fast, ultra) {
+  if (ultra === "on")
+    return "ultrafast";
+  if (fast === "on")
+    return "fast";
+  return fast ?? "off";
+}
+function codexSpeedForReplay(agentName, options, desired, { previous, pending, previousAgent, currentVersion, replacingSpeed, modelAcknowledged } = {}) {
+  if (agentName !== "@agentclientprotocol/codex-acp")
+    return { desired };
+  const legacy = pending === undefined ? legacyCatalog(previous, previousAgent) : pending !== "selector";
+  const live = options ?? [];
+  if (!pending) {
+    if (combinedChoice(desired["fast-mode"], desired["ultrafast-mode"], legacy))
+      return replayCombinedChoice(options, desired, modelAcknowledged, currentVersion);
+    if (usesLegacyToggles(live, currentVersion))
+      return { desired };
+  }
+  return replayAvailableSpeed(replayCatalogForSpeed(live, replacingSpeed), desired, legacy);
+}
+function usesLegacyToggles(options, version) {
+  const speed = speedChoices(options);
+  return speed.values.has("on") || speed.values.size === 0 && isToggleRelease(version);
+}
+function replayCombinedChoice(options, desired, modelAcknowledged, currentVersion) {
+  const { "fast-mode": value, ...rest } = desired;
+  const live = options ?? [];
+  if (usesLegacyToggles(live, currentVersion))
+    return combinedOnLegacy(live, desired, rest);
+  if (options === undefined)
+    return { desired };
+  const speed = speedChoices(options);
+  return { desired: modelAcknowledged || speed.values.has(value) ? desired : rest };
+}
+function isToggleRelease(version) {
+  const parts = /^(\d+)\.(\d+)\.\d+/u.exec(version ?? "");
+  return parts !== null && (Number(parts[1]) < 2 || Number(parts[1]) === 2 && Number(parts[2]) < 16);
+}
+function legacyCatalog(previous, agent) {
+  const { values } = speedChoices(previous ?? []);
+  if (values.size > 0)
+    return values.has("on");
+  return agent?.name === "@agentclientprotocol/codex-acp" && isToggleRelease(agent.version);
+}
+function deferredSpeed(desired, rest, pendingFastDisable) {
+  if (desired["fast-mode"] === "off" && desired["ultrafast-mode"] === "off")
+    return {
+      desired: rest,
+      deferred: { "fast-mode": "off" }
+    };
+  return {
+    desired: rest,
+    deferred: Object.fromEntries(Object.entries(desired).filter(([key]) => key === "fast-mode" || key === "ultrafast-mode")),
+    ...pendingFastDisable ? { pendingFastDisable: true } : {}
+  };
+}
+function combinedChoice(fast, ultra, legacy) {
+  return fast === "fast" || fast === "ultrafast" || fast === "off" && ultra === undefined && !legacy;
+}
+function shouldDisableSpeed(speed, disabled) {
+  return speed.current === disabled || speed.current === "off" && !speed.values.has(disabled);
+}
+function replayAvailableSpeed(options, desired, legacy) {
+  const { "fast-mode": fast, "ultrafast-mode": ultra, ...rest } = desired;
+  if (fast === undefined && ultra === undefined)
+    return { desired };
+  const speed = speedChoices(options);
+  if (speed.values.has("on"))
+    return legacyReplay(options, desired, rest, legacy);
+  const disabled = disabledLegacyTier(fast, ultra, legacy);
+  if (disabled && speed.values.size > 0)
+    return {
+      desired: shouldDisableSpeed(speed, disabled) ? {
+        "fast-mode": "off",
+        ...rest
+      } : rest,
+      retireSpeedToggle: true
+    };
+  const value = selectedSpeed(fast, ultra);
+  if (!speed.values.has(value))
+    return deferredSpeed(desired, rest, disabled === "fast");
+  return { desired: {
+    "fast-mode": value,
+    ...rest
+  } };
+}
+function legacyReplay(options, desired, rest, legacy) {
+  const fast = desired["fast-mode"];
+  const ultra = desired["ultrafast-mode"];
+  if (combinedChoice(fast, ultra, legacy) || fast === "off" && ultra === "off")
+    return combinedOnLegacy(options, desired, rest);
+  const requested = ultra === "on" || fast === undefined ? "ultrafast-mode" : "fast-mode";
+  const available = options.filter((option) => option.id === "fast-mode" || option.id === "ultrafast-mode");
+  const replay = {
+    ...rest,
+    ...Object.fromEntries(available.filter((option) => Object.hasOwn(desired, option.id)).map((option) => [option.id, desired[option.id]]))
+  };
+  return Object.hasOwn(replay, requested) ? { desired: replay } : deferredSpeed(desired, replay, disabledLegacyTier(fast, ultra, legacy) === "fast");
+}
+function combinedOnLegacy(options, desired, rest) {
+  if (desired["fast-mode"] !== "off")
+    return deferredSpeed(desired, rest, false);
+  const toggles = options.filter((option) => option.id === "fast-mode" || option.id === "ultrafast-mode");
+  const controls = Object.fromEntries(toggles.map((option) => [option.id, "off"]));
+  const replay = {
+    ...controls,
+    ...rest
+  };
+  if (Object.hasOwn(controls, "fast-mode") && Object.hasOwn(controls, "ultrafast-mode"))
+    return { desired: replay };
+  return {
+    desired: replay,
+    deferred: { "fast-mode": "off" }
+  };
+}
+var DEFAULT_AGENT_CLOSE_AFTER_STDIN_END_MS = 100;
+var QODER_AGENT_CLOSE_AFTER_STDIN_END_MS = 750;
+var GEMINI_ACP_STARTUP_TIMEOUT_MS = 15000;
+var CLAUDE_ACP_SESSION_CREATE_TIMEOUT_MS = 60000;
+var GEMINI_VERSION_TIMEOUT_MS = 2000;
+var GEMINI_ACP_FLAG_VERSION = [
+  0,
+  33,
+  0
+];
+var COPILOT_HELP_TIMEOUT_MS = 2000;
+var CLAUDE_CODE_DEFAULT_SETTING_SOURCES = ["project", "local"];
+var QODER_BENIGN_STDOUT_LINES = /* @__PURE__ */ new Set(["Received interrupt signal. Cleaning up resources...", "Cleanup completed. Exiting..."]);
+function isQoderCommand(command) {
+  const name = basenameToken(command);
+  return name === "qoder" || name === "qodercli";
+}
+function resolveAgentCloseAfterStdinEndMs(agentCommand) {
+  const { command } = splitCommandLine(agentCommand);
+  return isQoderCommand(command) ? QODER_AGENT_CLOSE_AFTER_STDIN_END_MS : DEFAULT_AGENT_CLOSE_AFTER_STDIN_END_MS;
+}
+function shouldIgnoreNonJsonAgentOutputLine(agentCommand, trimmedLine) {
+  const { command } = splitCommandLine(agentCommand);
+  return isQoderCommand(command) && QODER_BENIGN_STDOUT_LINES.has(trimmedLine);
+}
+function isGeminiAcpCommand(command, args) {
+  return basenameToken(command) === "gemini" && (args.includes("--acp") || args.includes("--experimental-acp"));
+}
+function isClaudeAcpCommand(command, args) {
+  if (basenameToken(command) === "claude-agent-acp")
+    return true;
+  return args.some((arg) => arg.includes("claude-agent-acp"));
+}
+function isCopilotAcpCommand(command, args) {
+  return basenameToken(command) === "copilot" && args.includes("--acp");
+}
+function isQoderAcpCommand(command, args) {
+  return isQoderCommand(command) && args.includes("--acp");
+}
+function isCursorAcpCommand(command, args) {
+  const commandToken = basenameToken(command);
+  return commandToken === "cursor-agent" || commandToken === "agent" && args.includes("acp");
+}
+function isDevinAcpCommand(command, args) {
+  return basenameToken(command) === "devin" && (args.includes("acp") || args.includes("--acp") || args.includes("--experimental-acp"));
+}
+function hasCommandFlag(args, flagName) {
+  return args.some((arg) => arg === flagName || arg.startsWith(`${flagName}=`));
+}
+function normalizeQoderAllowedToolName(tool) {
+  switch (tool.trim().toLowerCase()) {
+    case "bash":
+    case "glob":
+    case "grep":
+    case "ls":
+    case "read":
+    case "write":
+      return tool.trim().toUpperCase();
+    default:
+      return tool.trim();
+  }
+}
+function buildQoderAcpCommandArgs(initialArgs, options) {
+  const args = [...initialArgs];
+  const sessionOptions = options.sessionOptions;
+  if (typeof sessionOptions?.maxTurns === "number" && !hasCommandFlag(args, "--max-turns"))
+    args.push(`--max-turns=${sessionOptions.maxTurns}`);
+  if (Array.isArray(sessionOptions?.allowedTools) && !hasCommandFlag(args, "--allowed-tools") && !hasCommandFlag(args, "--disallowed-tools")) {
+    const encodedTools = sessionOptions.allowedTools.map(normalizeQoderAllowedToolName).join(",");
+    args.push(`--allowed-tools=${encodedTools}`);
+  }
+  return args;
+}
+function resolveGeminiAcpStartupTimeoutMs() {
+  const raw = process.env.ACPX_GEMINI_ACP_STARTUP_TIMEOUT_MS;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0)
+      return Math.round(parsed);
+  }
+  return GEMINI_ACP_STARTUP_TIMEOUT_MS;
+}
+function resolveClaudeAcpSessionCreateTimeoutMs() {
+  const raw = process.env.ACPX_CLAUDE_ACP_SESSION_CREATE_TIMEOUT_MS;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0)
+      return Math.round(parsed);
+  }
+  return CLAUDE_ACP_SESSION_CREATE_TIMEOUT_MS;
+}
+function parseGeminiVersion(value) {
+  if (typeof value !== "string")
+    return;
+  const normalized = value.trim();
+  const match = normalized.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match)
+    return;
+  return {
+    raw: normalized,
+    parts: [
+      Number(match[1]),
+      Number(match[2]),
+      Number(match[3])
+    ]
+  };
+}
+function compareVersionParts(left, right) {
+  for (let index = 0;index < Math.max(left.length, right.length); index += 1) {
+    const leftPart = left[index] ?? 0;
+    const rightPart = right[index] ?? 0;
+    if (leftPart !== rightPart)
+      return leftPart - rightPart;
+  }
+  return 0;
+}
+async function detectGeminiVersion(command, context, diagnostic = false) {
+  return parseGeminiVersion((await context.readOutput(command, ["--version"], GEMINI_VERSION_TIMEOUT_MS, diagnostic))?.split(/\r?\n/).map((line) => line.trim()).find((line) => /\d+\.\d+\.\d+/.test(line)));
+}
+async function resolveGeminiCommandArgs(command, args, context) {
+  if (basenameToken(command) !== "gemini" || !args.includes("--acp"))
+    return [...args];
+  const version = await detectGeminiVersion(command, context);
+  if (version && compareVersionParts(version.parts, GEMINI_ACP_FLAG_VERSION) < 0)
+    return args.map((arg) => arg === "--acp" ? "--experimental-acp" : arg);
+  return [...args];
+}
+async function buildGeminiAcpStartupTimeoutMessage(command, context) {
+  const parts = ["Gemini CLI ACP startup timed out before initialize completed.", "This usually means the local Gemini CLI is waiting on interactive OAuth or has incompatible ACP subprocess behavior."];
+  const version = await detectGeminiVersion(command, context, true);
+  if (version)
+    parts.push(`Detected Gemini CLI version: ${version.raw}.`);
+  const env = context.env;
+  if (!env.GEMINI_API_KEY && !env.GOOGLE_API_KEY)
+    parts.push("No GEMINI_API_KEY or GOOGLE_API_KEY was set for non-interactive auth.");
+  parts.push("Try upgrading Gemini CLI and using API-key-based auth for non-interactive ACP runs.");
+  return parts.join(" ");
+}
+function buildClaudeAcpSessionCreateTimeoutMessage() {
+  return [
+    "Claude ACP session creation timed out before session/new completed.",
+    "This matches the known persistent-session stall seen with some Claude Code and @agentclientprotocol/claude-agent-acp combinations.",
+    "In harnessed or non-interactive runs, prefer --approve-all with nonInteractivePermissions=deny, upgrade Claude Code and the Claude ACP adapter, or use acpx claude exec as a one-shot fallback."
+  ].join(" ");
+}
+function buildCopilotAcpUnsupportedMessage() {
+  return [
+    "GitHub Copilot CLI ACP stdio mode is not available in the installed copilot binary.",
+    "acpx copilot expects a Copilot CLI release that supports --acp --stdio.",
+    "Detected copilot --help output without --acp support.",
+    "Upgrade GitHub Copilot CLI to a release with ACP stdio support, or use --agent with another ACP-compatible adapter in the meantime."
+  ].join(" ");
+}
+async function ensureCopilotAcpSupport(command, context) {
+  const helpOutput = await context.readOutput(command, ["--help"], COPILOT_HELP_TIMEOUT_MS);
+  if (typeof helpOutput === "string" && !helpOutput.includes("--acp"))
+    throw new CopilotAcpUnsupportedError(buildCopilotAcpUnsupportedMessage(), { retryable: false });
+}
+function buildClaudeCodeOptionsMeta(options, claudeAcp = false) {
+  const claudeCodeOptions = {};
+  if (claudeAcp)
+    claudeCodeOptions.settingSources = resolveClaudeCodeSettingSources();
+  if (options)
+    assignClaudeCodeOptions(claudeCodeOptions, options, claudeAcp);
+  const meta = {};
+  if (Object.keys(claudeCodeOptions).length > 0)
+    meta.claudeCode = { options: claudeCodeOptions };
+  assignClaudeCodeSystemPrompt(meta, options?.systemPrompt);
+  if (Object.keys(meta).length === 0)
+    return;
+  return meta;
+}
+function resolveClaudeCodeSettingSources(env = process.env) {
+  if (env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS?.trim() === "1")
+    return ["user", ...CLAUDE_CODE_DEFAULT_SETTING_SOURCES];
+  return [...CLAUDE_CODE_DEFAULT_SETTING_SOURCES];
+}
+function assignClaudeCodeOptions(target, options, claudeAcp) {
+  if (typeof options.model === "string" && options.model.trim().length > 0 && (!claudeAcp || options.model.trim() !== "default"))
+    target.model = options.model;
+  if (Array.isArray(options.allowedTools))
+    target.allowedTools = [...options.allowedTools];
+  if (Array.isArray(options.disallowedTools))
+    target.disallowedTools = [...options.disallowedTools];
+  if (typeof options.maxTurns === "number")
+    target.maxTurns = options.maxTurns;
+}
+function assignClaudeCodeSystemPrompt(target, systemPrompt) {
+  if (typeof systemPrompt === "string" && systemPrompt.length > 0) {
+    target.systemPrompt = systemPrompt;
+    return;
+  }
+  if (isAppendSystemPrompt(systemPrompt))
+    target.systemPrompt = { append: systemPrompt.append };
+}
+function isAppendSystemPrompt(value) {
+  return !!value && typeof value === "object" && typeof value.append === "string" && value.append.length > 0;
+}
+function advertisesAntigravitySystemPromptAppend(capabilityMeta) {
+  return capabilityMeta?.antigravity?.systemPrompt?.append === true;
+}
+function acceptsMcpTransport(agentCapabilities, type) {
+  const { mcpCapabilities, _meta } = agentCapabilities ?? {};
+  const advertised = mcpCapabilities?.[type];
+  if (advertised !== undefined || type !== "http")
+    return advertised === true;
+  const antigravity = _meta?.antigravity;
+  return typeof antigravity === "object" && antigravity !== null;
+}
+function withAntigravitySystemPrompt(meta, systemPrompt) {
+  if (!isAppendSystemPrompt(systemPrompt))
+    return meta;
+  return {
+    ...meta,
+    antigravity: { systemPrompt: { append: systemPrompt.append } }
+  };
+}
+function resolveClaudeCodeExecutable(platform = process.platform, env = process.env, cwd) {
+  if (platform !== "win32")
+    return;
+  if (readWindowsEnvValue(env, "CLAUDE_CODE_EXECUTABLE"))
+    return;
+  return resolveWindowsExecutablePath("claude", env, cwd);
+}
+function asRecord$6(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return;
+  return value;
+}
+function parseAvailableModel(value) {
+  const option = asRecord$6(value);
+  if (!option || typeof option.value !== "string" || typeof option.name !== "string")
+    return;
+  return {
+    modelId: option.value,
+    name: option.name
+  };
+}
+function parseAvailableModelGroup(value) {
+  const group = asRecord$6(value);
+  if (!group || typeof group.group !== "string" || typeof group.name !== "string" || !Array.isArray(group.options))
+    return;
+  const models = group.options.map((option) => parseAvailableModel(option));
+  return models.every((model) => model !== undefined) ? models : undefined;
+}
+function parseAvailableModels(value) {
+  if (!Array.isArray(value))
+    return;
+  const directModels = value.map((option) => parseAvailableModel(option));
+  if (directModels.every((model) => model !== undefined))
+    return directModels;
+  const groupedModels = value.map((group) => parseAvailableModelGroup(group));
+  return groupedModels.every((models) => models !== undefined) ? groupedModels.flat() : undefined;
+}
+function isModelSelectOption(option) {
+  return option.type === "select" && (option.category === "model" || option.id === "model");
+}
+function parseModelConfigOption(option) {
+  if (!isModelSelectOption(option) || typeof option.id !== "string" || typeof option.currentValue !== "string")
+    return;
+  const availableModels = parseAvailableModels(option.options);
+  return availableModels ? {
+    configId: option.id,
+    currentModelId: option.currentValue,
+    availableModels
+  } : undefined;
+}
+function modelConfigPriority(option) {
+  if (option.category !== "model")
+    return 0;
+  return option.id === "model" ? 2 : 1;
+}
+function modelStateFromConfigOptions(configOptions) {
+  if (!Array.isArray(configOptions))
+    return;
+  let selected;
+  let selectedPriority = -1;
+  for (const value of configOptions) {
+    const option = asRecord$6(value);
+    if (!option)
+      continue;
+    const models = parseModelConfigOption(option);
+    if (!models)
+      continue;
+    const priority = modelConfigPriority(option);
+    if (priority > selectedPriority) {
+      selected = models;
+      selectedPriority = priority;
+    }
+  }
+  return selected;
+}
+var REQUESTED_MODEL_UNSUPPORTED_ERROR_CODE = "ACP_MODEL_UNSUPPORTED";
+var RequestedModelUnsupportedError = class extends Error {
+  code = REQUESTED_MODEL_UNSUPPORTED_ERROR_CODE;
+  reason;
+  ambiguous;
+  constructor(message, reason, details) {
+    super(message);
+    this.name = "RequestedModelUnsupportedError";
+    this.reason = reason;
+    if (details?.ambiguous)
+      this.ambiguous = true;
+  }
+};
+function supportsLegacyClaudeCodeModelMetadata(agentCommand) {
+  if (!agentCommand)
+    return false;
+  const { command, args } = splitCommandLine(agentCommand);
+  return isClaudeAcpCommand(command, args);
+}
+function modelStateFromLegacyResponse(response) {
+  if (!response || typeof response !== "object")
+    return;
+  const models = response.models;
+  if (!models || typeof models.currentModelId !== "string" || !Array.isArray(models.availableModels))
+    return;
+  const availableModels = models.availableModels.flatMap((entry) => {
+    if (!entry || typeof entry !== "object")
+      return [];
+    const candidate = entry;
+    return typeof candidate.modelId === "string" && typeof candidate.name === "string" ? [{
+      modelId: candidate.modelId,
+      name: candidate.name
+    }] : [];
+  });
+  return {
+    currentModelId: models.currentModelId,
+    availableModels
+  };
+}
+function modelStateFromSessionResponse(params) {
+  return modelStateFromConfigOptions(params.configOptions) ?? modelStateFromLegacyResponse(params.response);
+}
+function formatAvailableModelIds(models) {
+  const ids = models?.availableModels.map((model) => model.modelId.trim()).filter((modelId) => modelId.length > 0) ?? [];
+  return ids.length > 0 ? ids.join(", ") : "none advertised";
+}
+function resolveRequestedModelId(params) {
+  if (!params.models || !isCursorAcpCommandForModelAlias(params.agentCommand))
+    return params.requestedModel;
+  if (params.models.availableModels.some((model) => model.modelId === params.requestedModel))
+    return params.requestedModel;
+  const candidates = params.models.availableModels.map((model) => model.modelId).filter((modelId) => modelId.startsWith(`${params.requestedModel}[`));
+  if (candidates.length > 1)
+    throw new RequestedModelUnsupportedError(`Cannot select model "${params.requestedModel}": multiple advertised Cursor models match (${candidates.join(", ")}). Use an exact advertised model ID.`, "unadvertised-model", { ambiguous: true });
+  return candidates.length === 1 ? candidates[0] : params.requestedModel;
+}
+function resolveRequestedConfigOption(params) {
+  const modelConfigId = params.models?.configId;
+  return {
+    modelConfigId,
+    resolvedValue: modelConfigId === params.configId ? resolveRequestedModelId({
+      ...params,
+      requestedModel: params.value
+    }) : params.value
+  };
+}
+function isCursorAcpCommandForModelAlias(agentCommand) {
+  if (!agentCommand)
+    return false;
+  const { command, args } = splitCommandLine(agentCommand);
+  return isCursorAcpCommand(command, args);
+}
+function assertRequestedModelSupported(params) {
+  if (!params.models) {
+    if (supportsLegacyClaudeCodeModelMetadata(params.agentCommand))
+      return;
+    throw new RequestedModelUnsupportedError(`Cannot ${params.context === "replay" ? "replay saved model" : "apply --model"} "${params.requestedModel}": the ACP agent did not advertise model support through a session config option or legacy models metadata, and the adapter does not support a startup model flag.`, "missing-capability");
+  }
+  if (!new Set(params.models.availableModels.map((model) => model.modelId)).has(params.requestedModel)) {
+    const resolvedModel = resolveRequestedModelId(params);
+    if (resolvedModel !== params.requestedModel)
+      return `Cursor ACP advertised "${resolvedModel}" for requested model "${params.requestedModel}"; using the advertised id.`;
+    if (supportsLegacyClaudeCodeModelMetadata(params.agentCommand))
+      return `requested model "${params.requestedModel}" was not in the Claude ACP advertised model list (${formatAvailableModelIds(params.models)}); forwarding it to Claude Code so the adapter can accept or reject it.`;
+    throw new RequestedModelUnsupportedError(`Cannot ${params.context === "replay" ? "replay saved model" : "apply --model"} "${params.requestedModel}": the ACP agent did not advertise that model. Available models: ${formatAvailableModelIds(params.models)}.`, "unadvertised-model");
+  }
 }
 function isProcessAlive(pid) {
   if (!pid || !Number.isInteger(pid) || pid <= 0 || pid === process.pid)
@@ -28377,11 +33654,11 @@ async function writePrivateFile(filePath, content, options = {}) {
   try {
     var _usingCtx$1 = _usingCtx();
     const privateDirectory = options.privateDirectory !== false;
-    await fs$1.mkdir(path70.dirname(filePath), {
+    await fs$1.mkdir(path72.dirname(filePath), {
       recursive: true,
       mode: privateDirectory ? 448 : undefined
     });
-    const directory = await fs$1.realpath(path70.dirname(filePath));
+    const directory = await fs$1.realpath(path72.dirname(filePath));
     if (privateDirectory && process.platform !== "win32")
       await fs$1.chmod(directory, 448);
     const temporary = _usingCtx$1.a(await tempFile({
@@ -28396,7 +33673,7 @@ async function writePrivateFile(filePath, content, options = {}) {
     } finally {
       await handle.close();
     }
-    await fs$1.rename(temporary.path, path70.join(directory, path70.basename(filePath)));
+    await fs$1.rename(temporary.path, path72.join(directory, path72.basename(filePath)));
   } catch (_) {
     _usingCtx$1.e = _;
   } finally {
@@ -28409,13 +33686,13 @@ async function writePrivateJsonFile(filePath, value) {
 }
 var DEFAULT_EVENT_SEGMENT_MAX_BYTES = 67108864;
 function sessionBaseDir() {
-  return path70.join(os4.homedir(), ".acpx", "sessions");
+  return path72.join(os4.homedir(), ".acpx", "sessions");
 }
 function safeSessionId(sessionId) {
   return encodeURIComponent(sessionId);
 }
 function sessionEventActivePath(sessionId) {
-  return path70.join(sessionBaseDir(), `${safeSessionId(sessionId)}.stream.ndjson`);
+  return path72.join(sessionBaseDir(), `${safeSessionId(sessionId)}.stream.ndjson`);
 }
 function defaultSessionEventLog(sessionId) {
   return {
@@ -28427,19 +33704,74 @@ function defaultSessionEventLog(sessionId) {
     last_write_error: null
   };
 }
-function asRecord$3(value) {
+function asRecord$5(value) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return null;
   return value;
 }
 function isAcpMessageObject(value) {
-  return asRecord$3(value) !== null;
+  return asRecord$5(value) !== null;
 }
 function isJsonRpcNotification(message) {
   return Object.hasOwn(message, "method") && typeof message.method === "string" && !Object.hasOwn(message, "id");
 }
 function isSessionUpdateNotification(message) {
   return isJsonRpcNotification(message) && message.method === "session/update";
+}
+function sessionUpdateHasRequiredFields(update) {
+  const kind = update.sessionUpdate;
+  if (typeof kind !== "string")
+    return false;
+  if (isMessageChunkKind(kind))
+    return isChunkContent(update.content);
+  if (kind === "plan")
+    return Array.isArray(update.entries) && update.entries.every(isPlanEntry);
+  if (kind === "compaction_update")
+    return isCompactionUpdate(update);
+  if (kind === "compaction_summary_chunk")
+    return hasCompactionId(update) && isSummaryBlock(update.content);
+  return true;
+}
+function isMessageChunkKind(kind) {
+  return kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "user_message_chunk";
+}
+function isCompactionUpdate(update) {
+  return hasCompactionId(update) && isNonBlankString(update.status) && (update.error === undefined || update.error === null || typeof update.error === "string") && isReplacementSummary(update.summary);
+}
+function isReplacementSummary(value) {
+  return value === undefined || value === null || Array.isArray(value) && value.every(isSummaryBlock);
+}
+function hasCompactionId(update) {
+  return isNonBlankString(update.compactionId);
+}
+function isNonBlankString(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+var REQUIRED_BLOCK_FIELDS = {
+  text: ["text"],
+  image: ["data", "mimeType"],
+  audio: ["data", "mimeType"],
+  resource_link: ["uri", "name"]
+};
+function isSummaryBlock(value) {
+  const block = asRecord$5(value);
+  if (block === null || typeof block.type !== "string")
+    return false;
+  if (block.type === "resource")
+    return isEmbeddedResource(block.resource);
+  return (Object.hasOwn(REQUIRED_BLOCK_FIELDS, block.type) ? REQUIRED_BLOCK_FIELDS[block.type] : []).every((field) => typeof block[field] === "string");
+}
+function isEmbeddedResource(value) {
+  const resource = asRecord$5(value);
+  return resource !== null && typeof resource.uri === "string" && (typeof resource.text === "string" || typeof resource.blob === "string");
+}
+function isChunkContent(value) {
+  const content = asRecord$5(value);
+  return content !== null && typeof content.type === "string" && (content.type !== "text" || typeof content.text === "string");
+}
+function isPlanEntry(value) {
+  const entry = asRecord$5(value);
+  return entry !== null && typeof entry.status === "string" && typeof entry.content === "string";
 }
 var counters = /* @__PURE__ */ new Map;
 function incrementPerfCounter(name, delta = 1) {
@@ -28529,6 +33861,8 @@ function serializeSessionRecordForDisk(record) {
     last_agent_disconnect_reason: record.lastAgentDisconnectReason,
     protocol_version: record.protocolVersion,
     agent_capabilities: record.agentCapabilities,
+    agent_info: record.agentInfo,
+    initialize_meta: record.initializeMeta,
     title: record.title,
     messages: record.messages,
     updated_at: record.updated_at,
@@ -28550,7 +33884,8 @@ var LEGACY_AGENT_COMMANDS = {
     "npx pi-acp@^0.0.22",
     "npx pi-acp@^0.0.26",
     "npx pi-acp@^0.0.31",
-    "npx pi-acp@^0.0.33"
+    "npx pi-acp@^0.0.33",
+    "npx --package=pi-acp@^0.0.33 -- pi-acp"
   ],
   codex: [
     "npx @zed-industries/codex-acp",
@@ -28560,7 +33895,10 @@ var LEGACY_AGENT_COMMANDS = {
     "npx @zed-industries/codex-acp@^0.12.0",
     "npx -y @agentclientprotocol/codex-acp@^0.0.44",
     "npx -y @agentclientprotocol/codex-acp@^1.1.4",
-    "npx -y @agentclientprotocol/codex-acp@^1.1.5"
+    "npx -y @agentclientprotocol/codex-acp@^1.1.5",
+    "npx -y --package=@agentclientprotocol/codex-acp@^1.1.5 -- codex-acp",
+    "npx -y @agentclientprotocol/codex-acp@^2.14.1",
+    "npx -y --package=@agentclientprotocol/codex-acp@^2.14.1 -- codex-acp"
   ],
   claude: [
     "npx @zed-industries/claude-agent-acp",
@@ -28579,18 +33917,24 @@ var LEGACY_AGENT_COMMANDS = {
     "npx -y @agentclientprotocol/claude-agent-acp@^0.76.0",
     "npx -y @agentclientprotocol/claude-agent-acp@^0.81.2",
     "npx -y @agentclientprotocol/claude-agent-acp@^0.95.0",
+    "npx -y --package=@agentclientprotocol/claude-agent-acp@^0.95.0 -- claude-agent-acp",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.25.0",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.31.0",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.36.1",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.37.0",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.60.0",
     "npm exec @agentclientprotocol/claude-agent-acp@^0.76.0",
-    "npm exec @agentclientprotocol/claude-agent-acp@^0.81.2"
+    "npm exec @agentclientprotocol/claude-agent-acp@^0.81.2",
+    "npm exec @agentclientprotocol/claude-agent-acp@^0.95.0"
   ],
   gemini: ["gemini", "gemini --experimental-acp"],
   kilocode: ["npx -y @kilocode/cli acp"],
   kiro: ["kiro-cli acp"],
-  mux: ["npx -y mux@^0.27.0 acp", "npx -y mux@^0.28.0 acp"],
+  mux: [
+    "npx -y mux@^0.27.0 acp",
+    "npx -y mux@^0.28.0 acp",
+    "npx -y --package=mux@^0.28.0 -- mux acp"
+  ],
   opencode: ["npx opencode-ai", "npx -y opencode-ai acp"]
 };
 function currentArgv(name) {
@@ -28635,16 +33979,29 @@ function migrateBuiltInAgentIdentity(agentCommand, agentArgv) {
     agentArgv: currentArgv(name)
   };
 }
-function asRecord$2(value) {
+function canonicalAgentCommand(agentCommand) {
+  return migrateBuiltInAgentIdentity(agentCommand).agentCommand;
+}
+function asRecord$4(value) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return;
   return value;
 }
-function hasOwn(source, key) {
+function hasOwn$1(source, key) {
   return Object.prototype.hasOwnProperty.call(source, key);
 }
 function isStringArray(value) {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+function parseAgentInfo(value) {
+  const info = asRecord$4(value);
+  if (typeof info?.name !== "string" || typeof info.version !== "string")
+    return;
+  return {
+    name: info.name,
+    version: info.version,
+    ...typeof info.title === "string" ? { title: info.title } : {}
+  };
 }
 function parseOptionalAgentArgv(value) {
   return isStringArray(value) && value.length > 0 && value[0]?.length > 0 ? value : undefined;
@@ -28660,12 +34017,12 @@ function hasModelConfigOption(options) {
   if (!Array.isArray(options))
     return false;
   return options.some((entry) => {
-    const option = asRecord$2(entry);
+    const option = asRecord$4(entry);
     return option?.category === "model" || option?.id === "model";
   });
 }
 function parseConfigOptions(raw) {
-  if (!Array.isArray(raw) || !raw.every((entry) => asRecord$2(entry) !== undefined))
+  if (!Array.isArray(raw) || !raw.every((entry) => asRecord$4(entry) !== undefined))
     return;
   return raw;
 }
@@ -28674,7 +34031,7 @@ function parseAvailableCommand(raw) {
     const name = raw.trim();
     return name ? { name } : undefined;
   }
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record)
     return;
   const name = parseNonEmptyString$1(record.name);
@@ -28702,7 +34059,7 @@ function parseNonEmptyString$1(value) {
 function parseTokenUsage(raw) {
   if (raw === undefined || raw === null)
     return;
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record)
     return null;
   const usage = {};
@@ -28729,7 +34086,7 @@ function isNonNegativeFiniteNumber(value) {
 function parseUsageCost(raw) {
   if (raw === undefined || raw === null)
     return;
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record)
     return null;
   return parseUsageCostRecord(record);
@@ -28761,7 +34118,7 @@ function parseCostCurrency(value) {
 function parseRequestTokenUsage(raw) {
   if (raw === undefined || raw === null)
     return;
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record)
     return null;
   const usage = {};
@@ -28781,30 +34138,30 @@ function parseRequestTokenUsage(raw) {
 function isValidImageSize(size) {
   if (size === undefined || size === null)
     return true;
-  const record = asRecord$2(size);
+  const record = asRecord$4(size);
   return !!record && isFiniteNumber(record.width) && isFiniteNumber(record.height);
 }
 function isSessionMessageImage(raw) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record || typeof record.source !== "string" || !isOptionalString(record.mime_type))
     return false;
   return isValidImageSize(record.size);
 }
 function isSessionMessageAudio(raw) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   return !!record && typeof record.source === "string" && typeof record.mime_type === "string";
 }
 function isFiniteNumber(value) {
   return typeof value === "number" && Number.isFinite(value);
 }
 function isUserContent(raw) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record)
     return false;
   if (typeof record.Text === "string")
     return true;
   if (record.Mention !== undefined) {
-    const mention = asRecord$2(record.Mention);
+    const mention = asRecord$4(record.Mention);
     return !!mention && typeof mention.uri === "string" && typeof mention.content === "string";
   }
   if (record.Image !== undefined)
@@ -28814,12 +34171,12 @@ function isUserContent(raw) {
   return false;
 }
 function isToolUse(raw) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   return !!record && hasStringFields$1(record, [
     "id",
     "name",
     "raw_input"
-  ]) && hasOwn(record, "input") && typeof record.is_input_complete === "boolean" && isOptionalString(record.thought_signature);
+  ]) && hasOwn$1(record, "input") && typeof record.is_input_complete === "boolean" && isOptionalString(record.thought_signature);
 }
 function hasStringFields$1(record, keys) {
   return keys.every((key) => typeof record[key] === "string");
@@ -28828,7 +34185,7 @@ function isOptionalString(value) {
   return value === undefined || value === null || typeof value === "string";
 }
 function isToolResultContent(raw) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record)
     return false;
   if (typeof record.Text === "string")
@@ -28838,11 +34195,11 @@ function isToolResultContent(raw) {
   return false;
 }
 function isToolResult(raw) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   return !!record && typeof record.tool_use_id === "string" && typeof record.tool_name === "string" && typeof record.is_error === "boolean" && isToolResultContent(record.content);
 }
 function isAgentContent(raw) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record)
     return false;
   if (typeof record.Text === "string")
@@ -28856,30 +34213,30 @@ function isAgentContent(raw) {
   return false;
 }
 function isThinkingContent(raw) {
-  const thinking = asRecord$2(raw);
+  const thinking = asRecord$4(raw);
   return !!thinking && typeof thinking.text === "string" && isOptionalString(thinking.signature);
 }
-function isUserMessage(raw) {
-  const record = asRecord$2(raw);
+function isUserMessage$1(raw) {
+  const record = asRecord$4(raw);
   if (!record || record.User === undefined)
     return false;
-  const user = asRecord$2(record.User);
+  const user = asRecord$4(record.User);
   return !!user && typeof user.id === "string" && Array.isArray(user.content) && user.content.every((entry) => isUserContent(entry));
 }
-function isAgentMessage(raw) {
-  const record = asRecord$2(raw);
+function isAgentMessage$1(raw) {
+  const record = asRecord$4(raw);
   if (!record || record.Agent === undefined)
     return false;
-  const agent = asRecord$2(record.Agent);
+  const agent = asRecord$4(record.Agent);
   if (!agent || !Array.isArray(agent.content) || !agent.content.every(isAgentContent))
     return false;
-  const toolResults = asRecord$2(agent.tool_results);
+  const toolResults = asRecord$4(agent.tool_results);
   if (!toolResults)
     return false;
   return Object.values(toolResults).every(isToolResult);
 }
 function isConversationMessage(raw) {
-  return raw === "Resume" || isUserMessage(raw) || isAgentMessage(raw);
+  return raw === "Resume" || isUserMessage$1(raw) || isAgentMessage$1(raw);
 }
 function parseConversationRecord(record) {
   if (!hasValidConversationCore(record))
@@ -28901,7 +34258,7 @@ function parseConversationRecord(record) {
     request_token_usage: requestTokenUsage ?? {}
   };
 }
-var INVALID_VALUE = Symbol("invalid");
+var INVALID_VALUE = /* @__PURE__ */ Symbol("invalid");
 function parseConversationTitle(value) {
   if (value === undefined || value === null || typeof value === "string")
     return value;
@@ -28910,8 +34267,16 @@ function parseConversationTitle(value) {
 function hasValidConversationCore(record) {
   return Array.isArray(record.messages) && record.messages.every(isConversationMessage) && typeof record.updated_at === "string";
 }
+function assignDesiredOptions(state, record) {
+  const desiredConfigOptions = parseStringMap(record.desired_config_options);
+  if (desiredConfigOptions) {
+    state.desired_config_options = desiredConfigOptions;
+    if (record.pending_codex_speed === "fast-mode" || record.pending_codex_speed === "ultrafast-mode" || record.pending_codex_speed === "selector")
+      state.pending_codex_speed = record.pending_codex_speed;
+  }
+}
 function parseAcpxState(raw) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record)
     return;
   const state = {};
@@ -28921,9 +34286,7 @@ function parseAcpxState(raw) {
     state.reset_on_next_ensure = true;
   assignStringState(state, "current_mode_id", record.current_mode_id);
   assignStringState(state, "desired_mode_id", record.desired_mode_id);
-  const desiredConfigOptions = parseStringMap(record.desired_config_options);
-  if (desiredConfigOptions)
-    state.desired_config_options = desiredConfigOptions;
+  assignDesiredOptions(state, record);
   const modelNames = parseStringMap(record.available_model_names, true);
   if (modelNames)
     state.available_model_names = modelNames;
@@ -28951,14 +34314,14 @@ function assignStringState(state, key, value) {
     state[key] = value;
 }
 function parseStringMap(raw, preserveEmpty = false) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record)
     return;
   const parsed = Object.fromEntries(Object.entries(record).filter((entry) => typeof entry[1] === "string"));
   return Object.keys(parsed).length > 0 || preserveEmpty ? parsed : undefined;
 }
 function assignParsedSessionOptions(state, raw) {
-  const sessionOptions = asRecord$2(raw);
+  const sessionOptions = asRecord$4(raw);
   if (!sessionOptions)
     return;
   const parsedSessionOptions = {};
@@ -28966,6 +34329,7 @@ function assignParsedSessionOptions(state, raw) {
     parsedSessionOptions.model = sessionOptions.model;
   if (isStringArray(sessionOptions.allowed_tools))
     parsedSessionOptions.allowed_tools = [...sessionOptions.allowed_tools];
+  assignSessionOptionDisallowedTools(parsedSessionOptions, sessionOptions.disallowed_tools);
   if (isPositiveInteger$1(sessionOptions.max_turns))
     parsedSessionOptions.max_turns = sessionOptions.max_turns;
   assignSessionOptionSystemPrompt(parsedSessionOptions, sessionOptions.system_prompt);
@@ -28975,17 +34339,21 @@ function assignParsedSessionOptions(state, raw) {
   if (Object.keys(parsedSessionOptions).length > 0)
     state.session_options = parsedSessionOptions;
 }
+function assignSessionOptionDisallowedTools(options, value) {
+  if (isStringArray(value))
+    options.disallowed_tools = [...value];
+}
 function assignSessionOptionSystemPrompt(options, value) {
   if (typeof value === "string" && value.length > 0) {
     options.system_prompt = value;
     return;
   }
-  const appendRecord = asRecord$2(value);
+  const appendRecord = asRecord$4(value);
   if (appendRecord && typeof appendRecord.append === "string" && appendRecord.append.length > 0)
     options.system_prompt = { append: appendRecord.append };
 }
 function parseEventLog(raw, sessionId) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record || !hasValidEventLogCore(record))
     return defaultSessionEventLog(sessionId);
   return {
@@ -29006,7 +34374,7 @@ function isPositiveInteger$1(value) {
 function parseImportedFrom(raw) {
   if (raw == null)
     return;
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record || typeof record.record_id !== "string" || typeof record.cwd_original !== "string" || typeof record.exported_by !== "string" || typeof record.exported_at !== "string")
     return null;
   return {
@@ -29070,7 +34438,7 @@ function normalizeOptionalSignal(value) {
   return Symbol("invalid");
 }
 function parseSessionRecord(raw) {
-  const record = asRecord$2(raw);
+  const record = asRecord$4(raw);
   if (!record)
     return null;
   if (record.schema !== "acpx.session.v1")
@@ -29121,7 +34489,9 @@ function parseSessionRecord(raw) {
     lastAgentExitAt: optionals.lastAgentExitAt,
     lastAgentDisconnectReason: optionals.lastAgentDisconnectReason,
     protocolVersion: typeof record.protocol_version === "number" ? record.protocol_version : undefined,
-    agentCapabilities: asRecord$2(record.agent_capabilities),
+    agentCapabilities: asRecord$4(record.agent_capabilities),
+    agentInfo: parseAgentInfo(record.agent_info),
+    initializeMeta: asRecord$4(record.initialize_meta),
     title: conversation.title,
     messages: conversation.messages,
     updated_at: conversation.updated_at,
@@ -29183,11 +34553,12 @@ var MAP_OBJECT_PATHS = /* @__PURE__ */ new Set([
 ]);
 var OPAQUE_VALUE_PATHS = /* @__PURE__ */ new Set([
   "agent_capabilities",
+  "initialize_meta",
   "messages.Agent.content.ToolUse.input",
   "acpx.desired_config_options",
   "acpx.config_options"
 ]);
-function isRecord(value) {
+function isRecord$1(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 function isToolResultOutputPath(path) {
@@ -29204,7 +34575,7 @@ function collectViolations(value, path, violations) {
       collectViolations(entry, path, violations);
     return;
   }
-  if (!isRecord(value))
+  if (!isRecord$1(value))
     return;
   const skipKeyRule = MAP_OBJECT_PATHS.has(path.join("."));
   for (const [key, child] of Object.entries(value))
@@ -29228,42 +34599,136 @@ function assertPersistedKeyPolicy(value) {
     return;
   throw new Error(`Persisted key policy violation (expected snake_case keys): ${violations.join(", ")}`);
 }
-function absolutePath(value) {
-  return path70.resolve(value);
+var DISCOVERY_BATCH_SIZE = 4;
+async function* scanSessionRecords(sessionDir) {
+  const files = (await fs$1.readdir(sessionDir, { withFileTypes: true }).catch((error) => {
+    if (error.code === "ENOENT")
+      return [];
+    throw error;
+  })).filter((entry) => entry.isFile() && entry.name.endsWith(".json") && entry.name !== "index.json").map((entry) => entry.name).toSorted();
+  for (let offset = 0;offset < files.length; offset += DISCOVERY_BATCH_SIZE) {
+    const records = await Promise.all(files.slice(offset, offset + DISCOVERY_BATCH_SIZE).map((file) => readRecord(path72.join(sessionDir, file))));
+    for (const record of records)
+      if (record)
+        yield record;
+  }
 }
-function isoNow2() {
+async function readRecord(file) {
+  try {
+    const payload = await fs$1.readFile(file, "utf8");
+    const record = parseSessionRecord(JSON.parse(payload));
+    return record && path72.basename(file) === `${safeSessionId(record.acpxRecordId)}.json` ? record : undefined;
+  } catch {
+    return;
+  }
+}
+function agentScope(agentCommand) {
+  return /* @__PURE__ */ new Set([agentCommand, canonicalAgentCommand(agentCommand)]);
+}
+function absolutePath(value) {
+  return path72.resolve(value);
+}
+function isoNow$1() {
   return (/* @__PURE__ */ new Date()).toISOString();
 }
-var LINUX_PROCESS_QUERY = `
-  const fs = require('node:fs/promises');
-  const [targetPid, observerPid] = process.argv.slice(1);
-  if (process.ppid !== Number(observerPid)) process.exit(1);
-  const timeNamespace = (pid) => fs.readlink('/proc/' + pid + '/ns/time').catch((error) => {
-    if (error.code === 'ENOENT') return 'unsupported';
+function closedAtOrLastUsedAt(record) {
+  return record.closedAt ?? record.lastUsedAt;
+}
+function isSessionStreamFile(fileName, safeId) {
+  const segmentPrefix = `${safeId}.stream.`;
+  return fileName === `${safeId}.stream.ndjson` || fileName === `${safeId}.stream.lock` || fileName.startsWith(segmentPrefix) && /^\d+\.ndjson$/.test(fileName.slice(segmentPrefix.length));
+}
+async function pruneSessions(options = {}) {
+  const cutoff = options.before ?? (options.olderThanMs != null ? new Date(Date.now() - options.olderThanMs) : undefined);
+  const sessionDir = options.sessionDir ?? sessionBaseDir();
+  const records = await loadPrunableRecords(sessionDir, cutoff, options.agentCommand);
+  if (options.dryRun)
+    return {
+      pruned: records,
+      bytesFreed: 0,
+      dryRun: true
+    };
+  let bytesFreed = 0;
+  const dirEntries = options.includeHistory ? await fs$1.readdir(sessionDir).catch(() => []) : [];
+  for (const record of records)
+    bytesFreed += await pruneSessionFiles(record, sessionDir, dirEntries, options.includeHistory === true);
+  return {
+    pruned: records,
+    bytesFreed,
+    dryRun: false
+  };
+}
+function isPruneCandidate(record, scope) {
+  return record.closed === true && (!scope || scope.has(record.agentCommand));
+}
+async function loadPrunableRecords(sessionDir, cutoff, agentCommand) {
+  const records = [];
+  const cutoffIso = cutoff?.toISOString();
+  const scope = agentCommand === undefined ? undefined : agentScope(agentCommand);
+  for await (const record of scanSessionRecords(sessionDir))
+    if (isPruneCandidate(record, scope) && isBeforeCutoff(record, cutoffIso))
+      records.push(record);
+  return records.toSorted((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
+}
+function isBeforeCutoff(record, cutoffIso) {
+  return !cutoffIso || closedAtOrLastUsedAt(record) < cutoffIso;
+}
+async function pruneSessionFiles(record, sessionDir, dirEntries, includeHistory) {
+  const safeId = safeSessionId(record.acpxRecordId);
+  let bytesFreed = await unlinkCountingBytes(path72.join(sessionDir, `${safeId}.json`));
+  if (includeHistory)
+    for (const name of dirEntries.filter((entry) => isSessionStreamFile(entry, safeId)))
+      bytesFreed += await unlinkCountingBytes(path72.join(sessionDir, name));
+  return bytesFreed;
+}
+async function unlinkCountingBytes(filePath) {
+  let bytes = 0;
+  try {
+    bytes = (await fs$1.stat(filePath)).size;
+  } catch {}
+  try {
+    await fs$1.unlink(filePath);
+    return bytes;
+  } catch (error) {
+    if (error.code === "ENOENT")
+      return 0;
     throw error;
-  });
-  const prefix = async (name, size) => {
-    const file = await fs.open(name, 'r');
+  }
+}
+var LINUX_PROCESS_QUERY = `
+  const fs = require('node:fs');
+  const { parentPort, workerData } = require('node:worker_threads');
+  const [targetPid, observerPid, requiredPids] = parentPort ? workerData :
+    [process.argv[1], process.argv[2], JSON.parse(process.argv[3] || '[]')];
+  if (!parentPort && process.ppid !== Number(observerPid)) process.exit(1);
+  const timeNamespace = (pid) => {
+    try { return fs.readlinkSync('/proc/' + pid + '/ns/time'); }
+    catch (error) {
+      if (error.code === 'ENOENT') return 'unsupported';
+      throw error;
+    }
+  };
+  const prefix = (name, size) => {
+    const file = fs.openSync(name, 'r');
     try {
       const buffer = Buffer.alloc(size);
-      const { bytesRead } = await file.read(buffer, 0, size, 0);
+      const bytesRead = fs.readSync(file, buffer, 0, size, 0);
       return buffer.subarray(0, bytesRead).toString('base64');
-    } finally { await file.close(); }
+    } finally { fs.closeSync(file); }
   };
-  const targets = async () => {
+  const targets = () => {
     if (targetPid !== 'all') {
-      return { targetStat: await fs.readFile('/proc/' + targetPid + '/stat', 'utf8').catch(() => null) };
+      try { return { targetStat: fs.readFileSync('/proc/' + targetPid + '/stat', 'utf8') }; }
+      catch { return { targetStat: null }; }
     }
-    const required = new Set(JSON.parse(process.argv[3] || '[]'));
-    const pids = new Set((await fs.readdir('/proc')).filter(pid => /^[1-9][0-9]*$/.test(pid)));
+    const required = new Set(requiredPids);
+    const pids = new Set(fs.readdirSync('/proc').filter(pid => /^[1-9][0-9]*$/.test(pid)));
     for (const pid of required) pids.add(String(pid));
     const processStats = [];
     let bytes = 0;
-    // Sequential reads keep proc I/O and retained memory bounded within this
-    // single killable helper; never launch one helper or pending read per PID.
     for (const pid of [...pids].sort((a, b) => Number(a) - Number(b))) {
       let stat;
-      try { stat = await fs.readFile('/proc/' + pid + '/stat', 'utf8'); }
+      try { stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8'); }
       catch (error) {
         if (error.code === 'ENOENT' || error.code === 'ESRCH') continue;
         if (!required.has(Number(pid)) && (error.code === 'EACCES' || error.code === 'EPERM')) continue;
@@ -29273,22 +34738,20 @@ var LINUX_PROCESS_QUERY = `
       if (bytes > ${PROCESS_HELPER_MAX_BUFFER_BYTES} - 8192) throw new Error('Process table exceeds its byte limit');
       processStats.push(stat);
     }
-    return { processStats, auxv: await prefix('/proc/self/auxv', 4096), elf: await prefix('/proc/self/exe', 6) };
+    return { processStats, auxv: prefix('/proc/self/auxv', 4096), elf: prefix('/proc/self/exe', 6) };
   };
-  Promise.all([
-    fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
-    fs.readlink('/proc/self/ns/pid'),
-    timeNamespace('self'),
-    fs.readlink('/proc/' + observerPid + '/ns/pid'),
-    timeNamespace(observerPid),
-    fs.readFile('/proc/self/stat', 'utf8'),
-    targets(),
-  ]).then(([bootId, pidNamespace, timeNamespace, observerPidNamespace,
-    observerTimeNamespace, selfStat, target]) => {
-    process.stdout.write(JSON.stringify({bootId: bootId.trim(), pidNamespace,
-      timeNamespace, observerPidNamespace, observerTimeNamespace,
-      helperPid: process.pid, selfStat, ...target}));
-  }).catch(() => { process.exitCode = 1; });
+  try {
+    const output = JSON.stringify({
+      bootId: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+      pidNamespace: fs.readlinkSync('/proc/self/ns/pid'),
+      timeNamespace: timeNamespace('self'),
+      observerPidNamespace: fs.readlinkSync('/proc/' + observerPid + '/ns/pid'),
+      observerTimeNamespace: timeNamespace(observerPid),
+      helperPid: process.pid, selfStat: fs.readFileSync('/proc/self/stat', 'utf8'), ...targets(),
+    });
+    if (parentPort) parentPort.postMessage(output);
+    else process.stdout.write(output);
+  } catch { process.exitCode = 1; }
 `;
 var POSIX_MONTHS = [
   "Jan",
@@ -29371,22 +34834,54 @@ function validProcessLinks(parentPid, groupPid) {
   return Number.isSafeInteger(parentPid) && parentPid >= 0 && Number.isSafeInteger(groupPid) && groupPid >= 0;
 }
 async function readLinuxQuery(pid, timeoutMs, requiredPids = []) {
-  const args = [
-    "--input-type=commonjs",
-    "-e",
-    LINUX_PROCESS_QUERY,
-    String(pid),
-    String(process.pid)
-  ];
-  if (pid === "all")
-    args.push(JSON.stringify(requiredPids));
-  const output = await runTimedExecFile(process.execPath, args, {
-    timeoutMs,
-    maxBufferBytes: pid === "all" ? PROCESS_HELPER_MAX_BUFFER_BYTES : 8192,
+  if (process.permission) {
+    const output = await runTimedExecFile(process.execPath, [
+      "--input-type=commonjs",
+      "-e",
+      LINUX_PROCESS_QUERY,
+      String(pid),
+      String(process.pid),
+      JSON.stringify(requiredPids)
+    ], {
+      timeoutMs,
+      maxBufferBytes: pid === "all" ? PROCESS_HELPER_MAX_BUFFER_BYTES : 8192,
+      env: {
+        ...process.env,
+        NODE_OPTIONS: ""
+      }
+    });
+    return JSON.parse(output);
+  }
+  const worker = new Worker(LINUX_PROCESS_QUERY, {
+    eval: true,
+    workerData: [
+      String(pid),
+      String(process.pid),
+      requiredPids
+    ],
+    execArgv: [],
     env: {
       ...process.env,
       NODE_OPTIONS: ""
     }
+  });
+  let timer;
+  const output = await new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(/* @__PURE__ */ new Error("Linux process query timed out")), Math.max(1, Math.round(timeoutMs)));
+    worker.once("message", (value) => {
+      const maxBytes = pid === "all" ? PROCESS_HELPER_MAX_BUFFER_BYTES : 8192;
+      if (typeof value !== "string" || Buffer.byteLength(value) > maxBytes) {
+        reject(/* @__PURE__ */ new Error("Linux process query exceeds its byte limit"));
+        return;
+      }
+      resolve(value);
+    });
+    worker.once("error", reject);
+    worker.once("exit", () => reject(/* @__PURE__ */ new Error("Linux process query exited without a result")));
+  }).finally(() => {
+    clearTimeout(timer);
+    worker.terminate();
+    worker.unref();
   });
   return JSON.parse(output);
 }
@@ -29454,9 +34949,9 @@ async function readLinuxProcessTable(timeoutMs, requiredPids, pid) {
 function readLinuxExitClock() {
   let descriptor;
   try {
-    descriptor = fs71.openSync("/proc/uptime", "r");
+    descriptor = fs73.openSync("/proc/uptime", "r");
     const buffer = Buffer.alloc(64);
-    const bytes = fs71.readSync(descriptor, buffer, 0, buffer.length, 0);
+    const bytes = fs73.readSync(descriptor, buffer, 0, buffer.length, 0);
     const match = /^(\d+)\.(\d{2})\s/u.exec(buffer.toString("ascii", 0, bytes));
     return match ? {
       centiseconds: BigInt(match[1]) * 100n + BigInt(match[2]),
@@ -29467,13 +34962,13 @@ function readLinuxExitClock() {
   } finally {
     if (descriptor !== undefined)
       try {
-        fs71.closeSync(descriptor);
+        fs73.closeSync(descriptor);
       } catch {}
   }
 }
 function readOwnTimeNamespace() {
   try {
-    return fs71.readlinkSync("/proc/self/ns/time");
+    return fs73.readlinkSync("/proc/self/ns/time");
   } catch (error) {
     if (error.code === "ENOENT")
       return "unsupported";
@@ -29485,9 +34980,9 @@ function isPositivePid(pid) {
 }
 function windowsPowerShellPath() {
   const systemRoot = process.env.SystemRoot;
-  if (!systemRoot || !path70.win32.isAbsolute(systemRoot))
+  if (!systemRoot || !path72.win32.isAbsolute(systemRoot))
     throw new Error("Windows system directory is unavailable");
-  return path70.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return path72.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 }
 function windowsProcessQuery(pid) {
   return [
@@ -29569,3919 +35064,60 @@ function processBirthIdentity(value) {
     value
   };
 }
-function promptCapabilityRequirement(block) {
-  switch (block.type) {
-    case "image":
-      return {
-        blockType: "image",
-        capability: "image"
-      };
-    case "audio":
-      return {
-        blockType: "audio",
-        capability: "audio"
-      };
-    case "resource":
-      return {
-        blockType: "resource",
-        capability: "embeddedContext"
-      };
-    default:
-      return;
-  }
+function configOptionsAreAuthoritative(state) {
+  return state.model_control === "config_option";
 }
-function getUnsupportedPromptContentMessage(prompt, agentCapabilities) {
-  for (const [index, block] of prompt.entries()) {
-    const requirement = promptCapabilityRequirement(block);
-    if (!requirement)
-      continue;
-    if (agentCapabilities?.promptCapabilities?.[requirement.capability] === true)
-      continue;
-    return `prompt[${index}] ${requirement.blockType} content requires agentCapabilities.promptCapabilities.${requirement.capability}`;
-  }
-}
-function textPrompt(text) {
-  return [{
-    type: "text",
-    text
-  }];
-}
-function hasStaleWindowsParent(identity, parent) {
-  return identity.birth.kind === "windows-creation" && (parent?.birth.kind !== "windows-creation" || parent.birth.value > identity.birth.value);
-}
-function includeProcessDescendants(table, owned) {
-  let expanded;
-  do {
-    expanded = false;
-    for (const identity of table.values()) {
-      if (hasStaleWindowsParent(identity, table.get(identity.parentPid)))
-        continue;
-      if (owned.has(identity.parentPid) && !owned.has(identity.pid)) {
-        owned.add(identity.pid);
-        expanded = true;
-      }
-    }
-  } while (expanded);
-}
-var ProcessDescendants = class {
-  child;
-  identities = /* @__PURE__ */ new Map;
-  rootBirth;
-  pending;
-  retired = false;
-  failedRootObservation = false;
-  unresolvedOwnership = false;
-  ownProcessGroup;
-  captureGroupAfterExit;
-  groupExitedAt;
-  onRootExit = () => {
-    this.groupExitedAt = process.platform === "linux" ? readLinuxExitClock() ?? null : Date.now();
-  };
-  constructor(child, options = {}) {
-    this.child = child;
-    this.ownProcessGroup = process.platform !== "win32" && Boolean(options.ownProcessGroup);
-    this.captureGroupAfterExit = this.ownProcessGroup && isChildProcessRunning(child);
-    if (this.ownProcessGroup)
-      child.once("exit", this.onRootExit);
-  }
-  capture(timeoutMs = PROCESS_HELPER_TIMEOUT_MS) {
-    if (this.retired)
-      return Promise.resolve(true);
-    this.pending ??= this.readSnapshot(timeoutMs).finally(() => {
-      this.pending = undefined;
-    });
-    return this.pending;
-  }
-  async readSnapshot(timeoutMs) {
-    const deadline = performance.now() + timeoutMs;
-    const rootWasRunning = isChildProcessRunning(this.child);
-    const captureRootGroup = rootWasRunning || this.captureGroupAfterExit;
-    if (!rootWasRunning)
-      this.captureGroupAfterExit = false;
-    try {
-      const table = await readProcessTable(timeoutMs, undefined, this.requiredSnapshotPids(rootWasRunning));
-      if (!this.retired) {
-        table.delete(1);
-        table.delete(process.pid);
-        this.refresh(table, captureRootGroup);
-        if (this.captureGroupAfterExit && !isChildProcessRunning(this.child))
-          return await this.readSnapshot(Math.max(1, deadline - performance.now()));
-      }
-      return true;
-    } catch {
-      this.recordSnapshotFailure(captureRootGroup);
-      return false;
-    }
-  }
-  recordSnapshotFailure(captureRootGroup) {
-    if (isChildProcessRunning(this.child)) {
-      this.failedRootObservation = true;
-      return;
-    }
-    if (captureRootGroup)
-      this.unresolvedOwnership = true;
-    this.captureGroupAfterExit = false;
-  }
-  requiredSnapshotPids(rootWasRunning) {
-    return [...this.identities.keys(), ...rootWasRunning && this.child.pid ? [this.child.pid] : []];
-  }
-  refresh(table, rootWasRunning) {
-    this.verifyScope(table);
-    const owned = /* @__PURE__ */ new Set;
-    for (const [pid, identity] of this.identities) {
-      const observed = table.get(pid);
-      if (observed && compareProcessBirthIdentity(identity.birth, observed.birth) === "matching")
-        owned.add(pid);
-    }
-    this.includeRoot(table, owned);
-    if (owned.has(this.child.pid ?? 0)) {
-      this.failedRootObservation = false;
-      this.unresolvedOwnership = false;
-    }
-    if (this.ownProcessGroup)
-      this.includeProcessGroup(table, owned, rootWasRunning);
-    includeProcessDescendants(table, owned);
-    owned.delete(this.child.pid ?? 0);
-    this.identities = new Map([...table].filter(([pid]) => owned.has(pid)));
-  }
-  verifyScope(table) {
-    const expected = this.rootBirth ?? this.identities.values().next().value?.birth;
-    const observation = table.values().next().value?.birth;
-    if (expected && observation && compareProcessBirthIdentity(expected, observation) === "unknown")
-      throw new Error("Descendant process scope changed");
-  }
-  includeRoot(table, owned) {
-    const root = this.child.pid;
-    const rootIdentity = root && table.get(root);
-    if (rootIdentity && isChildProcessRunning(this.child)) {
-      this.rootBirth ??= rootIdentity.birth;
-      if (compareProcessBirthIdentity(this.rootBirth, rootIdentity.birth) === "matching")
-        owned.add(rootIdentity.pid);
-    }
-  }
-  includeProcessGroup(table, owned, rootWasRunning) {
-    const root = this.child.pid;
-    if (!root || !(rootWasRunning || [...owned].some((pid) => table.get(pid)?.groupPid === root)))
-      return;
-    this.unresolvedOwnership = !this.admitGroupMembers(table, owned, root);
-    if (!this.unresolvedOwnership)
-      this.failedRootObservation = false;
-  }
-  admitGroupMembers(table, owned, groupPid) {
-    let verified = true;
-    for (const identity of table.values()) {
-      if (identity.groupPid !== groupPid)
-        continue;
-      const beforeExit = this.startedBeforeRootExit(identity);
-      if (beforeExit === undefined)
-        verified = false;
-      else if (beforeExit)
-        owned.add(identity.pid);
-    }
-    return verified;
-  }
-  startedBeforeRootExit(identity) {
-    const cutoff = this.groupExitedAt;
-    if (cutoff === undefined)
-      return true;
-    if (cutoff === null)
-      return;
-    if (identity.birth.kind !== "linux-proc")
-      return typeof cutoff === "number" ? Date.parse(identity.birth.value) <= cutoff : undefined;
-    if (typeof cutoff === "number" || identity.birth.timeNamespace !== cutoff.timeNamespace || !identity.clockTicksPerSecond)
-      return;
-    return BigInt(identity.birth.startTicks) * 100n < (cutoff.centiseconds + 1n) * identity.clockTicksPerSecond;
-  }
-  async signal(signal, timeoutMs) {
-    if (!await this.capture(timeoutMs) || this.retired)
-      return;
-    for (const pid of this.identities.keys())
-      try {
-        process.kill(pid, signal);
-      } catch {}
-  }
-  hasTrackedProcesses() {
-    return this.identities.size > 0;
-  }
-  hasUnresolvedOwnership() {
-    return this.unresolvedOwnership || !this.ownProcessGroup && this.failedRootObservation && !isChildProcessRunning(this.child);
-  }
-  async waitForExit(timeoutMs) {
-    const deadline = performance.now() + timeoutMs;
-    do {
-      if (!await this.capture(Math.max(1, deadline - performance.now())))
-        return false;
-      if (this.identities.size === 0)
-        return true;
-      await setTimeout$1(Math.min(100, Math.max(0, deadline - performance.now())));
-    } while (performance.now() < deadline);
-    return false;
-  }
-  retire() {
-    this.retired = true;
-    this.child.off("exit", this.onRootExit);
-    this.identities.clear();
-  }
-};
-var PROCESS_SIGTERM_GRACE_MS = process.platform === "win32" ? 4000 : 12000;
-var DEFAULT_LIMITS = Object.freeze({
-  observerBytes: 67108864,
-  totalBytes: 268435456,
-  observers: 64
-});
-
-// node_modules/acpx/dist/queue-owner-runtime-gIOqwtV0.js
-import fs72, { readFileSync, realpathSync as realpathSync2 } from "node:fs";
-import { fileURLToPath as fileURLToPath4, pathToFileURL } from "node:url";
-import path71 from "node:path";
-import { spawn as spawn2 } from "node:child_process";
-import { createHash as createHash2, randomUUID as randomUUID10 } from "node:crypto";
-import { Readable, Writable } from "node:stream";
-
-// node_modules/acpx/node_modules/@agentclientprotocol/sdk/dist/schema/index.js
-var AGENT_METHODS = {
-  initialize: "initialize",
-  authenticate: "authenticate",
-  providers_list: "providers/list",
-  providers_set: "providers/set",
-  providers_disable: "providers/disable",
-  session_new: "session/new",
-  session_load: "session/load",
-  session_set_mode: "session/set_mode",
-  session_set_config_option: "session/set_config_option",
-  session_prompt: "session/prompt",
-  session_cancel: "session/cancel",
-  mcp_message: "mcp/message",
-  session_list: "session/list",
-  session_delete: "session/delete",
-  session_fork: "session/fork",
-  session_resume: "session/resume",
-  session_close: "session/close",
-  logout: "logout"
-};
-var CLIENT_METHODS = {
-  session_request_permission: "session/request_permission",
-  session_update: "session/update",
-  fs_write_text_file: "fs/write_text_file",
-  fs_read_text_file: "fs/read_text_file",
-  terminal_create: "terminal/create",
-  terminal_output: "terminal/output",
-  terminal_release: "terminal/release",
-  terminal_wait_for_exit: "terminal/wait_for_exit",
-  terminal_kill: "terminal/kill",
-  mcp_message: "mcp/message",
-  elicitation_create: "elicitation/create",
-  elicitation_complete: "elicitation/complete"
-};
-var PROTOCOL_METHODS = {
-  cancel_request: "$/cancel_request"
-};
-var PROTOCOL_VERSION = 1;
-// node_modules/acpx/node_modules/@agentclientprotocol/sdk/dist/schema-deserialize.js
-var skippedItem = Symbol("skippedItem");
-function defaultOnError(schema, fallback) {
-  return schema.catch(fallback);
-}
-function requiredDefaultOnError(schema, fallback) {
-  const schemaWithCatch = schema.catch(fallback);
-  return unknown().transform((value, context) => {
-    if (value !== undefined)
-      return schemaWithCatch.parse(value);
-    context.addIssue({
-      code: "custom",
-      message: "Required value is missing"
-    });
-    return NEVER;
-  });
-}
-function stringTag(value, key) {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+function legacyModelState(state) {
+  if (!Array.isArray(state.available_models))
     return;
-  }
-  const tag = value[key];
-  return typeof tag === "string" ? tag : undefined;
-}
-function excludeKnownTags(schema, key, knownTags) {
-  return schema.superRefine((value, context) => {
-    const tag = stringTag(value, key);
-    if (tag !== undefined && knownTags.includes(tag)) {
-      context.addIssue({
-        code: "custom",
-        path: [key],
-        message: `${key} ${JSON.stringify(tag)} is reserved by a known variant, ` + `but the value does not match that variant's schema`
-      });
-    }
-  });
-}
-function preserveCustomPayload(schema, key, knownTags) {
-  return unknown().transform((value, context) => {
-    const result = schema.safeParse(value);
-    if (!result.success) {
-      for (const issue of result.error.issues) {
-        context.addIssue({ ...issue, input: value });
-      }
-      return NEVER;
-    }
-    const output = result.data;
-    const tag = stringTag(value, key);
-    if (tag !== undefined && !knownTags.includes(tag)) {
-      const raw = value;
-      for (const [property, rawValue] of Object.entries(raw)) {
-        if (property === "__proto__")
-          continue;
-        if (!Object.hasOwn(output, property))
-          output[property] = rawValue;
-      }
-    }
-    return output;
-  });
-}
-function defaultOnErrorOptionalStringTag(schema, key) {
-  return preprocess((value) => {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) {
-      return value;
-    }
-    const record = value;
-    const tag = record[key];
-    if (tag === undefined || tag === null || typeof tag === "string") {
-      return value;
-    }
-    const normalized = { ...record };
-    delete normalized[key];
-    return normalized;
-  }, schema);
-}
-function vecSkipError(itemSchema) {
-  return array(itemSchema.catch(skippedItem)).transform((items) => items.filter((item) => item !== skippedItem));
-}
-
-// node_modules/acpx/node_modules/@agentclientprotocol/sdk/dist/schema/zod.gen.js
-var zRequestId = union([number2(), string2()]).nullable();
-var zSessionId = string2();
-var zWriteTextFileRequest = object({
-  sessionId: zSessionId,
-  path: string2(),
-  content: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zReadTextFileRequest = object({
-  sessionId: zSessionId,
-  path: string2(),
-  line: int().gte(0).max(4294967295, {
-    error: "Invalid value: Expected uint32 to be <= 4294967295"
-  }).nullish(),
-  limit: int().gte(0).max(4294967295, {
-    error: "Invalid value: Expected uint32 to be <= 4294967295"
-  }).nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zToolCallId = string2();
-var zToolKind = union([
-  literal("read"),
-  literal("edit"),
-  literal("delete"),
-  literal("move"),
-  literal("search"),
-  literal("execute"),
-  literal("think"),
-  literal("fetch"),
-  literal("switch_mode"),
-  literal("other")
-]);
-var zToolCallStatus = union([
-  literal("pending"),
-  literal("in_progress"),
-  literal("completed"),
-  literal("failed")
-]);
-var zRole = union([literal("assistant"), literal("user")]);
-var zAnnotations = object({
-  audience: defaultOnError(vecSkipError(zRole).nullish(), () => {
-    return;
-  }),
-  lastModified: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  priority: defaultOnError(number2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zTextContent = object({
-  annotations: defaultOnError(zAnnotations.nullish(), () => {
-    return;
-  }),
-  text: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zImageContent = object({
-  annotations: defaultOnError(zAnnotations.nullish(), () => {
-    return;
-  }),
-  data: string2(),
-  mimeType: string2(),
-  uri: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAudioContent = object({
-  annotations: defaultOnError(zAnnotations.nullish(), () => {
-    return;
-  }),
-  data: string2(),
-  mimeType: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zResourceLink = object({
-  annotations: defaultOnError(zAnnotations.nullish(), () => {
-    return;
-  }),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  mimeType: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  name: string2(),
-  size: defaultOnError(number2().nullish(), () => {
-    return;
-  }),
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  uri: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zTextResourceContents = object({
-  mimeType: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  text: string2(),
-  uri: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zBlobResourceContents = object({
-  blob: string2(),
-  mimeType: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  uri: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zEmbeddedResourceResource = union([
-  zTextResourceContents,
-  zBlobResourceContents
-]);
-var zEmbeddedResource = object({
-  annotations: defaultOnError(zAnnotations.nullish(), () => {
-    return;
-  }),
-  resource: zEmbeddedResourceResource,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zContentBlock = union([
-  zTextContent.and(object({
-    type: literal("text")
-  })),
-  zImageContent.and(object({
-    type: literal("image")
-  })),
-  zAudioContent.and(object({
-    type: literal("audio")
-  })),
-  zResourceLink.and(object({
-    type: literal("resource_link")
-  })),
-  zEmbeddedResource.and(object({
-    type: literal("resource")
-  }))
-]);
-var zContent = object({
-  content: zContentBlock,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zDiff = object({
-  path: string2(),
-  oldText: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  newText: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zTerminalId = string2();
-var zTerminal = object({
-  terminalId: zTerminalId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zToolCallContent = union([
-  zContent.and(object({
-    type: literal("content")
-  })),
-  zDiff.and(object({
-    type: literal("diff")
-  })),
-  zTerminal.and(object({
-    type: literal("terminal")
-  }))
-]);
-var zToolCallLocation = object({
-  path: string2(),
-  line: defaultOnError(int().gte(0).max(4294967295, {
-    error: "Invalid value: Expected uint32 to be <= 4294967295"
-  }).nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zToolCallUpdate = object({
-  toolCallId: zToolCallId,
-  kind: defaultOnError(zToolKind.nullish(), () => {
-    return;
-  }),
-  status: defaultOnError(zToolCallStatus.nullish(), () => {
-    return;
-  }),
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  name: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  content: defaultOnError(vecSkipError(zToolCallContent).nullish(), () => {
-    return;
-  }),
-  locations: defaultOnError(vecSkipError(zToolCallLocation).nullish(), () => {
-    return;
-  }),
-  rawInput: defaultOnError(unknown().optional(), () => {
-    return;
-  }),
-  rawOutput: defaultOnError(unknown().optional(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zPermissionOptionId = string2();
-var zPermissionOptionKind = union([
-  literal("allow_once"),
-  literal("allow_always"),
-  literal("reject_once"),
-  literal("reject_always")
-]);
-var zPermissionOption = object({
-  optionId: zPermissionOptionId,
-  name: string2(),
-  kind: zPermissionOptionKind,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zRequestPermissionRequest = object({
-  sessionId: zSessionId,
-  toolCall: zToolCallUpdate,
-  options: array(zPermissionOption),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zEnvVariable = object({
-  name: string2(),
-  value: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zCreateTerminalRequest = object({
-  sessionId: zSessionId,
-  command: string2(),
-  args: array(string2()).optional(),
-  env: array(zEnvVariable).optional(),
-  cwd: string2().nullish(),
-  outputByteLimit: number2().nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zTerminalOutputRequest = object({
-  sessionId: zSessionId,
-  terminalId: zTerminalId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zReleaseTerminalRequest = object({
-  sessionId: zSessionId,
-  terminalId: zTerminalId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zWaitForTerminalExitRequest = object({
-  sessionId: zSessionId,
-  terminalId: zTerminalId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zKillTerminalRequest = object({
-  sessionId: zSessionId,
-  terminalId: zTerminalId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zElicitationSessionScope = object({
-  sessionId: zSessionId,
-  toolCallId: defaultOnError(zToolCallId.nullish(), () => {
-    return;
-  })
-});
-var zElicitationRequestScope = object({
-  requestId: zRequestId
-});
-var zElicitationSchemaType = literal("object");
-var zStringFormat = union([
-  literal("email"),
-  literal("uri"),
-  literal("date"),
-  literal("date-time")
-]);
-var zEnumOption = object({
-  const: string2(),
-  title: string2(),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zStringPropertySchema = object({
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  minLength: int().gte(0).max(4294967295, {
-    error: "Invalid value: Expected uint32 to be <= 4294967295"
-  }).nullish(),
-  maxLength: int().gte(0).max(4294967295, {
-    error: "Invalid value: Expected uint32 to be <= 4294967295"
-  }).nullish(),
-  pattern: string2().nullish(),
-  format: zStringFormat.nullish(),
-  default: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  enum: array(string2()).nullish(),
-  oneOf: array(zEnumOption).nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zNumberPropertySchema = object({
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  minimum: number2().nullish(),
-  maximum: number2().nullish(),
-  default: defaultOnError(number2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zIntegerPropertySchema = object({
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  minimum: number2().nullish(),
-  maximum: number2().nullish(),
-  default: defaultOnError(number2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zBooleanPropertySchema = object({
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  default: defaultOnError(boolean2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zStringMultiSelectItems = object({
-  enum: array(string2()),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zTitledMultiSelectItems = object({
-  anyOf: array(zEnumOption),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zMultiSelectItems = preserveCustomPayload(union([
-  zStringMultiSelectItems.and(object({
-    type: literal("string")
-  })),
-  excludeKnownTags(object({
-    type: string2()
-  }), "type", ["string"]),
-  zTitledMultiSelectItems
-]), "type", ["string"]);
-var zMultiSelectPropertySchema = object({
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  minItems: number2().nullish(),
-  maxItems: number2().nullish(),
-  items: zMultiSelectItems,
-  default: defaultOnError(vecSkipError(string2()).nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zElicitationPropertySchema = preserveCustomPayload(union([
-  zStringPropertySchema.and(object({
-    type: literal("string")
-  })),
-  zNumberPropertySchema.and(object({
-    type: literal("number")
-  })),
-  zIntegerPropertySchema.and(object({
-    type: literal("integer")
-  })),
-  zBooleanPropertySchema.and(object({
-    type: literal("boolean")
-  })),
-  zMultiSelectPropertySchema.and(object({
-    type: literal("array")
-  })),
-  excludeKnownTags(object({
-    type: string2()
-  }), "type", ["array", "boolean", "integer", "number", "string"])
-]), "type", ["array", "boolean", "integer", "number", "string"]);
-var zElicitationSchema = object({
-  type: defaultOnError(zElicitationSchemaType.optional().default("object"), () => "object"),
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  properties: record2(string2(), zElicitationPropertySchema).optional().default({}),
-  required: array(string2()).nullish(),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zElicitationFormMode = intersection(union([zElicitationSessionScope, zElicitationRequestScope]), object({
-  requestedSchema: zElicitationSchema
-}));
-var zElicitationId = string2();
-var zElicitationUrlMode = intersection(union([zElicitationSessionScope, zElicitationRequestScope]), object({
-  elicitationId: zElicitationId,
-  url: url()
-}));
-var zCreateElicitationRequest = preserveCustomPayload(intersection(union([
-  zElicitationFormMode.and(object({
-    mode: literal("form")
-  })),
-  zElicitationUrlMode.and(object({
-    mode: literal("url")
-  })),
-  excludeKnownTags(intersection(union([zElicitationSessionScope, zElicitationRequestScope]), object({
-    mode: string2()
-  })), "mode", ["form", "url"])
-]), object({
-  message: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-})), "mode", ["form", "url"]);
-var zMcpServerAcpId = string2();
-var zMcpRequestId = string2();
-var zMessageMcpRequest = object({
-  serverId: zMcpServerAcpId,
-  requestId: zMcpRequestId,
-  method: string2(),
-  params: record2(string2(), unknown()).nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zExtRequest = unknown();
-var zAgentRequest = object({
-  id: zRequestId,
-  method: string2(),
-  params: union([
-    zWriteTextFileRequest,
-    zReadTextFileRequest,
-    zRequestPermissionRequest,
-    zCreateTerminalRequest,
-    zTerminalOutputRequest,
-    zReleaseTerminalRequest,
-    zWaitForTerminalExitRequest,
-    zKillTerminalRequest,
-    zCreateElicitationRequest,
-    zMessageMcpRequest,
-    zExtRequest
-  ]).nullish()
-});
-var zProtocolVersion = int().gte(0).lte(65535);
-var zPromptCapabilities = object({
-  image: defaultOnError(boolean2().optional().default(false), () => false),
-  audio: defaultOnError(boolean2().optional().default(false), () => false),
-  embeddedContext: defaultOnError(boolean2().optional().default(false), () => false),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zMcpCapabilities = object({
-  http: defaultOnError(boolean2().optional().default(false), () => false),
-  sse: defaultOnError(boolean2().optional().default(false), () => false),
-  acp: defaultOnError(boolean2().optional().default(false), () => false),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionListCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionDeleteCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionAdditionalDirectoriesCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionSystemPromptOverrideCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionSystemPromptModeCapabilities = object({
-  override: defaultOnError(zSessionSystemPromptOverrideCapabilities.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionSystemPromptCapabilities = object({
-  mode: defaultOnError(zSessionSystemPromptModeCapabilities.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionForkCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionResumeCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionCloseCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionCapabilities = object({
-  list: defaultOnError(zSessionListCapabilities.nullish(), () => {
-    return;
-  }),
-  delete: defaultOnError(zSessionDeleteCapabilities.nullish(), () => {
-    return;
-  }),
-  additionalDirectories: defaultOnError(zSessionAdditionalDirectoriesCapabilities.nullish(), () => {
-    return;
-  }),
-  systemPrompt: defaultOnError(zSessionSystemPromptCapabilities.nullish(), () => {
-    return;
-  }),
-  fork: defaultOnError(zSessionForkCapabilities.nullish(), () => {
-    return;
-  }),
-  resume: defaultOnError(zSessionResumeCapabilities.nullish(), () => {
-    return;
-  }),
-  close: defaultOnError(zSessionCloseCapabilities.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zLogoutCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAgentAuthCapabilities = object({
-  logout: defaultOnError(zLogoutCapabilities.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zProvidersCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAgentCapabilities = object({
-  loadSession: defaultOnError(boolean2().optional().default(false), () => false),
-  promptCapabilities: defaultOnError(zPromptCapabilities.optional().default({
-    image: false,
-    audio: false,
-    embeddedContext: false
-  }), () => ({
-    image: false,
-    audio: false,
-    embeddedContext: false
-  })),
-  mcpCapabilities: defaultOnError(zMcpCapabilities.optional().default({
-    http: false,
-    sse: false,
-    acp: false
-  }), () => ({
-    http: false,
-    sse: false,
-    acp: false
-  })),
-  sessionCapabilities: defaultOnError(zSessionCapabilities.optional().default({}), () => ({})),
-  auth: defaultOnError(zAgentAuthCapabilities.optional().default({}), () => ({})),
-  providers: defaultOnError(zProvidersCapabilities.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAuthMethodId = string2();
-var zAuthMethodTerminal = object({
-  id: zAuthMethodId,
-  name: string2(),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  args: array(string2()).optional(),
-  env: record2(string2(), string2()).optional(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAuthMethodAgent = object({
-  id: zAuthMethodId,
-  name: string2(),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAuthMethod = union([
-  zAuthMethodTerminal.and(object({
-    type: literal("terminal")
-  })),
-  zAuthMethodAgent
-]);
-var zImplementation = object({
-  name: string2(),
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  version: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zInitializeResponse = object({
-  protocolVersion: zProtocolVersion,
-  agentCapabilities: defaultOnError(zAgentCapabilities.optional().default({
-    loadSession: false,
-    promptCapabilities: {
-      image: false,
-      audio: false,
-      embeddedContext: false
-    },
-    mcpCapabilities: {
-      http: false,
-      sse: false,
-      acp: false
-    },
-    sessionCapabilities: {},
-    auth: {}
-  }), () => ({
-    loadSession: false,
-    promptCapabilities: {
-      image: false,
-      audio: false,
-      embeddedContext: false
-    },
-    mcpCapabilities: {
-      http: false,
-      sse: false,
-      acp: false
-    },
-    sessionCapabilities: {},
-    auth: {}
-  })),
-  authMethods: defaultOnError(vecSkipError(zAuthMethod).optional().default([]), () => []),
-  agentInfo: defaultOnError(zImplementation.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAuthenticateResponse = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zProviderId = string2();
-var zLlmProtocol = union([
-  literal("anthropic"),
-  literal("openai"),
-  literal("azure"),
-  literal("vertex"),
-  literal("bedrock"),
-  string2()
-]);
-var zProviderCurrentConfig = object({
-  apiType: zLlmProtocol,
-  baseUrl: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zProviderInfo = object({
-  providerId: zProviderId,
-  supported: requiredDefaultOnError(vecSkipError(zLlmProtocol), () => []),
-  required: boolean2(),
-  current: zProviderCurrentConfig.nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zListProvidersResponse = object({
-  providers: array(zProviderInfo),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSetProviderResponse = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zDisableProviderResponse = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zLogoutResponse = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionModeId = string2();
-var zSessionMode = object({
-  id: zSessionModeId,
-  name: string2(),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionModeState = object({
-  currentModeId: zSessionModeId,
-  availableModes: requiredDefaultOnError(vecSkipError(zSessionMode), () => []),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionConfigId = string2();
-var zSessionConfigOptionCategory = union([
-  literal("mode"),
-  literal("model"),
-  literal("model_config"),
-  literal("thought_level"),
-  string2()
-]);
-var zSessionConfigValueId = string2();
-var zSessionConfigSelectOption = object({
-  value: zSessionConfigValueId,
-  name: string2(),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionConfigGroupId = string2();
-var zSessionConfigSelectGroup = object({
-  group: zSessionConfigGroupId,
-  name: string2(),
-  options: requiredDefaultOnError(vecSkipError(zSessionConfigSelectOption), () => []),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionConfigSelectOptions = union([
-  array(zSessionConfigSelectOption),
-  array(zSessionConfigSelectGroup)
-]);
-var zSessionConfigSelect = object({
-  currentValue: zSessionConfigValueId,
-  options: zSessionConfigSelectOptions
-});
-var zSessionConfigBoolean = object({
-  currentValue: boolean2()
-});
-var zSessionConfigOption = intersection(union([
-  zSessionConfigSelect.and(object({
-    type: literal("select")
-  })),
-  zSessionConfigBoolean.and(object({
-    type: literal("boolean")
-  }))
-]), object({
-  id: zSessionConfigId,
-  name: string2(),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  category: defaultOnError(zSessionConfigOptionCategory.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-}));
-var zNewSessionResponse = object({
-  sessionId: zSessionId,
-  modes: defaultOnError(zSessionModeState.nullish(), () => {
-    return;
-  }),
-  configOptions: defaultOnError(vecSkipError(zSessionConfigOption).nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zLoadSessionResponse = object({
-  modes: defaultOnError(zSessionModeState.nullish(), () => {
-    return;
-  }),
-  configOptions: defaultOnError(vecSkipError(zSessionConfigOption).nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionInfo = object({
-  sessionId: zSessionId,
-  cwd: string2(),
-  additionalDirectories: defaultOnError(vecSkipError(string2()).optional(), () => []),
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  updatedAt: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zListSessionsResponse = object({
-  sessions: requiredDefaultOnError(vecSkipError(zSessionInfo), () => []),
-  nextCursor: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zDeleteSessionResponse = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zForkSessionResponse = object({
-  sessionId: zSessionId,
-  modes: defaultOnError(zSessionModeState.nullish(), () => {
-    return;
-  }),
-  configOptions: defaultOnError(vecSkipError(zSessionConfigOption).nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zResumeSessionResponse = object({
-  modes: defaultOnError(zSessionModeState.nullish(), () => {
-    return;
-  }),
-  configOptions: defaultOnError(vecSkipError(zSessionConfigOption).nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zCloseSessionResponse = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSetSessionModeResponse = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSetSessionConfigOptionResponse = object({
-  configOptions: requiredDefaultOnError(vecSkipError(zSessionConfigOption), () => []),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zStopReason = union([
-  literal("end_turn"),
-  literal("max_tokens"),
-  literal("max_turn_requests"),
-  literal("refusal"),
-  literal("cancelled")
-]);
-var zUsage = object({
-  totalTokens: number2(),
-  inputTokens: number2(),
-  outputTokens: number2(),
-  thoughtTokens: defaultOnError(number2().nullish(), () => {
-    return;
-  }),
-  cachedReadTokens: defaultOnError(number2().nullish(), () => {
-    return;
-  }),
-  cachedWriteTokens: defaultOnError(number2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zPromptResponse = object({
-  stopReason: zStopReason,
-  usage: defaultOnError(zUsage.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zExtResponse = unknown();
-var zErrorCode = union([
-  literal(-32700),
-  literal(-32600),
-  literal(-32601),
-  literal(-32602),
-  literal(-32603),
-  literal(-32800),
-  literal(-32000),
-  literal(-32002),
-  int().min(-2147483648, {
-    error: "Invalid value: Expected int32 to be >= -2147483648"
-  }).max(2147483647, {
-    error: "Invalid value: Expected int32 to be <= 2147483647"
-  })
-]);
-var zError = object({
-  code: zErrorCode,
-  message: string2(),
-  data: defaultOnError(unknown().optional(), () => {
-    return;
-  })
-});
-var zAgentResponse = union([
-  object({
-    id: zRequestId,
-    result: union([
-      zInitializeResponse,
-      zAuthenticateResponse,
-      zListProvidersResponse,
-      zSetProviderResponse,
-      zDisableProviderResponse,
-      zLogoutResponse,
-      zNewSessionResponse,
-      zLoadSessionResponse,
-      zListSessionsResponse,
-      zDeleteSessionResponse,
-      zForkSessionResponse,
-      zResumeSessionResponse,
-      zCloseSessionResponse,
-      zSetSessionModeResponse,
-      zSetSessionConfigOptionResponse,
-      zPromptResponse,
-      zExtResponse
-    ])
-  }),
-  object({
-    id: zRequestId,
-    error: zError
-  })
-]);
-var zMessageId = string2();
-var zContentChunk = object({
-  content: zContentBlock,
-  messageId: defaultOnError(zMessageId.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zToolCall = object({
-  toolCallId: zToolCallId,
-  title: string2(),
-  name: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  kind: defaultOnError(zToolKind.optional(), () => {
-    return;
-  }),
-  status: defaultOnError(zToolCallStatus.optional(), () => {
-    return;
-  }),
-  content: defaultOnError(vecSkipError(zToolCallContent).optional(), () => []),
-  locations: defaultOnError(vecSkipError(zToolCallLocation).optional(), () => []),
-  rawInput: defaultOnError(unknown().optional(), () => {
-    return;
-  }),
-  rawOutput: defaultOnError(unknown().optional(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zPlanEntryPriority = union([
-  literal("high"),
-  literal("medium"),
-  literal("low")
-]);
-var zPlanEntryStatus = union([
-  literal("pending"),
-  literal("in_progress"),
-  literal("completed")
-]);
-var zPlanEntry = object({
-  content: string2(),
-  priority: zPlanEntryPriority,
-  status: zPlanEntryStatus,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zPlan = object({
-  entries: requiredDefaultOnError(vecSkipError(zPlanEntry), () => []),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zPlanId = string2();
-var zPlanItems = object({
-  planId: zPlanId,
-  entries: requiredDefaultOnError(vecSkipError(zPlanEntry), () => []),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zPlanFile = object({
-  planId: zPlanId,
-  uri: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zPlanMarkdown = object({
-  planId: zPlanId,
-  content: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zPlanUpdateContent = union([
-  zPlanItems.and(object({
-    type: literal("items")
-  })),
-  zPlanFile.and(object({
-    type: literal("file")
-  })),
-  zPlanMarkdown.and(object({
-    type: literal("markdown")
-  }))
-]);
-var zPlanUpdate = object({
-  plan: zPlanUpdateContent,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zPlanRemoved = object({
-  planId: zPlanId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zUnstructuredCommandInput = object({
-  hint: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAvailableCommandInput = zUnstructuredCommandInput;
-var zAvailableCommand = object({
-  name: string2(),
-  description: string2(),
-  input: defaultOnError(zAvailableCommandInput.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAvailableCommandsUpdate = object({
-  availableCommands: requiredDefaultOnError(vecSkipError(zAvailableCommand), () => []),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zCurrentModeUpdate = object({
-  currentModeId: zSessionModeId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zConfigOptionUpdate = object({
-  configOptions: requiredDefaultOnError(vecSkipError(zSessionConfigOption), () => []),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionInfoUpdate = object({
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  updatedAt: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zCost = object({
-  amount: number2(),
-  currency: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zUsageUpdate = object({
-  used: number2(),
-  size: number2(),
-  cost: defaultOnError(zCost.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zNoticeSeverity = union([
-  literal("info"),
-  literal("warning"),
-  literal("error"),
-  string2()
-]);
-var zNotice = object({
-  severity: zNoticeSeverity,
-  title: string2().min(1),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zCompactionId = string2();
-var zCompactionStatus = union([
-  literal("in_progress"),
-  literal("completed"),
-  literal("failed"),
-  literal("cancelled"),
-  string2()
-]);
-var zCompactionUpdate = object({
-  compactionId: zCompactionId,
-  status: zCompactionStatus,
-  summary: defaultOnError(vecSkipError(zContentBlock).nullish(), () => {
-    return;
-  }),
-  error: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zCompactionSummaryChunk = object({
-  compactionId: zCompactionId,
-  content: zContentBlock,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionCancelCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSubagentSessionCapabilities = object({
-  cancel: defaultOnError(zSessionCancelCapabilities.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zRunningStateUpdate = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zErrorStopReason = object({
-  error: defaultOnError(zError.nullish(), () => {
-    return;
-  })
-});
-var zIdleStateUpdate = defaultOnErrorOptionalStringTag(preserveCustomPayload(intersection(union([
-  object({
-    stopReason: literal("end_turn")
-  }),
-  object({
-    stopReason: literal("max_tokens")
-  }),
-  object({
-    stopReason: literal("max_turn_requests")
-  }),
-  object({
-    stopReason: literal("refusal")
-  }),
-  object({
-    stopReason: literal("cancelled")
-  }),
-  zErrorStopReason.and(object({
-    stopReason: literal("error")
-  })),
-  excludeKnownTags(object({
-    stopReason: string2()
-  }), "stopReason", [
-    "cancelled",
-    "end_turn",
-    "error",
-    "max_tokens",
-    "max_turn_requests",
-    "refusal"
-  ]),
-  object({
-    stopReason: _null3().optional()
-  })
-]), object({
-  usage: defaultOnError(zUsage.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  }),
-  stopReason: defaultOnError(string2().nullish(), () => {
-    return;
-  })
-})), "stopReason", [
-  "cancelled",
-  "end_turn",
-  "error",
-  "max_tokens",
-  "max_turn_requests",
-  "refusal"
-]), "stopReason");
-var zRequiresActionStateUpdate = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zUnknownStateUpdate = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zStateUpdate = preserveCustomPayload(union([
-  zRunningStateUpdate.and(object({
-    state: literal("running")
-  })),
-  zIdleStateUpdate.and(object({
-    state: literal("idle")
-  })),
-  zRequiresActionStateUpdate.and(object({
-    state: literal("requires_action")
-  })),
-  zUnknownStateUpdate.and(object({
-    state: literal("unknown")
-  })),
-  excludeKnownTags(object({
-    state: string2()
-  }), "state", ["idle", "requires_action", "running", "unknown"])
-]), "state", ["idle", "requires_action", "running", "unknown"]);
-var zSubagentUpdate = object({
-  sessionId: zSessionId,
-  title: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  description: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  capabilities: defaultOnError(zSubagentSessionCapabilities.nullish(), () => {
-    return;
-  }),
-  state: defaultOnError(zStateUpdate.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionMessage = object({
-  messageId: zMessageId,
-  senderSessionId: defaultOnError(zSessionId.nullish(), () => {
-    return;
-  }),
-  recipientSessionId: defaultOnError(zSessionId.nullish(), () => {
-    return;
-  }),
-  content: defaultOnError(vecSkipError(zContentBlock).nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionMessageChunk = object({
-  messageId: zMessageId,
-  senderSessionId: defaultOnError(zSessionId.nullish(), () => {
-    return;
-  }),
-  recipientSessionId: defaultOnError(zSessionId.nullish(), () => {
-    return;
-  }),
-  content: zContentBlock,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionUpdate = union([
-  zContentChunk.and(object({
-    sessionUpdate: literal("user_message_chunk")
-  })),
-  zContentChunk.and(object({
-    sessionUpdate: literal("agent_message_chunk")
-  })),
-  zContentChunk.and(object({
-    sessionUpdate: literal("agent_thought_chunk")
-  })),
-  zToolCall.and(object({
-    sessionUpdate: literal("tool_call")
-  })),
-  zToolCallUpdate.and(object({
-    sessionUpdate: literal("tool_call_update")
-  })),
-  zPlan.and(object({
-    sessionUpdate: literal("plan")
-  })),
-  zPlanUpdate.and(object({
-    sessionUpdate: literal("plan_update")
-  })),
-  zPlanRemoved.and(object({
-    sessionUpdate: literal("plan_removed")
-  })),
-  zAvailableCommandsUpdate.and(object({
-    sessionUpdate: literal("available_commands_update")
-  })),
-  zCurrentModeUpdate.and(object({
-    sessionUpdate: literal("current_mode_update")
-  })),
-  zConfigOptionUpdate.and(object({
-    sessionUpdate: literal("config_option_update")
-  })),
-  zSessionInfoUpdate.and(object({
-    sessionUpdate: literal("session_info_update")
-  })),
-  zUsageUpdate.and(object({
-    sessionUpdate: literal("usage_update")
-  })),
-  zNotice.and(object({
-    sessionUpdate: literal("notice")
-  })),
-  zCompactionUpdate.and(object({
-    sessionUpdate: literal("compaction_update")
-  })),
-  zCompactionSummaryChunk.and(object({
-    sessionUpdate: literal("compaction_summary_chunk")
-  })),
-  zSubagentUpdate.and(object({
-    sessionUpdate: literal("subagent_update")
-  })),
-  zSessionMessage.and(object({
-    sessionUpdate: literal("session_message")
-  })),
-  zSessionMessageChunk.and(object({
-    sessionUpdate: literal("session_message_chunk")
-  }))
-]);
-var zSessionNotification = object({
-  sessionId: zSessionId,
-  update: zSessionUpdate,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zCompleteElicitationNotification = object({
-  elicitationId: zElicitationId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zExtNotification = unknown();
-var zAgentNotification = object({
-  method: string2(),
-  params: union([
-    zSessionNotification,
-    zCompleteElicitationNotification,
-    zExtNotification
-  ]).nullish()
-});
-var zFileSystemCapabilities = object({
-  readTextFile: defaultOnError(boolean2().optional().default(false), () => false),
-  writeTextFile: defaultOnError(boolean2().optional().default(false), () => false),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zCompactionCapabilities = record2(string2(), unknown());
-var zBooleanConfigOptionCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSessionConfigOptionsCapabilities = object({
-  boolean: defaultOnError(zBooleanConfigOptionCapabilities.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zNoticeCapabilities = record2(string2(), unknown());
-var zClientSessionCapabilities = object({
-  compaction: defaultOnError(zCompactionCapabilities.nullish(), () => {
-    return;
-  }),
-  configOptions: defaultOnError(zSessionConfigOptionsCapabilities.nullish(), () => {
-    return;
-  }),
-  notices: defaultOnError(zNoticeCapabilities.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSubagentCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zPlanCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAuthCapabilities = object({
-  terminal: defaultOnError(boolean2().optional().default(false), () => false),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zElicitationFormCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zElicitationUrlCapabilities = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zElicitationCapabilities = object({
-  form: defaultOnError(zElicitationFormCapabilities.nullish(), () => {
-    return;
-  }),
-  url: defaultOnError(zElicitationUrlCapabilities.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zClientCapabilities = object({
-  fs: defaultOnError(zFileSystemCapabilities.optional().default({ readTextFile: false, writeTextFile: false }), () => ({ readTextFile: false, writeTextFile: false })),
-  terminal: defaultOnError(boolean2().optional().default(false), () => false),
-  session: defaultOnError(zClientSessionCapabilities.nullish(), () => {
-    return;
-  }),
-  subagents: defaultOnError(zSubagentCapabilities.nullish(), () => {
-    return;
-  }),
-  plan: defaultOnError(zPlanCapabilities.nullish(), () => {
-    return;
-  }),
-  auth: defaultOnError(zAuthCapabilities.optional().default({ terminal: false }), () => ({ terminal: false })),
-  elicitation: defaultOnError(zElicitationCapabilities.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zInitializeRequest = object({
-  protocolVersion: zProtocolVersion,
-  clientCapabilities: defaultOnError(zClientCapabilities.optional().default({
-    fs: { readTextFile: false, writeTextFile: false },
-    terminal: false,
-    auth: { terminal: false }
-  }), () => ({
-    fs: { readTextFile: false, writeTextFile: false },
-    terminal: false,
-    auth: { terminal: false }
-  })),
-  clientInfo: defaultOnError(zImplementation.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zAuthenticateRequest = object({
-  methodId: zAuthMethodId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zListProvidersRequest = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSetProviderRequest = object({
-  providerId: zProviderId,
-  apiType: zLlmProtocol,
-  baseUrl: string2(),
-  headers: record2(string2(), string2()).optional(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zDisableProviderRequest = object({
-  providerId: zProviderId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zLogoutRequest = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zHttpHeader = object({
-  name: string2(),
-  value: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zMcpServerHttp = object({
-  name: string2(),
-  url: string2(),
-  headers: array(zHttpHeader),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zMcpServerSse = object({
-  name: string2(),
-  url: string2(),
-  headers: array(zHttpHeader),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zMcpServerAcp = object({
-  name: string2(),
-  serverId: zMcpServerAcpId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zMcpServerStdio = object({
-  name: string2(),
-  command: string2(),
-  args: array(string2()),
-  env: array(zEnvVariable),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zMcpServer = union([
-  zMcpServerHttp.and(object({
-    type: literal("http")
-  })),
-  zMcpServerSse.and(object({
-    type: literal("sse")
-  })),
-  zMcpServerAcp.and(object({
-    type: literal("acp")
-  })),
-  zMcpServerStdio
-]);
-var zSystemPromptMode = union([
-  literal("append"),
-  literal("override"),
-  string2()
-]);
-var zSystemPrompt = object({
-  mode: zSystemPromptMode,
-  content: array(zContentBlock),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zNewSessionRequest = object({
-  cwd: string2(),
-  additionalDirectories: array(string2()).optional(),
-  mcpServers: array(zMcpServer),
-  systemPrompt: zSystemPrompt.nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zLoadSessionRequest = object({
-  mcpServers: array(zMcpServer),
-  cwd: string2(),
-  additionalDirectories: array(string2()).optional(),
-  sessionId: zSessionId,
-  systemPrompt: zSystemPrompt.nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zListSessionsRequest = object({
-  cwd: string2().nullish(),
-  cursor: string2().nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zDeleteSessionRequest = object({
-  sessionId: zSessionId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zForkSessionRequest = object({
-  sessionId: zSessionId,
-  cwd: string2(),
-  additionalDirectories: array(string2()).optional(),
-  mcpServers: array(zMcpServer).optional(),
-  systemPrompt: zSystemPrompt.nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zResumeSessionRequest = object({
-  sessionId: zSessionId,
-  cwd: string2(),
-  additionalDirectories: array(string2()).optional(),
-  mcpServers: array(zMcpServer).optional(),
-  systemPrompt: zSystemPrompt.nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zCloseSessionRequest = object({
-  sessionId: zSessionId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSetSessionModeRequest = object({
-  sessionId: zSessionId,
-  modeId: zSessionModeId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSetSessionConfigOptionRequest = intersection(union([
-  object({
-    value: boolean2(),
-    type: literal("boolean")
-  }),
-  object({
-    value: zSessionConfigValueId
-  })
-]), object({
-  sessionId: zSessionId,
-  configId: zSessionConfigId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-}));
-var zPromptRequest = object({
-  sessionId: zSessionId,
-  prompt: array(zContentBlock),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zClientRequest = object({
-  id: zRequestId,
-  method: string2(),
-  params: union([
-    zInitializeRequest,
-    zAuthenticateRequest,
-    zListProvidersRequest,
-    zSetProviderRequest,
-    zDisableProviderRequest,
-    zLogoutRequest,
-    zNewSessionRequest,
-    zLoadSessionRequest,
-    zListSessionsRequest,
-    zDeleteSessionRequest,
-    zForkSessionRequest,
-    zResumeSessionRequest,
-    zCloseSessionRequest,
-    zSetSessionModeRequest,
-    zSetSessionConfigOptionRequest,
-    zPromptRequest,
-    zExtRequest
-  ]).nullish()
-});
-var zWriteTextFileResponse = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zReadTextFileResponse = object({
-  content: string2(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zSelectedPermissionOutcome = object({
-  optionId: zPermissionOptionId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zRequestPermissionOutcome = union([
-  object({
-    outcome: literal("cancelled")
-  }),
-  zSelectedPermissionOutcome.and(object({
-    outcome: literal("selected")
-  }))
-]);
-var zRequestPermissionResponse = object({
-  outcome: zRequestPermissionOutcome,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zCreateTerminalResponse = object({
-  terminalId: zTerminalId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zTerminalExitStatus = object({
-  exitCode: defaultOnError(int().gte(0).max(4294967295, {
-    error: "Invalid value: Expected uint32 to be <= 4294967295"
-  }).nullish(), () => {
-    return;
-  }),
-  signal: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zTerminalOutputResponse = object({
-  output: string2(),
-  truncated: boolean2(),
-  exitStatus: defaultOnError(zTerminalExitStatus.nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zReleaseTerminalResponse = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zWaitForTerminalExitResponse = object({
-  exitCode: defaultOnError(int().gte(0).max(4294967295, {
-    error: "Invalid value: Expected uint32 to be <= 4294967295"
-  }).nullish(), () => {
-    return;
-  }),
-  signal: defaultOnError(string2().nullish(), () => {
-    return;
-  }),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zKillTerminalResponse = object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zElicitationContentValue = union([
-  string2(),
-  number2(),
-  number2(),
-  boolean2(),
-  array(string2())
-]);
-var zElicitationAcceptAction = object({
-  content: record2(string2(), zElicitationContentValue).nullish()
-});
-var zCreateElicitationResponse = preserveCustomPayload(intersection(union([
-  zElicitationAcceptAction.and(object({
-    action: literal("accept")
-  })),
-  object({
-    action: literal("decline")
-  }),
-  object({
-    action: literal("cancel")
-  }),
-  excludeKnownTags(object({
-    action: string2()
-  }), "action", ["accept", "cancel", "decline"])
-]), object({
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-})), "action", ["accept", "cancel", "decline"]);
-var zMcpError = looseObject({
-  code: int().min(-2147483648, {
-    error: "Invalid value: Expected int32 to be >= -2147483648"
-  }).max(2147483647, {
-    error: "Invalid value: Expected int32 to be <= 2147483647"
-  }),
-  message: string2(),
-  data: unknown().optional()
-});
-var zMessageMcpResponse = union([
-  object({
-    result: unknown(),
-    _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-      return;
-    })
-  }),
-  object({
-    error: zMcpError,
-    _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-      return;
-    })
-  })
-]);
-var zClientResponse = union([
-  object({
-    id: zRequestId,
-    result: union([
-      zWriteTextFileResponse,
-      zReadTextFileResponse,
-      zRequestPermissionResponse,
-      zCreateTerminalResponse,
-      zTerminalOutputResponse,
-      zReleaseTerminalResponse,
-      zWaitForTerminalExitResponse,
-      zKillTerminalResponse,
-      zCreateElicitationResponse,
-      zMessageMcpResponse,
-      zExtResponse
-    ])
-  }),
-  object({
-    id: zRequestId,
-    error: zError
-  })
-]);
-var zCancelNotification = object({
-  sessionId: zSessionId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zMessageMcpNotification = object({
-  serverId: zMcpServerAcpId,
-  requestId: zMcpRequestId,
-  method: string2(),
-  params: record2(string2(), unknown()).nullish(),
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-var zClientNotification = object({
-  method: string2(),
-  params: union([zCancelNotification, zMessageMcpNotification, zExtNotification]).nullish()
-});
-var zCancelRequestNotification = object({
-  requestId: zRequestId,
-  _meta: defaultOnError(record2(string2(), unknown()).nullish(), () => {
-    return;
-  })
-});
-
-// node_modules/acpx/node_modules/@agentclientprotocol/sdk/dist/jsonrpc.js
-var CANCEL_REQUEST_METHOD = "$/cancel_request";
-function isRequestMessage(value) {
-  return isJsonRpcEnvelope(value) && "id" in value && typeof value["method"] === "string" && isJsonRpcId(value["id"]);
-}
-function isResponseMessage(value) {
-  if (!isJsonRpcEnvelope(value) || "method" in value) {
-    return false;
-  }
-  if (!("id" in value) || !isJsonRpcId(value["id"])) {
-    return false;
-  }
-  const hasResult = Object.hasOwn(value, "result");
-  const hasError = Object.hasOwn(value, "error");
-  if (hasResult === hasError) {
-    return false;
-  }
-  return !hasError || isErrorResponse(value["error"]);
-}
-function isNotificationMessage(value) {
-  return isJsonRpcEnvelope(value) && !("id" in value) && typeof value["method"] === "string";
-}
-function isRecord2(value) {
-  return typeof value === "object" && value !== null;
-}
-function isJsonRpcEnvelope(value) {
-  return isRecord2(value) && value["jsonrpc"] === "2.0";
-}
-function isJsonRpcId(value) {
-  return value === null || typeof value === "string" || typeof value === "number" && Number.isFinite(value);
-}
-function isResponseShapedMessage(value) {
-  return isRecord2(value) && !("method" in value) && (("id" in value) || ("result" in value) || ("error" in value));
-}
-function isResponseBatch(batch) {
-  let hasValidCall = false;
-  let hasValidResponse = false;
-  let hasCallShape = false;
-  let hasResponseShape = false;
-  for (const entry of batch) {
-    hasValidCall ||= isRequestMessage(entry) || isNotificationMessage(entry);
-    hasValidResponse ||= isResponseMessage(entry);
-    if (!isRecord2(entry)) {
-      continue;
-    }
-    hasCallShape ||= "method" in entry;
-    hasResponseShape ||= "result" in entry || "error" in entry;
-  }
-  if (hasValidCall) {
-    return false;
-  }
-  if (hasValidResponse) {
-    return true;
-  }
-  return hasResponseShape && !hasCallShape;
-}
-function cancelRequestId(params) {
-  if (!isRecord2(params) || !isJsonRpcId(params["requestId"])) {
-    return;
-  }
-  return params["requestId"];
-}
-function isErrorResponse(value) {
-  return isRecord2(value) && typeof value["code"] === "number" && Number.isInteger(value["code"]) && typeof value["message"] === "string";
-}
-var Handled = {
-  yes() {
-    return { handled: true };
-  },
-  no(message, retry = false) {
-    return { handled: false, message, retry };
-  }
-};
-function rejectedPromise(error) {
-  const promise = Promise.reject(error);
-  promise.catch(() => {});
-  return promise;
-}
-function errorDetails(error) {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  if (typeof error === "object" && error != null && "message" in error && typeof error.message === "string") {
-    return error.message;
-  }
-  return;
-}
-function isZodError(error) {
-  return typeof error === "object" && error !== null && "name" in error && error.name === "ZodError" && "issues" in error && Array.isArray(error.issues) && "format" in error && typeof error.format === "function";
-}
-function errorToResult(error) {
-  if (error instanceof RequestError) {
-    return error.toResult();
-  }
-  if (isZodError(error)) {
-    return RequestError.invalidParams(error.format()).toResult();
-  }
-  const details = errorDetails(error);
-  try {
-    return RequestError.internalError(details ? JSON.parse(details) : {}).toResult();
-  } catch {
-    return RequestError.internalError({ details }).toResult();
-  }
-}
-function requestCancelledError(reason) {
-  if (reason instanceof RequestError && reason.code === -32800) {
-    return reason;
-  }
-  return RequestError.requestCancelled(reason);
-}
-function errorToRequestResult(error, signal) {
-  const requestCancelled = abortErrorToRequestCancelled(error, signal);
-  return requestCancelled ? requestCancelled.toResult() : errorToResult(error);
-}
-function abortErrorToRequestCancelled(error, signal) {
-  if (!signal.aborted || !isAbortError(error)) {
-    return;
-  }
-  return requestCancelledError(signal.reason);
-}
-function isAbortError(error) {
-  if (typeof error !== "object" || error === null) {
-    return false;
-  }
-  const maybeAbortError = error;
-  return maybeAbortError.name === "AbortError" || maybeAbortError.code === "ABORT_ERR";
-}
-
-class RequestResponder {
-  id;
-  sendResult;
-  signal;
-  finishRequest;
-  didRespond = false;
-  constructor(id, sendResult, signal = new AbortController().signal, finishRequest) {
-    this.id = id;
-    this.sendResult = sendResult;
-    this.signal = signal;
-    this.finishRequest = finishRequest;
-  }
-  get responded() {
-    return this.didRespond;
-  }
-  respond(response) {
-    return this.respondWithResult({ result: response ?? null });
-  }
-  respondWithError(error) {
-    const errorResponse = error instanceof RequestError ? error.toErrorResponse() : error;
-    return this.respondWithResult({ error: errorResponse });
-  }
-  respondWithResult(result) {
-    if (this.didRespond) {
-      return rejectedPromise(new Error("JSON-RPC request already responded"));
-    }
-    this.didRespond = true;
-    return this.sendResult(result).finally(() => {
-      this.finishRequest?.();
-    });
-  }
-}
-var requestBatchSizes = new WeakMap;
-class HandlerRegistration {
-  disposeHandler;
-  active = true;
-  constructor(disposeHandler) {
-    this.disposeHandler = disposeHandler;
-  }
-  dispose() {
-    if (!this.active) {
-      return;
-    }
-    this.active = false;
-    this.disposeHandler();
-  }
-  [Symbol.dispose]() {
-    this.dispose();
-  }
-  runIndefinitely() {
-    return this;
-  }
-}
-
-class ConnectionContext {
-  connection;
-  constructor(connection) {
-    this.connection = connection;
-  }
-  sendRequest(method, params, mapResponse, options) {
-    return this.connection.sendRequest(method, params, mapResponse, options);
-  }
-  sendNotification(method, params) {
-    return this.connection.sendNotification(method, params);
-  }
-  sendBatch(entries) {
-    return this.connection.sendBatch(entries);
-  }
-  sendCancelRequest(requestId) {
-    return this.connection.sendCancelRequest(requestId);
-  }
-  addDynamicHandler(handler) {
-    return this.connection.addDynamicHandler(handler);
-  }
-  get signal() {
-    return this.connection.signal;
-  }
-  get closed() {
-    return this.connection.closed;
-  }
-}
-
-class Connection {
-  pendingResponses = new Map;
-  incomingRequests = new Map;
-  nextRequestId = 0;
-  staticHandlers = [];
-  dynamicHandlers = new Set;
-  stream;
-  writeQueue = Promise.resolve();
-  abortController = new AbortController;
-  closedPromise;
-  retryQueue = [];
-  context = new ConnectionContext(this);
-  receiveReader;
-  allowBatches = true;
-  constructor(requestHandlerOrStream, notificationHandlerOrHandlers, streamOrOptions, options) {
-    if (typeof requestHandlerOrStream === "function") {
-      const requestHandler = requestHandlerOrStream;
-      const notificationHandler = notificationHandlerOrHandlers;
-      const stream = streamOrOptions;
-      this.initialize(stream, [
-        ...options?.handlers ?? [],
-        this.legacyHandler(requestHandler, notificationHandler)
-      ], options);
-      return;
-    }
-    const stream = requestHandlerOrStream;
-    const handlers = notificationHandlerOrHandlers;
-    const connectionOptions = streamOrOptions;
-    this.initialize(stream, [...connectionOptions?.handlers ?? [], ...handlers], connectionOptions);
-  }
-  static builder() {
-    return new ConnectionBuilder;
-  }
-  runUntil(op) {
-    let opSettled = false;
-    const opPromise = Promise.resolve().then(() => op(this.context)).finally(() => {
-      opSettled = true;
-    });
-    const closedPromise = this.closed.then(() => {
-      if (opSettled) {
-        return new Promise(() => {});
-      }
-      throw this.closedReason();
-    });
-    return Promise.race([opPromise, closedPromise]).finally(() => {
-      opSettled = true;
-      this.close();
-    });
-  }
-  addDynamicHandler(handler) {
-    this.dynamicHandlers.add(handler);
-    if (this.retryQueue.length > 0) {
-      for (const message of this.retryQueue.splice(0)) {
-        this.processIncomingMessage(message).catch((error) => this.close(error));
-      }
-    }
-    return new HandlerRegistration(() => {
-      this.dynamicHandlers.delete(handler);
-    });
-  }
-  get signal() {
-    return this.abortController.signal;
-  }
-  get closed() {
-    return this.closedPromise;
-  }
-  getContext() {
-    return this.context;
-  }
-  sendRequest(method, params, mapResponse, options = {}) {
-    if (this.abortController.signal.aborted) {
-      return rejectedPromise(this.closedReason());
-    }
-    const request = this.prepareRequest(method, params, mapResponse, options);
-    const requestSent = this.sendWireMessage(request.message);
-    requestSent.catch(() => {});
-    if (options.cancellationSignal?.aborted) {
-      request.cancel();
-    }
-    return request.response;
-  }
-  sendBatch(entries) {
-    if (this.abortController.signal.aborted) {
-      return rejectedPromise(this.closedReason());
-    }
-    if (!this.allowBatches) {
-      return rejectedPromise(new TypeError("JSON-RPC batches are not supported on this connection"));
-    }
-    if (entries.length === 0) {
-      return rejectedPromise(new TypeError("JSON-RPC batch must contain at least one entry"));
-    }
-    const messages = [];
-    const cancellations = [];
-    const outputs = [];
-    for (const entry of entries) {
-      if (entry.kind === "notification") {
-        messages.push({
-          jsonrpc: "2.0",
-          method: entry.method,
-          params: entry.params
-        });
-        outputs.push(Promise.resolve(undefined));
-        continue;
-      }
-      const request = this.prepareRequest(entry.method, entry.params, entry.mapResponse, entry.options);
-      messages.push(request.message);
-      outputs.push(request.response);
-      cancellations.push({
-        signal: entry.options?.cancellationSignal,
-        cancel: request.cancel
-      });
-    }
-    const batch = messages;
-    const batchSent = this.sendWireMessage(batch);
-    for (const cancellation of cancellations) {
-      if (cancellation.signal?.aborted) {
-        cancellation.cancel();
-      }
-    }
-    const response = Promise.all([batchSent, ...outputs]).then(([, ...resolved]) => resolved);
-    response.catch(() => {});
-    return response;
-  }
-  sendCancelRequest(requestId) {
-    return this.sendNotification(CANCEL_REQUEST_METHOD, { requestId });
-  }
-  sendNotification(method, params) {
-    if (this.abortController.signal.aborted) {
-      return rejectedPromise(this.closedReason());
-    }
-    return this.sendWireMessage({ jsonrpc: "2.0", method, params });
-  }
-  prepareRequest(method, params, mapResponse, options = {}) {
-    const id = this.nextRequestId++;
-    let cancel = () => {};
-    const response = new Promise((resolve, reject) => {
-      const pendingResponse = {
-        resolve: (value) => {
-          try {
-            resolve(mapResponse ? mapResponse(value) : value);
-          } catch (error) {
-            reject(error);
-          }
-        },
-        reject
-      };
-      cancel = () => {
-        if (pendingResponse.cancellationSent) {
-          return;
-        }
-        pendingResponse.cancellationSent = true;
-        pendingResponse.cleanup?.();
-        this.sendCancelRequest(id).catch(() => {});
-      };
-      options.cancellationSignal?.addEventListener("abort", cancel, {
-        once: true
-      });
-      pendingResponse.cleanup = () => {
-        options.cancellationSignal?.removeEventListener("abort", cancel);
-      };
-      this.pendingResponses.set(id, pendingResponse);
-    });
-    response.catch(() => {});
-    return {
-      message: { jsonrpc: "2.0", id, method, params },
-      response,
-      cancel: () => cancel()
-    };
-  }
-  close(error) {
-    if (this.abortController.signal.aborted) {
-      return;
-    }
-    const closeError = error ?? new Error("ACP connection closed");
-    this.abortController.abort(closeError);
-    for (const pendingResponse of this.pendingResponses.values()) {
-      pendingResponse.cleanup?.();
-      pendingResponse.reject(closeError);
-    }
-    this.pendingResponses.clear();
-    for (const controller of this.incomingRequests.values()) {
-      controller.abort(closeError);
-    }
-    this.incomingRequests.clear();
-    this.receiveReader?.cancel(closeError).catch(() => {});
-  }
-  initialize(stream, handlers, options) {
-    this.stream = stream;
-    this.staticHandlers = handlers;
-    this.allowBatches = options?.allowBatches ?? true;
-    this.closedPromise = new Promise((resolve) => {
-      this.abortController.signal.addEventListener("abort", () => resolve());
-    });
-    this.receive();
-  }
-  legacyHandler(requestHandler, notificationHandler) {
-    return {
-      handleMessage: async (message, cx) => {
-        if (message.kind === "request") {
-          const result = await requestHandler(message.method, message.params, cx);
-          await message.responder.respond(result);
-        } else {
-          await notificationHandler(message.method, message.params, cx);
-        }
-        return Handled.yes();
-      }
-    };
-  }
-  async receive() {
-    let closeError = undefined;
-    try {
-      const reader = this.stream.readable.getReader();
-      this.receiveReader = reader;
-      try {
-        while (!this.abortController.signal.aborted) {
-          const { value: message, done } = await reader.read();
-          if (this.abortController.signal.aborted) {
-            break;
-          }
-          if (done) {
-            break;
-          }
-          this.receiveWireMessage(message);
-        }
-      } finally {
-        if (this.receiveReader === reader) {
-          this.receiveReader = undefined;
-        }
-        reader.releaseLock();
-      }
-    } catch (error) {
-      closeError = error;
-    } finally {
-      this.close(closeError);
-    }
-  }
-  receiveWireMessage(message) {
-    if (Array.isArray(message)) {
-      if (!this.allowBatches) {
-        this.close(new TypeError("JSON-RPC batches are not supported on this connection"));
-        return;
-      }
-      this.receiveBatch(message);
-      return;
-    }
-    if (!isRequestMessage(message) && !isNotificationMessage(message) && !isResponseShapedMessage(message)) {
-      this.sendWireMessage(protocolErrorResponse(RequestError.invalidRequest(message))).catch(() => {});
-      return;
-    }
-    this.receiveMessage(message);
-  }
-  receiveBatch(batch) {
-    if (batch.length === 0) {
-      this.sendWireMessage(protocolErrorResponse(RequestError.invalidRequest(batch))).catch(() => {});
-      return;
-    }
-    const responseBatch = isResponseBatch(batch);
-    const responseCount = responseBatch ? 0 : batch.reduce((count, message) => count + (isNotificationMessage(message) ? 0 : 1), 0);
-    let remaining = responseCount;
-    let remainingNotifications = batch.reduce((count, message) => count + (isNotificationMessage(message) ? 1 : 0), 0);
-    let responseSent = false;
-    const responses = [];
-    const sendResponsesIfReady = async () => {
-      if (responseSent || remaining !== 0 || remainingNotifications !== 0 || responses.length === 0) {
-        return;
-      }
-      responseSent = true;
-      await this.sendWireMessage(responses);
-    };
-    const collectResponse = async (response) => {
-      responses.push(response);
-      remaining -= 1;
-      await sendResponsesIfReady();
-    };
-    for (const message of batch) {
-      if (responseBatch) {
-        if (isResponseShapedMessage(message)) {
-          this.receiveMessage(message);
-        }
-        continue;
-      }
-      if (!isRequestMessage(message) && !isNotificationMessage(message)) {
-        collectResponse(protocolErrorResponse(RequestError.invalidRequest(message))).catch(() => {});
-        continue;
-      }
-      const processing = this.receiveMessage(message, isRequestMessage(message) ? collectResponse : undefined, batch.length);
-      if (isNotificationMessage(message)) {
-        processing.finally(() => {
-          remainingNotifications -= 1;
-          sendResponsesIfReady().catch((error) => this.close(error));
-        });
-      }
-    }
-  }
-  receiveMessage(message, sendResponse, batchSize) {
-    if (this.abortController.signal.aborted) {
-      return Promise.resolve();
-    }
-    if (!isRecord2(message)) {
-      console.error("Invalid message", { message });
-      return Promise.resolve();
-    }
-    if ("method" in message) {
-      if (!("id" in message)) {
-        this.handleProtocolNotification(message);
-      }
-      return this.processIncomingMessage(this.toIncomingMessage(message, sendResponse, batchSize)).catch((error) => this.close(error));
-    } else if ("id" in message) {
-      this.handleResponse(message);
-    } else {
-      console.error("Invalid message", { message });
-    }
-    return Promise.resolve();
-  }
-  async processIncomingMessage(message) {
-    if (this.abortController.signal.aborted) {
-      return;
-    }
-    let current = message;
-    let retry = false;
-    try {
-      for (const handler of [
-        ...this.staticHandlers,
-        ...this.dynamicHandlers.values()
-      ]) {
-        if (this.abortController.signal.aborted) {
-          return;
-        }
-        const result = await handler.handleMessage(current, this.context) ?? {
-          handled: true
-        };
-        if (result.handled) {
-          return;
-        }
-        current = result.message ?? current;
-        retry = retry || Boolean(result.retry);
-      }
-      if (retry) {
-        this.retryQueue.push(current);
-      } else if (current.kind === "request") {
-        await current.responder.respondWithError(RequestError.methodNotFound(current.method));
-      }
-    } catch (error) {
-      if (this.abortController.signal.aborted) {
-        return;
-      }
-      if (current.kind === "request" && !current.responder.responded) {
-        await current.responder.respondWithResult(errorToRequestResult(error, current.responder.signal));
-      } else {
-        const response = errorToResult(error);
-        if ("error" in response) {
-          console.error("Error handling notification", message.raw, response.error);
-        }
-      }
-    }
-  }
-  toIncomingMessage(message, sendResponse, batchSize) {
-    if ("id" in message) {
-      const abortController = new AbortController;
-      this.incomingRequests.set(message.id, abortController);
-      const finishRequest = () => {
-        if (this.incomingRequests.get(message.id) === abortController) {
-          this.incomingRequests.delete(message.id);
-        }
-      };
-      const responder = new RequestResponder(message.id, (result) => {
-        const response = {
-          jsonrpc: "2.0",
-          id: message.id,
-          ...result
-        };
-        return sendResponse ? sendResponse(response) : this.sendWireMessage(response);
-      }, abortController.signal, finishRequest);
-      if (batchSize !== undefined) {
-        requestBatchSizes.set(responder, batchSize);
-      }
-      return {
-        kind: "request",
-        method: message.method,
-        params: message.params,
-        raw: message,
-        signal: abortController.signal,
-        responder
-      };
-    }
-    return {
-      kind: "notification",
-      method: message.method,
-      params: message.params,
-      raw: message
-    };
-  }
-  handleResponse(response) {
-    const pendingResponse = this.pendingResponses.get(response.id);
-    if (pendingResponse) {
-      this.pendingResponses.delete(response.id);
-      pendingResponse.cleanup?.();
-      if (!isResponseMessage(response)) {
-        pendingResponse.reject(RequestError.invalidRequest(response));
-      } else if ("result" in response) {
-        pendingResponse.resolve(response.result);
-      } else {
-        const { code, message, data } = response.error;
-        pendingResponse.reject(new RequestError(code, message, data));
-      }
-    } else {
-      console.error("Got response to unknown request", response.id);
-    }
-  }
-  handleProtocolNotification(message) {
-    if (message.method !== CANCEL_REQUEST_METHOD) {
-      return;
-    }
-    const requestId = cancelRequestId(message.params);
-    if (requestId === undefined) {
-      return;
-    }
-    const controller = this.incomingRequests.get(requestId);
-    if (!controller || controller.signal.aborted) {
-      return;
-    }
-    controller.abort(RequestError.requestCancelled({ requestId }));
-  }
-  closedReason() {
-    return this.abortController.signal.reason ?? new Error("ACP connection closed");
-  }
-  async sendWireMessage(message) {
-    if (this.abortController.signal.aborted) {
-      return rejectedPromise(this.closedReason());
-    }
-    this.writeQueue = this.writeQueue.then(async () => {
-      if (this.abortController.signal.aborted) {
-        throw this.closedReason();
-      }
-      const writer = this.stream.writable.getWriter();
-      try {
-        await writer.write(message);
-      } finally {
-        writer.releaseLock();
-      }
-    }).catch((error) => {
-      this.close(error);
-      throw error;
-    });
-    return this.writeQueue;
-  }
-}
-
-class ConnectionBuilder {
-  handlers = [];
-  connectionName;
-  name(name) {
-    this.connectionName = name;
-    return this;
-  }
-  withHandler(handler) {
-    this.handlers.push(handler);
-    return this;
-  }
-  onReceiveMessage(handler) {
-    return this.withHandler({
-      handleMessage: async (message, cx) => await handler(message, cx) ?? Handled.no(message),
-      describe: () => this.connectionName ?? "onReceiveMessage"
-    });
-  }
-  onReceiveRequest(method, parse, handler) {
-    return this.withHandler({
-      handleMessage: async (message, cx) => {
-        if (message.kind !== "request" || message.method !== method) {
-          return Handled.no(message);
-        }
-        const request = parse(message.params);
-        return await handler(request, message.responder, cx) ?? Handled.yes();
-      },
-      describe: () => `${this.connectionName ?? "request"}:${method}`
-    });
-  }
-  onReceiveNotification(method, parse, handler) {
-    return this.withHandler({
-      handleMessage: async (message, cx) => {
-        if (message.kind !== "notification" || message.method !== method) {
-          return Handled.no(message);
-        }
-        const notification = parse(message.params);
-        return await handler(notification, cx) ?? Handled.yes();
-      },
-      describe: () => `${this.connectionName ?? "notification"}:${method}`
-    });
-  }
-  connect(stream, options) {
-    return new Connection(stream, this.handlers, options);
-  }
-  connectWith(stream, op, options) {
-    return this.connect(stream, options).runUntil(op);
-  }
-}
-
-class RequestError extends Error {
-  code;
-  data;
-  constructor(code, message, data) {
-    super(message);
-    this.code = code;
-    this.name = "RequestError";
-    this.data = data;
-  }
-  static parseError(data, additionalMessage) {
-    return new RequestError(-32700, `Parse error${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
-  }
-  static invalidRequest(data, additionalMessage) {
-    return new RequestError(-32600, `Invalid request${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
-  }
-  static methodNotFound(method) {
-    return new RequestError(-32601, `"Method not found": ${method}`, {
-      method
-    });
-  }
-  static invalidParams(data, additionalMessage) {
-    return new RequestError(-32602, `Invalid params${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
-  }
-  static internalError(data, additionalMessage) {
-    return new RequestError(-32603, `Internal error${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
-  }
-  static requestCancelled(data, additionalMessage) {
-    return new RequestError(-32800, `Request cancelled${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
-  }
-  static authRequired(data, additionalMessage) {
-    return new RequestError(-32000, `Authentication required${additionalMessage ? `: ${additionalMessage}` : ""}`, data);
-  }
-  static resourceNotFound(uri) {
-    return new RequestError(-32002, `Resource not found${uri ? `: ${uri}` : ""}`, uri && { uri });
-  }
-  static unsupportedProtocolVersion(requested, supported) {
-    return new RequestError(-32022, "Unsupported protocol version", {
-      requested,
-      supported: [...supported]
-    });
-  }
-  toResult() {
-    return {
-      error: {
-        code: this.code,
-        message: this.message,
-        data: this.data
-      }
-    };
-  }
-  toErrorResponse() {
-    return {
-      code: this.code,
-      message: this.message,
-      data: this.data
-    };
-  }
-}
-function protocolErrorResponse(error) {
   return {
-    jsonrpc: "2.0",
-    id: null,
-    error: error.toErrorResponse()
+    currentModelId: state.current_model_id ?? "",
+    availableModels: state.available_models.map((modelId) => ({
+      modelId,
+      name: state.available_model_names && Object.hasOwn(state.available_model_names, modelId) ? state.available_model_names[modelId] : modelId
+    }))
   };
 }
-
-// node_modules/acpx/node_modules/@agentclientprotocol/sdk/dist/stream-limits.js
-var DEFAULT_MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
-
-// node_modules/acpx/node_modules/@agentclientprotocol/sdk/dist/schema/guards.gen.js
-var zGuardCreateElicitationRequestForm = zElicitationFormMode.and(object({ mode: literal("form") })).and(object({ message: string2() }));
-var zGuardCreateElicitationRequestUrl = zElicitationUrlMode.and(object({ mode: literal("url") })).and(object({ message: string2() }));
-var zGuardCreateElicitationRequestCustom = union([zElicitationSessionScope, zElicitationRequestScope]).and(object({ message: string2() }));
-var zGuardElicitationPropertySchemaString = zStringPropertySchema.and(object({ type: literal("string") }));
-var zGuardElicitationPropertySchemaNumber = zNumberPropertySchema.and(object({ type: literal("number") }));
-var zGuardElicitationPropertySchemaInteger = zIntegerPropertySchema.and(object({ type: literal("integer") }));
-var zGuardElicitationPropertySchemaBoolean = zBooleanPropertySchema.and(object({ type: literal("boolean") }));
-var zGuardElicitationPropertySchemaArray = zMultiSelectPropertySchema.and(object({ type: literal("array") }));
-var zGuardMultiSelectItemsString = zStringMultiSelectItems.and(object({ type: literal("string") }));
-var zGuardStateUpdateRunning = zRunningStateUpdate.and(object({ state: literal("running") }));
-var zGuardStateUpdateIdle = zIdleStateUpdate.and(object({ usage: zUsage.nullish() })).and(object({ state: literal("idle") }));
-var zGuardStateUpdateRequiresAction = zRequiresActionStateUpdate.and(object({ state: literal("requires_action") }));
-var zGuardStateUpdateUnknown = zUnknownStateUpdate.and(object({ state: literal("unknown") }));
-var zGuardIdleStateUpdateEndTurn = object({
-  stopReason: literal("end_turn")
-});
-var zGuardIdleStateUpdateMaxTokens = object({
-  stopReason: literal("max_tokens")
-});
-var zGuardIdleStateUpdateMaxTurnRequests = object({
-  stopReason: literal("max_turn_requests")
-});
-var zGuardIdleStateUpdateRefusal = object({
-  stopReason: literal("refusal")
-});
-var zGuardIdleStateUpdateCancelled = object({
-  stopReason: literal("cancelled")
-});
-var zGuardIdleStateUpdateError = zErrorStopReason.and(object({ error: zError.nullish() })).and(object({ stopReason: literal("error") }));
-var zGuardIdleStateUpdateNone = object({ stopReason: _null3().optional() });
-var zGuardCreateElicitationResponseAccept = zElicitationAcceptAction.and(object({ action: literal("accept") }));
-var zGuardCreateElicitationResponseDecline = object({
-  action: literal("decline")
-});
-var zGuardCreateElicitationResponseCancel = object({
-  action: literal("cancel")
-});
-// node_modules/acpx/node_modules/@agentclientprotocol/sdk/dist/acp.js
-function emptyObjectResponse(response) {
-  return response ?? {};
-}
-function isStream(value) {
-  return typeof value === "object" && value !== null && "readable" in value && "writable" in value;
-}
-function memoryStreamPair() {
-  const leftToRight = new TransformStream;
-  const rightToLeft = new TransformStream;
-  return [
-    {
-      readable: rightToLeft.readable,
-      writable: leftToRight.writable
-    },
-    {
-      readable: leftToRight.readable,
-      writable: rightToLeft.writable
-    }
-  ];
-}
-var methods = {
-  agent: {
-    initialize: AGENT_METHODS.initialize,
-    authenticate: AGENT_METHODS.authenticate,
-    logout: AGENT_METHODS.logout,
-    providers: {
-      list: AGENT_METHODS.providers_list,
-      set: AGENT_METHODS.providers_set,
-      disable: AGENT_METHODS.providers_disable
-    },
-    session: {
-      new: AGENT_METHODS.session_new,
-      load: AGENT_METHODS.session_load,
-      list: AGENT_METHODS.session_list,
-      delete: AGENT_METHODS.session_delete,
-      fork: AGENT_METHODS.session_fork,
-      resume: AGENT_METHODS.session_resume,
-      close: AGENT_METHODS.session_close,
-      setMode: AGENT_METHODS.session_set_mode,
-      setConfigOption: AGENT_METHODS.session_set_config_option,
-      prompt: AGENT_METHODS.session_prompt,
-      cancel: AGENT_METHODS.session_cancel
-    }
-  },
-  client: {
-    session: {
-      requestPermission: CLIENT_METHODS.session_request_permission,
-      update: CLIENT_METHODS.session_update
-    },
-    fs: {
-      writeTextFile: CLIENT_METHODS.fs_write_text_file,
-      readTextFile: CLIENT_METHODS.fs_read_text_file
-    },
-    terminal: {
-      create: CLIENT_METHODS.terminal_create,
-      output: CLIENT_METHODS.terminal_output,
-      release: CLIENT_METHODS.terminal_release,
-      waitForExit: CLIENT_METHODS.terminal_wait_for_exit,
-      kill: CLIENT_METHODS.terminal_kill
-    },
-    elicitation: {
-      create: CLIENT_METHODS.elicitation_create,
-      complete: CLIENT_METHODS.elicitation_complete
-    }
-  },
-  protocol: {
-    cancelRequest: PROTOCOL_METHODS.cancel_request
-  }
-};
-var startActiveSession = Symbol("startActiveSession");
-
-class AcpContext {
-  cx;
-  currentRequestId;
-  constructor(cx, currentRequestId) {
-    this.cx = cx;
-    this.currentRequestId = currentRequestId;
-  }
-  get requestId() {
-    return this.currentRequestId;
-  }
-  get connectionContext() {
-    return this.cx;
-  }
-  sendRequest(method, params, mapResponse, options) {
-    return this.cx.sendRequest(method, params, mapResponse, options);
-  }
-  sendNotification(method, params) {
-    return this.cx.sendNotification(method, params);
-  }
-  addDynamicHandler(handler) {
-    return this.cx.addDynamicHandler(handler);
-  }
-}
-
-class AgentContext extends AcpContext {
-  constructor(cx, requestId) {
-    super(cx, requestId);
-  }
-  static create(cx, requestId) {
-    return new AgentContext(cx, requestId);
-  }
-  request(method, params, options) {
-    const spec = clientRequestSpecsByMethod[method];
-    return this.sendRequest(method, params, spec?.mapResponse, options);
-  }
-  notify(method, params) {
-    return this.sendNotification(method, params);
-  }
-}
-
-class ClientContext extends AcpContext {
-  constructor(cx, requestId) {
-    super(cx, requestId);
-  }
-  static create(cx, requestId) {
-    return new ClientContext(cx, requestId);
-  }
-  [startActiveSession](params, options) {
-    return this.sendRequest(AGENT_METHODS.session_new, params, (response) => this.attachSession(response), options);
-  }
-  buildSession(cwdOrRequest) {
-    if (typeof cwdOrRequest === "string") {
-      return SessionBuilder.create(this, {
-        cwd: cwdOrRequest,
-        mcpServers: []
-      });
-    }
-    return SessionBuilder.create(this, cwdOrRequest);
-  }
-  attachSession(response) {
-    const updates = new AsyncQueue;
-    const closeSignal = this.connectionContext.signal;
-    const failUpdatesOnClose = () => {
-      updates.fail(closeSignal.reason ?? new Error("ACP connection closed"));
-    };
-    if (closeSignal.aborted) {
-      failUpdatesOnClose();
-    } else {
-      closeSignal.addEventListener("abort", failUpdatesOnClose);
-    }
-    const sessionRegistration = sessionUpdateRouter(this.connectionContext).attach(response, updates);
-    const closeRegistration = new HandlerRegistration(() => {
-      closeSignal.removeEventListener("abort", failUpdatesOnClose);
-    });
-    return ActiveSession.create(this, response, updates, [
-      sessionRegistration,
-      closeRegistration
-    ]);
-  }
-  request(method, params, options) {
-    const spec = agentRequestSpecsByMethod[method];
-    return this.sendRequest(method, params, spec?.mapResponse, options);
-  }
-  notify(method, params) {
-    return this.sendNotification(method, params);
-  }
-}
-
-class AcpConnectionHandle {
-  connection;
-  constructor(connection) {
-    this.connection = connection;
-  }
-  get signal() {
-    return this.connection.signal;
-  }
-  get closed() {
-    return this.connection.closed;
-  }
-  close(error) {
-    this.connection.close(error);
-  }
-}
-
-class AgentConnectionHandle extends AcpConnectionHandle {
-  connectHandlers;
-  client;
-  didStartConnectHandlers = false;
-  constructor(connection, connectHandlers = []) {
-    super(connection);
-    this.connectHandlers = connectHandlers;
-    this.client = AgentContext.create(connection.getContext());
-  }
-  startConnectHandlers() {
-    if (this.didStartConnectHandlers) {
-      return;
-    }
-    this.didStartConnectHandlers = true;
-    runConnectHandlers(this, this.connectHandlers);
-  }
-}
-
-class ClientConnectionHandle extends AcpConnectionHandle {
-  connectHandlers;
-  agent;
-  didStartConnectHandlers = false;
-  constructor(connection, connectHandlers = []) {
-    super(connection);
-    this.connectHandlers = connectHandlers;
-    this.agent = ClientContext.create(connection.getContext());
-  }
-  startConnectHandlers() {
-    if (this.didStartConnectHandlers) {
-      return;
-    }
-    this.didStartConnectHandlers = true;
-    runConnectHandlers(this, this.connectHandlers);
-  }
-}
-function agentConnection(connection, connectHandlers = []) {
-  return new AgentConnectionHandle(connection, connectHandlers);
-}
-function clientConnection(connection, connectHandlers = []) {
-  return new ClientConnectionHandle(connection, connectHandlers);
-}
-
-class AsyncQueue {
-  values = [];
-  waiters = [];
-  failed = false;
-  failure;
-  enqueue(value) {
-    if (this.failed) {
-      return;
-    }
-    const waiter = this.waiters.shift();
-    if (waiter) {
-      waiter.resolve(value);
-    } else {
-      this.values.push({ kind: "value", value });
-    }
-  }
-  reject(error) {
-    if (this.failed) {
-      return;
-    }
-    if (this.waiters.length > 0) {
-      for (const waiter of this.waiters.splice(0)) {
-        waiter.reject(error);
-      }
-      return;
-    }
-    this.values.push({ kind: "error", error });
-  }
-  clearErrors() {
-    this.values = this.values.filter((entry) => entry.kind === "value");
-  }
-  fail(error) {
-    if (this.failed) {
-      return;
-    }
-    this.failed = true;
-    this.failure = error;
-    for (const waiter of this.waiters.splice(0)) {
-      waiter.reject(error);
-    }
-  }
-  next() {
-    if (this.values.length > 0) {
-      const entry = this.values.shift();
-      if (entry.kind === "error") {
-        return Promise.reject(entry.error);
-      }
-      return Promise.resolve(entry.value);
-    }
-    if (this.failed) {
-      return Promise.reject(this.failure);
-    }
-    return new Promise((resolve, reject) => {
-      this.waiters.push({ resolve, reject });
-    });
-  }
-}
-function cloneNewSessionRequest(request) {
-  return {
-    ...request,
-    additionalDirectories: request.additionalDirectories ? [...request.additionalDirectories] : undefined,
-    mcpServers: [...request.mcpServers]
-  };
-}
-
-class SessionBuilder {
-  cx;
-  request;
-  constructor(cx, request) {
-    this.cx = cx;
-    this.request = cloneNewSessionRequest(request);
-  }
-  static create(cx, request) {
-    return new SessionBuilder(cx, request);
-  }
-  toRequest() {
-    return cloneNewSessionRequest(this.request);
-  }
-  withAdditionalDirectories(additionalDirectories) {
-    this.request = {
-      ...this.request,
-      additionalDirectories: [...additionalDirectories]
-    };
-    return this;
-  }
-  withMcpServer(mcpServer) {
-    this.request = {
-      ...this.request,
-      mcpServers: [...this.request.mcpServers, mcpServer]
-    };
-    return this;
-  }
-  async start(options) {
-    return this.cx[startActiveSession](this.toRequest(), options);
-  }
-  async withSession(op) {
-    const session = await this.start();
-    try {
-      return await op(session);
-    } finally {
-      session.dispose();
-    }
-  }
-}
-
-class ActiveSession {
-  cx;
-  sessionResponse;
-  updates;
-  registrations;
-  constructor(cx, sessionResponse, updates, registrations) {
-    this.cx = cx;
-    this.sessionResponse = sessionResponse;
-    this.updates = updates;
-    this.registrations = registrations;
-  }
-  static create(cx, sessionResponse, updates, registrations) {
-    return new ActiveSession(cx, sessionResponse, updates, registrations);
-  }
-  get sessionId() {
-    return this.sessionResponse.sessionId;
-  }
-  get modes() {
-    return this.sessionResponse.modes;
-  }
-  get meta() {
-    return this.sessionResponse._meta;
-  }
-  get newSessionResponse() {
-    return this.sessionResponse;
-  }
-  prompt(prompt, options) {
-    this.updates.clearErrors();
-    const response = this.cx.request(AGENT_METHODS.session_prompt, {
-      sessionId: this.sessionId,
-      prompt: this.promptBlocks(prompt)
-    }, options);
-    response.then((value) => {
-      this.updates.enqueue({
-        kind: "stop",
-        response: value,
-        stopReason: value.stopReason
-      });
-    }, (error) => {
-      this.updates.reject(error);
-    });
-    return response;
-  }
-  nextUpdate() {
-    return this.updates.next();
-  }
-  async readText() {
-    let output = "";
-    for (;; ) {
-      const message = await this.nextUpdate();
-      if (message.kind === "stop") {
-        return output;
-      }
-      const { update } = message;
-      if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
-        output += update.content.text;
-      }
-    }
-  }
-  dispose() {
-    for (const registration of this.registrations.splice(0)) {
-      registration.dispose();
-    }
-    this.updates.fail(new Error("Active session disposed"));
-  }
-  [Symbol.dispose]() {
-    this.dispose();
-  }
-  promptBlocks(prompt) {
-    if (typeof prompt === "string") {
-      return [{ type: "text", text: prompt }];
-    }
-    if (Array.isArray(prompt)) {
-      return prompt;
-    }
-    return [prompt];
-  }
-}
-function parseParams(parser, params) {
-  if (!parser) {
-    return params;
-  }
-  if (typeof parser === "function") {
-    return parser(params);
-  }
-  return parser.parse(params);
-}
-function requestSpec(method, params, mapResponse) {
-  return {
-    method,
-    params: (value) => parseParams(params, value ?? {}),
-    mapResponse
-  };
-}
-function notificationSpec(method, params) {
-  return { method, params };
-}
-function registerAppRequest(builder, spec, context, handler) {
-  builder.onReceiveRequest(spec.method, (params) => parseParams(spec.params, params), async (params, responder, cx) => {
-    const response = await handler(context(params, cx, responder.signal, responder.id));
-    await responder.respond(spec.mapResponse ? spec.mapResponse(response) : response);
-  });
-}
-function registerAppNotification(builder, spec, context, handler) {
-  builder.onReceiveNotification(spec.method, (params) => parseParams(spec.params, params), (params, cx) => handler(context(params, cx, cx.signal)));
-}
-function specsByMethod(specs) {
-  const byMethod = {};
-  for (const spec of Object.values(specs)) {
-    byMethod[spec.method] = spec;
-  }
-  return byMethod;
-}
-var agentRequestSpecs = {
-  initialize: requestSpec(AGENT_METHODS.initialize, zInitializeRequest),
-  newSession: requestSpec(AGENT_METHODS.session_new, zNewSessionRequest),
-  loadSession: requestSpec(AGENT_METHODS.session_load, zLoadSessionRequest, emptyObjectResponse),
-  unstable_forkSession: requestSpec(AGENT_METHODS.session_fork, zForkSessionRequest),
-  listSessions: requestSpec(AGENT_METHODS.session_list, zListSessionsRequest),
-  deleteSession: requestSpec(AGENT_METHODS.session_delete, zDeleteSessionRequest, emptyObjectResponse),
-  resumeSession: requestSpec(AGENT_METHODS.session_resume, zResumeSessionRequest),
-  closeSession: requestSpec(AGENT_METHODS.session_close, zCloseSessionRequest, emptyObjectResponse),
-  setSessionMode: requestSpec(AGENT_METHODS.session_set_mode, zSetSessionModeRequest, emptyObjectResponse),
-  setSessionConfigOption: requestSpec(AGENT_METHODS.session_set_config_option, zSetSessionConfigOptionRequest),
-  authenticate: requestSpec(AGENT_METHODS.authenticate, zAuthenticateRequest, emptyObjectResponse),
-  unstable_listProviders: requestSpec(AGENT_METHODS.providers_list, zListProvidersRequest),
-  unstable_setProvider: requestSpec(AGENT_METHODS.providers_set, zSetProviderRequest, emptyObjectResponse),
-  unstable_disableProvider: requestSpec(AGENT_METHODS.providers_disable, zDisableProviderRequest, emptyObjectResponse),
-  logout: requestSpec(AGENT_METHODS.logout, zLogoutRequest, emptyObjectResponse),
-  prompt: requestSpec(AGENT_METHODS.session_prompt, zPromptRequest)
-};
-var agentNotificationSpecs = {
-  cancel: notificationSpec(AGENT_METHODS.session_cancel, zCancelNotification)
-};
-var clientRequestSpecs = {
-  requestPermission: requestSpec(CLIENT_METHODS.session_request_permission, zRequestPermissionRequest),
-  writeTextFile: requestSpec(CLIENT_METHODS.fs_write_text_file, zWriteTextFileRequest, emptyObjectResponse),
-  readTextFile: requestSpec(CLIENT_METHODS.fs_read_text_file, zReadTextFileRequest),
-  createTerminal: requestSpec(CLIENT_METHODS.terminal_create, zCreateTerminalRequest),
-  terminalOutput: requestSpec(CLIENT_METHODS.terminal_output, zTerminalOutputRequest),
-  releaseTerminal: requestSpec(CLIENT_METHODS.terminal_release, zReleaseTerminalRequest, emptyObjectResponse),
-  waitForTerminalExit: requestSpec(CLIENT_METHODS.terminal_wait_for_exit, zWaitForTerminalExitRequest),
-  killTerminal: requestSpec(CLIENT_METHODS.terminal_kill, zKillTerminalRequest, emptyObjectResponse),
-  createElicitation: requestSpec(CLIENT_METHODS.elicitation_create, zCreateElicitationRequest)
-};
-var clientNotificationSpecs = {
-  sessionUpdate: notificationSpec(CLIENT_METHODS.session_update, zSessionNotification),
-  completeElicitation: notificationSpec(CLIENT_METHODS.elicitation_complete, zCompleteElicitationNotification)
-};
-var agentRequestSpecsByMethod = specsByMethod(agentRequestSpecs);
-var agentNotificationSpecsByMethod = specsByMethod(agentNotificationSpecs);
-var clientRequestSpecsByMethod = specsByMethod(clientRequestSpecs);
-var clientNotificationSpecsByMethod = specsByMethod(clientNotificationSpecs);
-function clientRequestContext(params, agent, signal, requestId) {
-  return {
-    params,
-    requestId,
-    signal,
-    agent
-  };
-}
-function clientNotificationContext(params, agent, signal) {
-  return {
-    params,
-    signal,
-    agent
-  };
-}
-
-class SessionUpdateRouter {
-  activeSessions = new Map;
-  handleMessage(message) {
-    if (message.kind !== "notification" || message.method !== CLIENT_METHODS.session_update) {
-      return Handled.no(message);
-    }
-    const notification = zSessionNotification.parse(message.params);
-    const update = {
-      kind: "session_update",
-      notification,
-      update: notification.update
-    };
-    const activeSessions = this.activeSessions.get(notification.sessionId);
-    if (activeSessions && activeSessions.size > 0) {
-      for (const session of activeSessions) {
-        session.enqueue(update);
-      }
-    }
-    return Handled.no(message);
-  }
-  attach(response, updates) {
-    const sessions = this.activeSessions.get(response.sessionId) ?? new Set;
-    sessions.add(updates);
-    this.activeSessions.set(response.sessionId, sessions);
-    return new HandlerRegistration(() => {
-      sessions.delete(updates);
-      if (sessions.size === 0) {
-        this.activeSessions.delete(response.sessionId);
-      }
-    });
-  }
-}
-var sessionUpdateRouters = new WeakMap;
-function sessionUpdateRouter(cx) {
-  let router = sessionUpdateRouters.get(cx);
-  if (!router) {
-    router = new SessionUpdateRouter;
-    sessionUpdateRouters.set(cx, router);
-  }
-  return router;
-}
-function runConnectHandlers(connection, handlers) {
-  for (const handler of handlers) {
-    let result;
-    try {
-      result = handler(connection);
-    } catch (error) {
-      connection.close(error);
-      throw error;
-    }
-    Promise.resolve(result).catch((error) => {
-      connection.close(error);
-    });
-  }
-}
-var appBuilder = Symbol("appBuilder");
-var runAgentConnectHandlers = Symbol("runAgentConnectHandlers");
-var runClientConnectHandlers = Symbol("runClientConnectHandlers");
-var stableConnectionOptions = { allowBatches: false };
-function client(options) {
-  return new ClientApp(options);
-}
-
-class ClientApp {
-  builder = Connection.builder();
-  connectHandlers = [];
-  constructor(options = {}) {
-    if (options.name) {
-      this.builder.name(options.name);
-    }
-    this.builder.withHandler({
-      handleMessage: (message, cx) => sessionUpdateRouter(cx).handleMessage(message),
-      describe: () => "client-session-update-router"
-    });
-  }
-  [appBuilder]() {
-    return this.builder;
-  }
-  [runClientConnectHandlers](connection) {
-    runConnectHandlers(connection, this.connectHandlers);
-  }
-  connect(target) {
-    return this.connectConnection(target).connection;
-  }
-  connectWith(target, op) {
-    const { rawConnection, connection } = this.connectConnection(target);
-    return rawConnection.runUntil(() => op(connection.agent));
-  }
-  onConnect(handler) {
-    this.connectHandlers.push(handler);
-    return this;
-  }
-  onRequest(method, handlerOrParams, handler) {
-    if (handler) {
-      return this.request({ method, params: handlerOrParams }, handler);
-    }
-    const spec = clientRequestSpecsByMethod[method];
-    if (!spec) {
-      throw new Error(`Unknown ACP request method '${method}'. Pass a params parser for custom methods.`);
-    }
-    return this.request(spec, handlerOrParams);
-  }
-  onNotification(method, handlerOrParams, handler) {
-    if (handler) {
-      return this.notification({ method, params: handlerOrParams }, handler);
-    }
-    const spec = clientNotificationSpecsByMethod[method];
-    if (!spec) {
-      throw new Error(`Unknown ACP notification method '${method}'. Pass a params parser for custom methods.`);
-    }
-    return this.notification(spec, handlerOrParams);
-  }
-  request(spec, handler) {
-    registerAppRequest(this.builder, spec, (params, cx, signal, requestId) => clientRequestContext(params, ClientContext.create(cx, requestId), signal, requestId), handler);
-    return this;
-  }
-  notification(spec, handler) {
-    registerAppNotification(this.builder, spec, (params, cx, signal) => clientNotificationContext(params, ClientContext.create(cx), signal), handler);
-    return this;
-  }
-  connectConnection(target) {
-    if (isStream(target)) {
-      const state = this.openStreamConnection(target);
-      this[runClientConnectHandlers](state.connection);
-      return state;
-    }
-    const [thisStream, peerStream] = memoryStreamPair();
-    const peerRawConnection = target[appBuilder]().connect(peerStream, stableConnectionOptions);
-    const peerConnection = agentConnection(peerRawConnection);
-    const state = this.openStreamConnection(thisStream);
-    state.rawConnection.closed.then(() => peerConnection.close());
-    peerRawConnection.closed.then(() => state.connection.close());
-    try {
-      target[runAgentConnectHandlers](peerConnection);
-      this[runClientConnectHandlers](state.connection);
-    } catch (error) {
-      peerConnection.close(error);
-      state.connection.close(error);
-      throw error;
-    }
-    return state;
-  }
-  openStreamConnection(stream) {
-    const rawConnection = this.builder.connect(stream, stableConnectionOptions);
-    return {
-      rawConnection,
-      connection: clientConnection(rawConnection, this.connectHandlers)
-    };
-  }
-}
-var legacyAgentRequestMethods = new Set([
-  AGENT_METHODS.initialize,
-  AGENT_METHODS.authenticate,
-  AGENT_METHODS.providers_list,
-  AGENT_METHODS.providers_set,
-  AGENT_METHODS.providers_disable,
-  AGENT_METHODS.session_new,
-  AGENT_METHODS.session_load,
-  AGENT_METHODS.session_set_mode,
-  AGENT_METHODS.session_set_config_option,
-  AGENT_METHODS.session_prompt,
-  AGENT_METHODS.session_list,
-  AGENT_METHODS.session_delete,
-  AGENT_METHODS.session_fork,
-  AGENT_METHODS.session_resume,
-  AGENT_METHODS.session_close,
-  AGENT_METHODS.logout
-]);
-var legacyAgentNotificationMethods = new Set([
-  AGENT_METHODS.session_cancel
-]);
-var legacyClientRequestMethods = new Set([
-  CLIENT_METHODS.session_request_permission,
-  CLIENT_METHODS.fs_write_text_file,
-  CLIENT_METHODS.fs_read_text_file,
-  CLIENT_METHODS.terminal_create,
-  CLIENT_METHODS.terminal_output,
-  CLIENT_METHODS.terminal_release,
-  CLIENT_METHODS.terminal_wait_for_exit,
-  CLIENT_METHODS.terminal_kill,
-  CLIENT_METHODS.elicitation_create
-]);
-var legacyClientNotificationMethods = new Set([
-  CLIENT_METHODS.session_update,
-  CLIENT_METHODS.elicitation_complete
-]);
-
-// node_modules/acpx/dist/queue-owner-runtime-gIOqwtV0.js
-init_errors();
-init_path();
-import readline from "node:readline/promises";
-var TimeoutError = class extends Error {
-  constructor(timeoutMs) {
-    super(`Timed out after ${timeoutMs}ms`);
-    this.name = "TimeoutError";
-  }
-};
-var InterruptedError = class extends Error {
-  constructor() {
-    super("Interrupted");
-    this.name = "InterruptedError";
-  }
-};
-function assertControlAuthority(authority) {
-  authority?.signal?.throwIfAborted();
-  authority?.assertActive?.();
-}
-async function withTimeout2(promise, timeoutMs) {
-  if (timeoutMs == null || timeoutMs <= 0)
-    return await promise;
-  let timer;
-  const timeoutPromise = new Promise((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new TimeoutError(timeoutMs));
-    }, timeoutMs);
-  });
-  try {
-    return await Promise.race([promise, timeoutPromise]);
-  } finally {
-    if (timer)
-      clearTimeout(timer);
-  }
-}
-async function withInterrupt(run, onInterrupt) {
-  return await new Promise((resolve, reject) => {
-    let settled = false;
-    let interrupting = false;
-    const finish = (cb) => {
-      if (settled)
-        return;
-      settled = true;
-      process.off("SIGINT", onSigint);
-      process.off("SIGTERM", onSigterm);
-      process.off("SIGHUP", onSighup);
-      cb();
-    };
-    const rejectInterrupted = (signal) => {
-      if (settled || interrupting)
-        return;
-      interrupting = true;
-      onInterrupt(signal).then(() => finish(() => reject(new InterruptedError)), (error) => finish(() => reject(error)));
-    };
-    const onSigint = () => {
-      rejectInterrupted("SIGINT");
-    };
-    const onSigterm = () => {
-      rejectInterrupted("SIGTERM");
-    };
-    const onSighup = () => {
-      rejectInterrupted("SIGHUP");
-    };
-    process.once("SIGINT", onSigint);
-    process.once("SIGTERM", onSigterm);
-    process.once("SIGHUP", onSighup);
-    run().then((result) => {
-      if (!interrupting)
-        finish(() => resolve(result));
-    }, (error) => {
-      if (!interrupting)
-        finish(() => reject(error));
-    });
-  });
-}
-function preferCodexPermissionRefusal(request, agentName) {
-  if (agentName !== "@agentclientprotocol/codex-acp")
-    return request;
-  const preferred = request.options.find((option) => option.kind === "reject_once" && ["decline", "reject_permissions"].includes(option.optionId));
-  return preferred ? {
-    ...request,
-    options: [preferred, ...request.options.filter((option) => option !== preferred)]
-  } : request;
-}
-function codexPermissionNotice(request, response, agentName) {
-  if (agentName !== "@agentclientprotocol/codex-acp")
+function advertisedModelState(state) {
+  if (!state)
     return;
-  if (response.outcome.outcome === "cancelled")
-    return "No matching permission option was available. The request was safely cancelled; Codex may end the current turn.";
-  const selectedId = response.outcome.optionId;
-  return request.options.find((option) => option.optionId === selectedId)?.kind === "reject_once" && selectedId === "cancel" ? "Permission refused using Codex's cancellation option; this can end the current turn. The operation was not approved." : undefined;
+  const configModels = modelStateFromConfigOptions(state?.config_options);
+  if (configModels)
+    return configModels;
+  if (configOptionsAreAuthoritative(state))
+    return;
+  return legacyModelState(state);
+}
+function applyAdvertisedModelState(state, models) {
+  state.current_model_id = models.currentModelId;
+  state.available_models = models.availableModels.map((model) => model.modelId);
+  state.available_model_names = Object.fromEntries(models.availableModels.map((model) => [model.modelId, model.name]));
+  state.model_control = models.configId ? "config_option" : "legacy_set_model";
+}
+function clearAdvertisedModelState(state) {
+  delete state.current_model_id;
+  delete state.available_models;
+  delete state.available_model_names;
+  delete state.model_control;
+}
+function removeModelConfigOptions(state) {
+  if (!state.config_options)
+    return;
+  state.config_options = state.config_options.filter((option) => option.category !== "model" && option.id !== "model");
+}
+function applyConfigOptionsModelState(state, configOptions) {
+  if (!Array.isArray(configOptions))
+    return;
+  const previousConfigModels = modelStateFromConfigOptions(state.config_options);
+  const preservesLegacyControl = state.model_control === "legacy_set_model" || state.model_control === undefined && previousConfigModels === undefined && legacyModelState(state) !== undefined;
+  state.config_options = structuredClone(configOptions);
+  const models = modelStateFromConfigOptions(configOptions);
+  if (models)
+    applyAdvertisedModelState(state, models);
+  else if (preservesLegacyControl)
+    state.model_control = "legacy_set_model";
+  else
+    clearAdvertisedModelState(state);
 }
 function sliceReadWindow(content, line, limit) {
   if (line == null && limit == null)
@@ -33577,7 +35213,7 @@ ${visiblePromptText(options.header)}
 }
 var WRITE_PREVIEW_MAX_LINES = 16;
 var WRITE_PREVIEW_MAX_CHARS = 1200;
-function nowIso$1() {
+function nowIso$2() {
   return (/* @__PURE__ */ new Date()).toISOString();
 }
 function toWritePreview(content) {
@@ -33614,7 +35250,7 @@ var FileSystemHandlers = class {
   usesDefaultConfirmWrite;
   confirmWrite;
   constructor(options) {
-    this.rootDir = path71.resolve(options.cwd);
+    this.rootDir = path72.resolve(options.cwd);
     this.permissionMode = options.permissionMode;
     this.nonInteractivePermissions = options.nonInteractivePermissions ?? "deny";
     this.onOperation = options.onOperation;
@@ -33634,7 +35270,7 @@ var FileSystemHandlers = class {
       status: "running",
       summary,
       details: this.readWindowDetails(params.line, params.limit),
-      timestamp: nowIso$1()
+      timestamp: nowIso$2()
     });
     try {
       if (this.permissionMode === "deny-all")
@@ -33647,7 +35283,7 @@ var FileSystemHandlers = class {
         status: "completed",
         summary,
         details: this.readWindowDetails(params.line, params.limit),
-        timestamp: nowIso$1()
+        timestamp: nowIso$2()
       });
       return { content: sliced };
     } catch (error) {
@@ -33657,7 +35293,7 @@ var FileSystemHandlers = class {
         status: "failed",
         summary,
         details: message,
-        timestamp: nowIso$1()
+        timestamp: nowIso$2()
       });
       throw error;
     }
@@ -33672,7 +35308,7 @@ var FileSystemHandlers = class {
       status: "running",
       summary,
       details: preview,
-      timestamp: nowIso$1()
+      timestamp: nowIso$2()
     });
     try {
       const approved = await this.isWriteApproved(filePath, preview, authority?.signal);
@@ -33696,7 +35332,7 @@ var FileSystemHandlers = class {
         status: "completed",
         summary,
         details: preview,
-        timestamp: nowIso$1()
+        timestamp: nowIso$2()
       });
       return {};
     } catch (error) {
@@ -33706,7 +35342,7 @@ var FileSystemHandlers = class {
         status: "failed",
         summary,
         details: message,
-        timestamp: nowIso$1()
+        timestamp: nowIso$2()
       });
       throw error;
     }
@@ -33721,9 +35357,9 @@ var FileSystemHandlers = class {
     return await this.confirmWrite(filePath, preview, signal);
   }
   resolvePathWithinRoot(rawPath) {
-    if (!path71.isAbsolute(rawPath))
+    if (!path72.isAbsolute(rawPath))
       throw new Error(`Path must be absolute: ${rawPath}`);
-    const resolved = path71.resolve(rawPath);
+    const resolved = path72.resolve(rawPath);
     if (!isPathInside(this.rootDir, resolved))
       throw new Error(`Path is outside allowed cwd subtree: ${resolved}`);
     return rawPath;
@@ -34042,209 +35678,57 @@ function classifyPermissionDecision(params, response) {
     return "approved";
   return "denied";
 }
-var DEFAULT_AGENT_CLOSE_AFTER_STDIN_END_MS = 100;
-var QODER_AGENT_CLOSE_AFTER_STDIN_END_MS = 750;
-var GEMINI_ACP_STARTUP_TIMEOUT_MS = 15000;
-var CLAUDE_ACP_SESSION_CREATE_TIMEOUT_MS = 60000;
-var GEMINI_VERSION_TIMEOUT_MS = 2000;
-var GEMINI_ACP_FLAG_VERSION = [
-  0,
-  33,
-  0
-];
-var COPILOT_HELP_TIMEOUT_MS = 2000;
-var CLAUDE_CODE_DEFAULT_SETTING_SOURCES = ["project", "local"];
-var QODER_BENIGN_STDOUT_LINES = /* @__PURE__ */ new Set(["Received interrupt signal. Cleaning up resources...", "Cleanup completed. Exiting..."]);
-function isQoderCommand(command) {
-  const name = basenameToken(command);
-  return name === "qoder" || name === "qodercli";
+function asRecord$3(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return;
+  return value;
 }
-function resolveAgentCloseAfterStdinEndMs(agentCommand) {
-  const { command } = splitCommandLine(agentCommand);
-  return isQoderCommand(command) ? QODER_AGENT_CLOSE_AFTER_STDIN_END_MS : DEFAULT_AGENT_CLOSE_AFTER_STDIN_END_MS;
-}
-function shouldIgnoreNonJsonAgentOutputLine(agentCommand, trimmedLine) {
-  const { command } = splitCommandLine(agentCommand);
-  return isQoderCommand(command) && QODER_BENIGN_STDOUT_LINES.has(trimmedLine);
-}
-function isGeminiAcpCommand(command, args) {
-  return basenameToken(command) === "gemini" && (args.includes("--acp") || args.includes("--experimental-acp"));
-}
-function isClaudeAcpCommand(command, args) {
-  if (basenameToken(command) === "claude-agent-acp")
-    return true;
-  return args.some((arg) => arg.includes("claude-agent-acp"));
-}
-function isCopilotAcpCommand(command, args) {
-  return basenameToken(command) === "copilot" && args.includes("--acp");
-}
-function isQoderAcpCommand(command, args) {
-  return isQoderCommand(command) && args.includes("--acp");
-}
-function isCursorAcpCommand(command, args) {
-  const commandToken = basenameToken(command);
-  return commandToken === "cursor-agent" || commandToken === "agent" && args.includes("acp");
-}
-function isDevinAcpCommand(command, args) {
-  return basenameToken(command) === "devin" && (args.includes("acp") || args.includes("--acp") || args.includes("--experimental-acp"));
-}
-function hasCommandFlag(args, flagName) {
-  return args.some((arg) => arg === flagName || arg.startsWith(`${flagName}=`));
-}
-function normalizeQoderAllowedToolName(tool) {
-  switch (tool.trim().toLowerCase()) {
-    case "bash":
-    case "glob":
-    case "grep":
-    case "ls":
-    case "read":
-    case "write":
-      return tool.trim().toUpperCase();
+function promptCapabilityRequirement(block) {
+  switch (block.type) {
+    case "image":
+      return {
+        blockType: "image",
+        capability: "image"
+      };
+    case "audio":
+      return {
+        blockType: "audio",
+        capability: "audio"
+      };
+    case "resource":
+      return {
+        blockType: "resource",
+        capability: "embeddedContext"
+      };
     default:
-      return tool.trim();
+      return;
   }
 }
-function buildQoderAcpCommandArgs(initialArgs, options) {
-  const args = [...initialArgs];
-  const sessionOptions = options.sessionOptions;
-  if (typeof sessionOptions?.maxTurns === "number" && !hasCommandFlag(args, "--max-turns"))
-    args.push(`--max-turns=${sessionOptions.maxTurns}`);
-  if (Array.isArray(sessionOptions?.allowedTools) && !hasCommandFlag(args, "--allowed-tools") && !hasCommandFlag(args, "--disallowed-tools")) {
-    const encodedTools = sessionOptions.allowedTools.map(normalizeQoderAllowedToolName).join(",");
-    args.push(`--allowed-tools=${encodedTools}`);
+function getUnsupportedPromptContentMessage(prompt, agentCapabilities) {
+  for (const [index, block] of prompt.entries()) {
+    const requirement = promptCapabilityRequirement(block);
+    if (!requirement)
+      continue;
+    if (agentCapabilities?.promptCapabilities?.[requirement.capability] === true)
+      continue;
+    return `prompt[${index}] ${requirement.blockType} content requires agentCapabilities.promptCapabilities.${requirement.capability}`;
   }
-  return args;
 }
-function resolveGeminiAcpStartupTimeoutMs() {
-  const raw = process.env.ACPX_GEMINI_ACP_STARTUP_TIMEOUT_MS;
-  if (typeof raw === "string" && raw.trim().length > 0) {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed > 0)
-      return Math.round(parsed);
+function textPrompt(text) {
+  return [{
+    type: "text",
+    text
+  }];
+}
+function compactionSummaryText(blocks) {
+  let text;
+  for (const block of blocks) {
+    const record = asRecord$3(block);
+    if (!record || record.type !== "text" || typeof record.text !== "string")
+      continue;
+    text = (text ?? "") + record.text;
   }
-  return GEMINI_ACP_STARTUP_TIMEOUT_MS;
-}
-function resolveClaudeAcpSessionCreateTimeoutMs() {
-  const raw = process.env.ACPX_CLAUDE_ACP_SESSION_CREATE_TIMEOUT_MS;
-  if (typeof raw === "string" && raw.trim().length > 0) {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed > 0)
-      return Math.round(parsed);
-  }
-  return CLAUDE_ACP_SESSION_CREATE_TIMEOUT_MS;
-}
-function parseGeminiVersion(value) {
-  if (typeof value !== "string")
-    return;
-  const normalized = value.trim();
-  const match = normalized.match(/(\d+)\.(\d+)\.(\d+)/);
-  if (!match)
-    return;
-  return {
-    raw: normalized,
-    parts: [
-      Number(match[1]),
-      Number(match[2]),
-      Number(match[3])
-    ]
-  };
-}
-function compareVersionParts(left, right) {
-  for (let index = 0;index < Math.max(left.length, right.length); index += 1) {
-    const leftPart = left[index] ?? 0;
-    const rightPart = right[index] ?? 0;
-    if (leftPart !== rightPart)
-      return leftPart - rightPart;
-  }
-  return 0;
-}
-async function detectGeminiVersion(command, context, diagnostic = false) {
-  const versionLine = (await context.readOutput(command, ["--version"], GEMINI_VERSION_TIMEOUT_MS, diagnostic))?.split(/\r?\n/).map((line) => line.trim()).find((line) => /\d+\.\d+\.\d+/.test(line));
-  return parseGeminiVersion(versionLine);
-}
-async function resolveGeminiCommandArgs(command, args, context) {
-  if (basenameToken(command) !== "gemini" || !args.includes("--acp"))
-    return [...args];
-  const version = await detectGeminiVersion(command, context);
-  if (version && compareVersionParts(version.parts, GEMINI_ACP_FLAG_VERSION) < 0)
-    return args.map((arg) => arg === "--acp" ? "--experimental-acp" : arg);
-  return [...args];
-}
-async function buildGeminiAcpStartupTimeoutMessage(command, context) {
-  const parts = ["Gemini CLI ACP startup timed out before initialize completed.", "This usually means the local Gemini CLI is waiting on interactive OAuth or has incompatible ACP subprocess behavior."];
-  const version = await detectGeminiVersion(command, context, true);
-  if (version)
-    parts.push(`Detected Gemini CLI version: ${version.raw}.`);
-  const env = context.env;
-  if (!env.GEMINI_API_KEY && !env.GOOGLE_API_KEY)
-    parts.push("No GEMINI_API_KEY or GOOGLE_API_KEY was set for non-interactive auth.");
-  parts.push("Try upgrading Gemini CLI and using API-key-based auth for non-interactive ACP runs.");
-  return parts.join(" ");
-}
-function buildClaudeAcpSessionCreateTimeoutMessage() {
-  return [
-    "Claude ACP session creation timed out before session/new completed.",
-    "This matches the known persistent-session stall seen with some Claude Code and @agentclientprotocol/claude-agent-acp combinations.",
-    "In harnessed or non-interactive runs, prefer --approve-all with nonInteractivePermissions=deny, upgrade Claude Code and the Claude ACP adapter, or use acpx claude exec as a one-shot fallback."
-  ].join(" ");
-}
-function buildCopilotAcpUnsupportedMessage() {
-  return [
-    "GitHub Copilot CLI ACP stdio mode is not available in the installed copilot binary.",
-    "acpx copilot expects a Copilot CLI release that supports --acp --stdio.",
-    "Detected copilot --help output without --acp support.",
-    "Upgrade GitHub Copilot CLI to a release with ACP stdio support, or use --agent with another ACP-compatible adapter in the meantime."
-  ].join(" ");
-}
-async function ensureCopilotAcpSupport(command, context) {
-  const helpOutput = await context.readOutput(command, ["--help"], COPILOT_HELP_TIMEOUT_MS);
-  if (typeof helpOutput === "string" && !helpOutput.includes("--acp"))
-    throw new CopilotAcpUnsupportedError(buildCopilotAcpUnsupportedMessage(), { retryable: false });
-}
-function buildClaudeCodeOptionsMeta(options, isolateUserSettings = false) {
-  const claudeCodeOptions = {};
-  if (isolateUserSettings)
-    claudeCodeOptions.settingSources = resolveClaudeCodeSettingSources();
-  if (options)
-    assignClaudeCodeOptions(claudeCodeOptions, options);
-  const meta = {};
-  if (Object.keys(claudeCodeOptions).length > 0)
-    meta.claudeCode = { options: claudeCodeOptions };
-  assignClaudeCodeSystemPrompt(meta, options?.systemPrompt);
-  if (Object.keys(meta).length === 0)
-    return;
-  return meta;
-}
-function resolveClaudeCodeSettingSources(env = process.env) {
-  if (env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS?.trim() === "1")
-    return ["user", ...CLAUDE_CODE_DEFAULT_SETTING_SOURCES];
-  return [...CLAUDE_CODE_DEFAULT_SETTING_SOURCES];
-}
-function assignClaudeCodeOptions(target, options) {
-  if (typeof options.model === "string" && options.model.trim().length > 0)
-    target.model = options.model;
-  if (Array.isArray(options.allowedTools))
-    target.allowedTools = [...options.allowedTools];
-  if (typeof options.maxTurns === "number")
-    target.maxTurns = options.maxTurns;
-}
-function assignClaudeCodeSystemPrompt(target, systemPrompt) {
-  if (typeof systemPrompt === "string" && systemPrompt.length > 0) {
-    target.systemPrompt = systemPrompt;
-    return;
-  }
-  if (isAppendSystemPrompt(systemPrompt))
-    target.systemPrompt = { append: systemPrompt.append };
-}
-function isAppendSystemPrompt(value) {
-  return !!value && typeof value === "object" && typeof value.append === "string" && value.append.length > 0;
-}
-function resolveClaudeCodeExecutable(platform = process.platform, env = process.env, cwd) {
-  if (platform !== "win32")
-    return;
-  if (readWindowsEnvValue(env, "CLAUDE_CODE_EXECUTABLE"))
-    return;
-  return resolveWindowsExecutablePath("claude", env, cwd);
+  return text;
 }
 var AUTH_GRANT_PREFIX = "ACPX_AUTH_";
 var POSIX_ESSENTIAL_NAMES = [
@@ -34383,9 +35867,12 @@ function promotePrefixedAuthEnvironment(env) {
   }
   return protectedKeys;
 }
+function isAgentProcessEnvEntry(key, value) {
+  return typeof value === "string" && !key.includes("=") && !key.includes("\x00") && !value.includes("\x00");
+}
 function validateAgentProcessEnv(agentProcessEnv) {
   for (const [key, value] of Object.entries(agentProcessEnv ?? {}))
-    if (typeof value !== "string" || key.includes("=") || key.includes("\x00") || value.includes("\x00"))
+    if (!isAgentProcessEnvEntry(key, value))
       throw new Error("Invalid agentProcessEnv: environment entries cannot contain NUL or names with '='");
 }
 function buildAgentEnvironment(authCredentials, sessionEnv, agentProcessEnv, inheritedEnv) {
@@ -34401,11 +35888,11 @@ function buildAgentEnvironment(authCredentials, sessionEnv, agentProcessEnv, inh
     for (const [key, value] of Object.entries(overlay ?? {})) {
       if (typeof value !== "string" || protectedAuthEnvKeys.has(protectedEnvKey(key)))
         continue;
-      assignSessionEnv(env, key, value);
+      assignSessionEnv$1(env, key, value);
     }
   return env;
 }
-function assignSessionEnv(env, key, value) {
+function assignSessionEnv$1(env, key, value) {
   const normalizedKey = protectedEnvKey(key);
   for (const existingKey of Object.keys(env))
     if (protectedEnvKey(existingKey) === normalizedKey)
@@ -34464,7 +35951,6 @@ function buildAgentSpawnOptions(cwd, authCredentials, sessionEnv, agentProcessEn
   };
 }
 var UNKNOWN_VERSION = "0.0.0-unknown";
-var MODULE_DIR = path71.dirname(fileURLToPath4(import.meta.url));
 var cachedVersion = null;
 function parseVersion(value) {
   if (typeof value !== "string")
@@ -34482,14 +35968,19 @@ function readPackageVersion(packageJsonPath) {
 function resolveVersionFromAncestors(startDir) {
   let current = startDir;
   while (true) {
-    const packageVersion = readPackageVersion(path71.join(current, "package.json"));
+    const packageVersion = readPackageVersion(path72.join(current, "package.json"));
     if (packageVersion)
       return packageVersion;
-    const parent = path71.dirname(current);
+    const parent = path72.dirname(current);
     if (parent === current)
       return null;
     current = parent;
   }
+}
+function resolveInstalledVersion() {
+  if (!import.meta.url.startsWith("file:"))
+    return null;
+  return resolveVersionFromAncestors(path72.dirname(fileURLToPath4(import.meta.url)));
 }
 function resolveAcpxVersion(params) {
   const envVersion = resolvePackageEnvVersion(params?.env ?? process.env);
@@ -34497,7 +35988,7 @@ function resolveAcpxVersion(params) {
     return envVersion;
   if (params?.packageJsonPath)
     return readPackageVersion(params.packageJsonPath) ?? UNKNOWN_VERSION;
-  return resolveVersionFromAncestors(MODULE_DIR) ?? UNKNOWN_VERSION;
+  return resolveInstalledVersion() ?? UNKNOWN_VERSION;
 }
 function resolvePackageEnvVersion(env) {
   const envPackageName = parseVersion(env.npm_package_name);
@@ -34531,6 +36022,7 @@ function resolveClientCapabilities(params) {
       writeTextFile: params.fs
     },
     terminal: params.terminal,
+    session: { compaction: {} },
     ...params.elicitationModes.length > 0 ? { elicitation: {
       ...params.elicitationModes.includes("form") ? { form: {} } : {},
       ...params.elicitationModes.includes("url") ? { url: {} } : {}
@@ -34541,6 +36033,43 @@ function resolveClientCapabilities(params) {
   return {
     ...baseCapabilities,
     _meta: DEVIN_COMPATIBILITY_CLIENT_CAPABILITIES_META
+  };
+}
+var LEGACY_PERMISSION_KINDS = /* @__PURE__ */ new Map([
+  ["allow:allow_once", "allow_once"],
+  ["allow:allow_session", "allow_always"],
+  ["reject:deny", "reject_once"]
+]);
+function isCodeBuddy(command, agentName) {
+  return command.replace(/\\/g, "/").split("/").pop()?.replace(/\.(cmd|exe|ps1)$/iu, "").toLowerCase() === "codebuddy" || agentName?.toLowerCase() === "codebuddy";
+}
+function normalizeOption(option) {
+  if (!option || typeof option !== "object" || !("kind" in option) || !("optionId" in option))
+    return option;
+  if (typeof option.kind !== "string" || typeof option.optionId !== "string")
+    return option;
+  const kind = LEGACY_PERMISSION_KINDS.get(`${option.kind}:${option.optionId}`);
+  return kind ? {
+    ...option,
+    kind
+  } : option;
+}
+function normalizeCodeBuddyPermissionRequest(message, command, agentName) {
+  if (!isCodeBuddy(command, agentName))
+    return message;
+  if (!("method" in message) || message.method !== methods.client.session.requestPermission)
+    return message;
+  const params = message.params;
+  if (!params || typeof params !== "object" || !("options" in params))
+    return message;
+  if (!Array.isArray(params.options))
+    return message;
+  return {
+    ...message,
+    params: {
+      ...params,
+      options: params.options.map(normalizeOption)
+    }
   };
 }
 var CommandProbeAdmissionError = class extends Error {
@@ -34591,13 +36120,20 @@ function captureCommandProbeOutput(child, timeoutMs, retire) {
   };
   const onClose = () => finish(`${stdout}
 ${stderr}`);
-  child.stdout?.setEncoding("utf8");
-  child.stderr?.setEncoding("utf8");
-  child.stdout?.on("data", onStdout);
-  child.stderr?.on("data", onStderr);
+  const attach = (pipe, onData) => {
+    pipe?.setEncoding("utf8").on("data", onData).on("error", fail);
+  };
+  const { stdout: initialOut, stderr: initialErr } = child;
+  attach(initialOut, onStdout);
+  attach(initialErr, onStderr);
+  const onSpawn = () => {
+    if (child.stdout !== initialOut)
+      attach(child.stdout, onStdout);
+    if (child.stderr !== initialErr)
+      attach(child.stderr, onStderr);
+  };
+  child.once("spawn", onSpawn);
   child.on("error", fail);
-  child.stdout?.on("error", fail);
-  child.stderr?.on("error", fail);
   child.once("close", onClose);
   timer = setTimeout(fail, timeoutMs);
   return {
@@ -34608,164 +36144,10 @@ ${stderr}`);
       clearTimeout(timer);
       child.stdout?.off("data", onStdout);
       child.stderr?.off("data", onStderr);
+      child.off("spawn", onSpawn);
       child.off("close", onClose);
     }
   };
-}
-function asRecord$22(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    return;
-  return value;
-}
-function parseAvailableModel(value) {
-  const option = asRecord$22(value);
-  if (!option || typeof option.value !== "string" || typeof option.name !== "string")
-    return;
-  return {
-    modelId: option.value,
-    name: option.name
-  };
-}
-function parseAvailableModelGroup(value) {
-  const group = asRecord$22(value);
-  if (!group || typeof group.group !== "string" || typeof group.name !== "string" || !Array.isArray(group.options))
-    return;
-  const models = group.options.map((option) => parseAvailableModel(option));
-  return models.every((model) => model !== undefined) ? models : undefined;
-}
-function parseAvailableModels(value) {
-  if (!Array.isArray(value))
-    return;
-  const directModels = value.map((option) => parseAvailableModel(option));
-  if (directModels.every((model) => model !== undefined))
-    return directModels;
-  const groupedModels = value.map((group) => parseAvailableModelGroup(group));
-  return groupedModels.every((models) => models !== undefined) ? groupedModels.flat() : undefined;
-}
-function isModelSelectOption(option) {
-  return option.type === "select" && (option.category === "model" || option.id === "model");
-}
-function parseModelConfigOption(option) {
-  if (!isModelSelectOption(option) || typeof option.id !== "string" || typeof option.currentValue !== "string")
-    return;
-  const availableModels = parseAvailableModels(option.options);
-  return availableModels ? {
-    configId: option.id,
-    currentModelId: option.currentValue,
-    availableModels
-  } : undefined;
-}
-function modelConfigPriority(option) {
-  if (option.category !== "model")
-    return 0;
-  return option.id === "model" ? 2 : 1;
-}
-function modelStateFromConfigOptions(configOptions) {
-  if (!Array.isArray(configOptions))
-    return;
-  let selected;
-  let selectedPriority = -1;
-  for (const value of configOptions) {
-    const option = asRecord$22(value);
-    if (!option)
-      continue;
-    const models = parseModelConfigOption(option);
-    if (!models)
-      continue;
-    const priority = modelConfigPriority(option);
-    if (priority > selectedPriority) {
-      selected = models;
-      selectedPriority = priority;
-    }
-  }
-  return selected;
-}
-var REQUESTED_MODEL_UNSUPPORTED_ERROR_CODE = "ACP_MODEL_UNSUPPORTED";
-var RequestedModelUnsupportedError = class extends Error {
-  code = REQUESTED_MODEL_UNSUPPORTED_ERROR_CODE;
-  reason;
-  ambiguous;
-  constructor(message, reason, details) {
-    super(message);
-    this.name = "RequestedModelUnsupportedError";
-    this.reason = reason;
-    if (details?.ambiguous)
-      this.ambiguous = true;
-  }
-};
-function supportsLegacyClaudeCodeModelMetadata(agentCommand) {
-  if (!agentCommand)
-    return false;
-  const { command, args } = splitCommandLine(agentCommand);
-  return isClaudeAcpCommand(command, args);
-}
-function modelStateFromLegacyResponse(response) {
-  if (!response || typeof response !== "object")
-    return;
-  const models = response.models;
-  if (!models || typeof models.currentModelId !== "string" || !Array.isArray(models.availableModels))
-    return;
-  const availableModels = models.availableModels.flatMap((entry) => {
-    if (!entry || typeof entry !== "object")
-      return [];
-    const candidate = entry;
-    return typeof candidate.modelId === "string" && typeof candidate.name === "string" ? [{
-      modelId: candidate.modelId,
-      name: candidate.name
-    }] : [];
-  });
-  return {
-    currentModelId: models.currentModelId,
-    availableModels
-  };
-}
-function modelStateFromSessionResponse(params) {
-  return modelStateFromConfigOptions(params.configOptions) ?? modelStateFromLegacyResponse(params.response);
-}
-function formatAvailableModelIds(models) {
-  const ids = models?.availableModels.map((model) => model.modelId.trim()).filter((modelId) => modelId.length > 0) ?? [];
-  return ids.length > 0 ? ids.join(", ") : "none advertised";
-}
-function resolveRequestedModelId(params) {
-  if (!params.models || !isCursorAcpCommandForModelAlias(params.agentCommand))
-    return params.requestedModel;
-  if (params.models.availableModels.some((model) => model.modelId === params.requestedModel))
-    return params.requestedModel;
-  const candidates = params.models.availableModels.map((model) => model.modelId).filter((modelId) => modelId.startsWith(`${params.requestedModel}[`));
-  if (candidates.length > 1)
-    throw new RequestedModelUnsupportedError(`Cannot select model "${params.requestedModel}": multiple advertised Cursor models match (${candidates.join(", ")}). Use an exact advertised model ID.`, "unadvertised-model", { ambiguous: true });
-  return candidates.length === 1 ? candidates[0] : params.requestedModel;
-}
-function resolveRequestedConfigOption(params) {
-  const modelConfigId = params.models?.configId;
-  return {
-    modelConfigId,
-    resolvedValue: modelConfigId === params.configId ? resolveRequestedModelId({
-      ...params,
-      requestedModel: params.value
-    }) : params.value
-  };
-}
-function isCursorAcpCommandForModelAlias(agentCommand) {
-  if (!agentCommand)
-    return false;
-  const { command, args } = splitCommandLine(agentCommand);
-  return isCursorAcpCommand(command, args);
-}
-function assertRequestedModelSupported(params) {
-  if (!params.models) {
-    if (supportsLegacyClaudeCodeModelMetadata(params.agentCommand))
-      return;
-    throw new RequestedModelUnsupportedError(`Cannot ${params.context === "replay" ? "replay saved model" : "apply --model"} "${params.requestedModel}": the ACP agent did not advertise model support through a session config option or legacy models metadata, and the adapter does not support a startup model flag.`, "missing-capability");
-  }
-  if (!new Set(params.models.availableModels.map((model) => model.modelId)).has(params.requestedModel)) {
-    const resolvedModel = resolveRequestedModelId(params);
-    if (resolvedModel !== params.requestedModel)
-      return `Cursor ACP advertised "${resolvedModel}" for requested model "${params.requestedModel}"; using the advertised id.`;
-    if (supportsLegacyClaudeCodeModelMetadata(params.agentCommand))
-      return `requested model "${params.requestedModel}" was not in the Claude ACP advertised model list (${formatAvailableModelIds(params.models)}); forwarding it to Claude Code so the adapter can accept or reject it.`;
-    throw new RequestedModelUnsupportedError(`Cannot ${params.context === "replay" ? "replay saved model" : "apply --model"} "${params.requestedModel}": the ACP agent did not advertise that model. Available models: ${formatAvailableModelIds(params.models)}.`, "unadvertised-model");
-  }
 }
 var DEFAULT_MAX_ACP_MESSAGE_BYTES = 67108864;
 var AcpMessageLimitError = class extends AcpxOperationalError {
@@ -34872,15 +36254,19 @@ function createNdJsonMessageStream(agentCommand, output, input, maxMessageBytes,
 }
 function observeAcpStream(base, options) {
   const elicitationRequestIds = /* @__PURE__ */ new Set;
+  const inventoryRequestIds = /* @__PURE__ */ new Set;
   const shouldSuppressInboundReplaySessionUpdate = (message) => {
     return options.suppressReplaySessionUpdates() && isSessionUpdateNotification(message);
   };
   const observeInbound = (message) => {
-    const requestId = elicitationRequestId(message);
+    const requestId = requestIdFor(message, methods.client.elicitation.create);
     if (requestId !== undefined) {
       elicitationRequestIds.add(requestId);
       return;
     }
+    const id = responseId(message);
+    if (id !== undefined && inventoryRequestIds.delete(id))
+      return;
     if (!shouldSuppressInboundReplaySessionUpdate(message))
       options.onMessage("inbound", message);
   };
@@ -34897,7 +36283,7 @@ function observeAcpStream(base, options) {
           observeInbound(value);
           if (isExtensionNotification(value))
             continue;
-          controller.enqueue(value);
+          controller.enqueue(options.normalizeInbound?.(value) ?? value);
         }
       } finally {
         reader.releaseLock();
@@ -34905,6 +36291,9 @@ function observeAcpStream(base, options) {
       }
     } }),
     writable: new WritableStream({ async write(message) {
+      const inventoryId = requestIdFor(message, methods.agent.session.list);
+      if (inventoryId !== undefined)
+        inventoryRequestIds.add(inventoryId);
       const promptOwner = promptRequestOwner(message);
       const activePrompt = promptOwner ? options.bindPromptOwner(promptOwner) : undefined;
       const id = responseId(message);
@@ -34928,8 +36317,8 @@ function isExtensionNotification(message) {
     return false;
   return message.method !== methods.client.session.update && message.method !== methods.client.elicitation.complete && message.method !== methods.protocol.cancelRequest;
 }
-function elicitationRequestId(message) {
-  if (!("method" in message) || message.method !== methods.client.elicitation.create || !("id" in message))
+function requestIdFor(message, method) {
+  if (!("method" in message) || message.method !== method || !("id" in message))
     return;
   return message.id;
 }
@@ -34947,8 +36336,200 @@ function promptRequestOwner(message) {
     sessionId
   } : undefined;
 }
+function isOpenClawAcpAgent(agentCommand, agentArgv, agentName) {
+  if (agentName === "openclaw-acp")
+    return true;
+  const { command, args } = resolveAgentCommandParts(agentCommand, agentArgv);
+  return basenameToken(command) === "openclaw" && args.includes("acp");
+}
+function openClawResumeMeta(sessionId, agentCommand, agentArgv) {
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(sessionId);
+  const { args } = resolveAgentCommandParts(agentCommand, agentArgv);
+  const explicitRouting = args.some((arg) => /^--session(?:-label)?(?:=|$)/u.test(arg));
+  return {
+    ...!(isUuid && explicitRouting) ? { sessionKey: isUuid ? `acp-bridge:${sessionId}` : sessionId } : {},
+    requireExisting: true
+  };
+}
+function hasStaleWindowsParent(identity, parent) {
+  return identity.birth.kind === "windows-creation" && (parent?.birth.kind !== "windows-creation" || parent.birth.value > identity.birth.value);
+}
+function includeProcessDescendants(table, owned) {
+  let expanded;
+  do {
+    expanded = false;
+    for (const identity of table.values()) {
+      if (hasStaleWindowsParent(identity, table.get(identity.parentPid)))
+        continue;
+      if (owned.has(identity.parentPid) && !owned.has(identity.pid)) {
+        owned.add(identity.pid);
+        expanded = true;
+      }
+    }
+  } while (expanded);
+}
+var ProcessDescendants = class {
+  child;
+  identities = /* @__PURE__ */ new Map;
+  rootBirth;
+  pending;
+  retired = false;
+  failedRootObservation = false;
+  unresolvedOwnership = false;
+  ownProcessGroup;
+  captureGroupAfterExit;
+  groupExitedAt;
+  onRootExit = () => {
+    this.groupExitedAt = process.platform === "linux" ? readLinuxExitClock() ?? null : Date.now();
+  };
+  constructor(child, options = {}) {
+    this.child = child;
+    this.ownProcessGroup = process.platform !== "win32" && Boolean(options.ownProcessGroup);
+    this.captureGroupAfterExit = this.ownProcessGroup && isChildProcessRunning(child);
+    if (this.ownProcessGroup)
+      child.once("exit", this.onRootExit);
+  }
+  capture(timeoutMs = PROCESS_HELPER_TIMEOUT_MS) {
+    if (this.retired)
+      return Promise.resolve(true);
+    this.pending ??= this.readSnapshot(timeoutMs).finally(() => {
+      this.pending = undefined;
+    });
+    return this.pending;
+  }
+  async readSnapshot(timeoutMs) {
+    const deadline = performance.now() + timeoutMs;
+    const rootWasRunning = isChildProcessRunning(this.child);
+    const captureRootGroup = rootWasRunning || this.captureGroupAfterExit;
+    if (!rootWasRunning)
+      this.captureGroupAfterExit = false;
+    try {
+      const table = await readProcessTable(timeoutMs, undefined, this.requiredSnapshotPids(rootWasRunning));
+      if (!this.retired) {
+        table.delete(1);
+        table.delete(process.pid);
+        this.refresh(table, captureRootGroup);
+        if (this.captureGroupAfterExit && !isChildProcessRunning(this.child))
+          return await this.readSnapshot(Math.max(1, deadline - performance.now()));
+      }
+      return true;
+    } catch {
+      this.recordSnapshotFailure(captureRootGroup);
+      return false;
+    }
+  }
+  recordSnapshotFailure(captureRootGroup) {
+    if (isChildProcessRunning(this.child)) {
+      this.failedRootObservation = true;
+      return;
+    }
+    if (captureRootGroup)
+      this.unresolvedOwnership = true;
+    this.captureGroupAfterExit = false;
+  }
+  requiredSnapshotPids(rootWasRunning) {
+    return [...this.identities.keys(), ...rootWasRunning && this.child.pid ? [this.child.pid] : []];
+  }
+  refresh(table, rootWasRunning) {
+    this.verifyScope(table);
+    const owned = /* @__PURE__ */ new Set;
+    for (const [pid, identity] of this.identities) {
+      const observed = table.get(pid);
+      if (observed && compareProcessBirthIdentity(identity.birth, observed.birth) === "matching")
+        owned.add(pid);
+    }
+    this.includeRoot(table, owned);
+    if (owned.has(this.child.pid ?? 0)) {
+      this.failedRootObservation = false;
+      this.unresolvedOwnership = false;
+    }
+    if (this.ownProcessGroup)
+      this.includeProcessGroup(table, owned, rootWasRunning);
+    includeProcessDescendants(table, owned);
+    owned.delete(this.child.pid ?? 0);
+    this.identities = new Map([...table].filter(([pid]) => owned.has(pid)));
+  }
+  verifyScope(table) {
+    const expected = this.rootBirth ?? this.identities.values().next().value?.birth;
+    const observation = table.values().next().value?.birth;
+    if (expected && observation && compareProcessBirthIdentity(expected, observation) === "unknown")
+      throw new Error("Descendant process scope changed");
+  }
+  includeRoot(table, owned) {
+    const root = this.child.pid;
+    const rootIdentity = root && table.get(root);
+    if (rootIdentity && isChildProcessRunning(this.child)) {
+      this.rootBirth ??= rootIdentity.birth;
+      if (compareProcessBirthIdentity(this.rootBirth, rootIdentity.birth) === "matching")
+        owned.add(rootIdentity.pid);
+    }
+  }
+  includeProcessGroup(table, owned, rootWasRunning) {
+    const root = this.child.pid;
+    if (!root || !(rootWasRunning || [...owned].some((pid) => table.get(pid)?.groupPid === root)))
+      return;
+    this.unresolvedOwnership = !this.admitGroupMembers(table, owned, root);
+    if (!this.unresolvedOwnership)
+      this.failedRootObservation = false;
+  }
+  admitGroupMembers(table, owned, groupPid) {
+    let verified = true;
+    for (const identity of table.values()) {
+      if (identity.groupPid !== groupPid)
+        continue;
+      const beforeExit = this.startedBeforeRootExit(identity);
+      if (beforeExit === undefined)
+        verified = false;
+      else if (beforeExit)
+        owned.add(identity.pid);
+    }
+    return verified;
+  }
+  startedBeforeRootExit(identity) {
+    const cutoff = this.groupExitedAt;
+    if (cutoff === undefined)
+      return true;
+    if (cutoff === null)
+      return;
+    if (identity.birth.kind !== "linux-proc")
+      return typeof cutoff === "number" ? Date.parse(identity.birth.value) <= cutoff : undefined;
+    if (typeof cutoff === "number" || identity.birth.timeNamespace !== cutoff.timeNamespace || !identity.clockTicksPerSecond)
+      return;
+    return BigInt(identity.birth.startTicks) * 100n < (cutoff.centiseconds + 1n) * identity.clockTicksPerSecond;
+  }
+  async signal(signal, timeoutMs) {
+    if (!await this.capture(timeoutMs) || this.retired)
+      return;
+    for (const pid of this.identities.keys())
+      try {
+        process.kill(pid, signal);
+      } catch {}
+  }
+  hasTrackedProcesses() {
+    return this.identities.size > 0;
+  }
+  hasUnresolvedOwnership() {
+    return this.unresolvedOwnership || !this.ownProcessGroup && this.failedRootObservation && !isChildProcessRunning(this.child);
+  }
+  async waitForExit(timeoutMs) {
+    const deadline = performance.now() + timeoutMs;
+    do {
+      if (!await this.capture(Math.max(1, deadline - performance.now())))
+        return false;
+      if (this.identities.size === 0)
+        return true;
+      await setTimeout$1(Math.min(100, Math.max(0, deadline - performance.now())));
+    } while (performance.now() < deadline);
+    return false;
+  }
+  retire() {
+    this.retired = true;
+    this.child.off("exit", this.onRootExit);
+    this.identities.clear();
+  }
+};
 var SESSION_CONTROL_UNSUPPORTED_ACP_CODES = /* @__PURE__ */ new Set([-32601, -32602]);
-function asRecord$1(value) {
+function asRecord$2(value) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return;
   return value;
@@ -34958,11 +36539,11 @@ function isLikelySessionControlUnsupportedError(acp) {
     return true;
   if (acp.code !== -32603)
     return false;
-  const details = asRecord$1(acp.data)?.details;
+  const details = asRecord$2(acp.data)?.details;
   return typeof details === "string" && details.toLowerCase().includes("invalid params");
 }
 function formatSessionControlAcpSummary(acp) {
-  const data = asRecord$1(acp.data);
+  const data = asRecord$2(acp.data);
   for (const value of [data?.details, data?.message])
     if (typeof value === "string" && value.trim().length > 0)
       return `${value.trim()} (ACP ${acp.code}, adapter reported "${acp.message}")`;
@@ -34978,9 +36559,108 @@ function maybeWrapSessionControlError(method, error, context) {
   wrapped.acp = acp;
   return wrapped;
 }
+var SESSION_STEERING_METHOD = "_session/steering";
+var PROMPT_STEERING_RELEASE = [
+  1,
+  5,
+  25
+];
+function isRecord2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function parseAntigravityVersion(version) {
+  const match = /^(?:v|agy_acp_server_)?(\d+)\.(\d+)\.(\d+)/.exec(version?.trim() ?? "");
+  return match ? [
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3])
+  ] : undefined;
+}
+function isAtLeast(version, release) {
+  const index = version.findIndex((part, position) => part !== release[position]);
+  return index === -1 || version[index] > release[index];
+}
+function isAntigravityAgent(facts) {
+  return isRecord2(facts.agentCapabilities?._meta?.antigravity) || (facts.agentInfo?.version?.trim().startsWith("agy_acp_server_") ?? false);
+}
+function advertisesSteeringRequest(facts) {
+  const steering = facts._meta?.steering;
+  return isRecord2(steering) && steering.supported === true;
+}
+function steersWithPrompt(facts) {
+  const version = parseAntigravityVersion(facts.agentInfo?.version);
+  return version !== undefined && isAntigravityAgent(facts) && isAtLeast(version, PROMPT_STEERING_RELEASE);
+}
+function resolveSteeringMethod(facts) {
+  if (!facts)
+    return;
+  if (advertisesSteeringRequest(facts))
+    return SESSION_STEERING_METHOD;
+  return steersWithPrompt(facts) ? "session/prompt" : undefined;
+}
+var TerminalOutput = class {
+  buffer = Buffer.alloc(0);
+  end = 0;
+  truncated = false;
+  limit;
+  constructor(limit) {
+    this.limit = Number.isNaN(limit) ? Infinity : limit;
+  }
+  append(chunk) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (bytes.length === 0)
+      return;
+    this.reserve(bytes.length);
+    this.truncated ||= this.end + bytes.length > this.limit;
+    if (bytes.length >= this.limit) {
+      this.end = bytes.copy(this.buffer, 0, bytes.length - this.limit);
+      return;
+    }
+    const copied = bytes.copy(this.buffer, this.end);
+    this.end += copied;
+    if (copied < bytes.length)
+      this.end = bytes.copy(this.buffer, 0, copied);
+  }
+  reserve(incoming) {
+    const needed = this.end + incoming;
+    if (needed <= this.buffer.length || this.buffer.length === this.limit)
+      return;
+    const capacity = Math.min(this.limit, Math.max(needed, this.buffer.length * 2));
+    const next = Buffer.alloc(capacity);
+    if (incoming < this.limit)
+      this.buffer.copy(next, 0, 0, this.end);
+    this.buffer = next;
+  }
+  read() {
+    if (!this.truncated)
+      return this.buffer.toString("utf8", 0, this.end);
+    if (this.end < this.buffer.length) {
+      const split = this.buffer.length - this.end;
+      if (this.end <= split) {
+        const prefix = Buffer.from(this.buffer.subarray(0, this.end));
+        this.buffer.copyWithin(0, this.end);
+        this.buffer.set(prefix, split);
+      } else {
+        const suffix = Buffer.from(this.buffer.subarray(this.end));
+        this.buffer.copyWithin(split, 0, this.end);
+        this.buffer.set(suffix);
+      }
+      this.end = this.buffer.length;
+    }
+    let start = 0;
+    while (start < this.buffer.length && (this.buffer[start] & 192) === 128)
+      start++;
+    return this.buffer.toString("utf8", start);
+  }
+  clear() {
+    this.buffer = Buffer.alloc(0);
+    this.end = 0;
+    this.truncated = false;
+  }
+};
 var DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES = 65536;
 var DEFAULT_KILL_GRACE_MS = 1500;
-function nowIso() {
+function nowIso$1() {
   return (/* @__PURE__ */ new Date()).toISOString();
 }
 function toCommandLine(command, args) {
@@ -35023,16 +36703,6 @@ function resolveTerminalOutputLimit(requested, ceiling) {
 function createTerminalDescendants(proc, killProcessGroup) {
   return process.platform === "win32" && killProcessGroup ? undefined : new ProcessDescendants(proc, { ownProcessGroup: true });
 }
-function trimToUtf8Boundary(buffer, limit) {
-  if (limit <= 0)
-    return Buffer.alloc(0);
-  let start = Math.max(0, buffer.length - limit);
-  while (start < buffer.length && (buffer[start] & 192) === 128)
-    start += 1;
-  if (start >= buffer.length)
-    return Buffer.alloc(0);
-  return buffer.subarray(start);
-}
 async function defaultConfirmExecute(commandLine, signal) {
   return await promptForPermission({
     prompt: `
@@ -35043,13 +36713,24 @@ async function defaultConfirmExecute(commandLine, signal) {
 function canPromptForPermission() {
   return process.stdin.isTTY && process.stderr.isTTY;
 }
-function waitMs2(ms) {
+function waitMs$1(ms) {
   return new Promise((resolve) => {
     setTimeout(resolve, Math.max(0, ms));
   });
 }
+function attachTerminalOutput(proc, appendOutput) {
+  if (!proc.stdout || !proc.stderr)
+    throw new Error("ACP terminal must be spawned with piped stdout/stderr");
+  proc.stdout.on("data", appendOutput).on("error", onStreamError);
+  proc.stderr.on("data", appendOutput).on("error", onStreamError);
+}
+function assertCreationActive(creation) {
+  if (creation.abandoned)
+    throw new Error("ACP terminal shutdown finished before this terminal started");
+}
 function onStreamError() {}
 var TerminalManager = class {
+  launchProcess;
   cwd;
   inheritedEnv;
   permissionMode;
@@ -35062,7 +36743,8 @@ var TerminalManager = class {
   outputCeilingBytes;
   terminals = /* @__PURE__ */ new Map;
   creations = /* @__PURE__ */ new Map;
-  constructor(options) {
+  constructor(options, launchProcess = launchLocalProcess) {
+    this.launchProcess = launchProcess;
     this.outputCeilingBytes = readTerminalOutputCeiling();
     this.cwd = options.cwd;
     this.inheritedEnv = options.inheritedEnv;
@@ -35095,7 +36777,7 @@ var TerminalManager = class {
       method: "terminal/create",
       status: "running",
       summary,
-      timestamp: nowIso()
+      timestamp: nowIso$1()
     });
     try {
       const approved = await this.isExecuteApproved(commandLine, authority?.signal);
@@ -35105,7 +36787,8 @@ var TerminalManager = class {
       const outputByteLimit = resolveTerminalOutputLimit(params.outputByteLimit, this.outputCeilingBytes);
       const { proc, spawnCommand } = await spawnTerminalProcess(params, {
         cwd: this.cwd,
-        inheritedEnv: this.inheritedEnv
+        inheritedEnv: this.inheritedEnv,
+        launchProcess: this.launchProcess
       }, authority);
       let resolveExit = () => {};
       const exitPromise = new Promise((resolve) => {
@@ -35117,27 +36800,12 @@ var TerminalManager = class {
         descendantPids: /* @__PURE__ */ new Set,
         descendants: createTerminalDescendants(proc, spawnCommand.killProcessGroup),
         processHelperTimeoutMs: this.processHelperTimeoutMs,
-        output: Buffer.alloc(0),
-        truncated: false,
-        outputByteLimit,
+        output: new TerminalOutput(outputByteLimit),
         exitCode: undefined,
         signal: undefined,
         exitPromise,
         resolveExit
       };
-      const appendOutput = (chunk) => {
-        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (bytes.length === 0)
-          return;
-        terminal.output = Buffer.concat([terminal.output, bytes]);
-        terminal.truncated ||= terminal.output.length > terminal.outputByteLimit;
-        if (terminal.truncated)
-          terminal.output = trimToUtf8Boundary(terminal.output, terminal.outputByteLimit);
-      };
-      proc.stdout.on("data", appendOutput);
-      proc.stderr.on("data", appendOutput);
-      proc.stdout.on("error", onStreamError);
-      proc.stderr.on("error", onStreamError);
       proc.once("exit", (exitCode, signal) => {
         terminal.exitCode = exitCode;
         terminal.signal = signal;
@@ -35154,8 +36822,10 @@ var TerminalManager = class {
       const terminalId = randomUUID10();
       this.terminals.set(terminalId, terminal);
       try {
+        attachTerminalOutput(proc, (chunk) => terminal.output.append(chunk));
         await terminal.descendants?.capture(terminal.processHelperTimeoutMs);
         assertControlAuthority(authority);
+        assertCreationActive(creation);
       } catch (error) {
         try {
           await this.releaseTerminal({
@@ -35173,7 +36843,7 @@ var TerminalManager = class {
         status: "completed",
         summary,
         details: `terminalId=${terminalId}`,
-        timestamp: nowIso()
+        timestamp: nowIso$1()
       });
       return { terminalId };
     } catch (error) {
@@ -35183,7 +36853,7 @@ var TerminalManager = class {
         status: "failed",
         summary,
         details: message,
-        timestamp: nowIso()
+        timestamp: nowIso$1()
       });
       throw error;
     }
@@ -35197,11 +36867,11 @@ var TerminalManager = class {
       method: "terminal/output",
       status: "completed",
       summary: `terminal/output: ${params.terminalId}`,
-      timestamp: nowIso()
+      timestamp: nowIso$1()
     });
     return {
-      output: terminal.output.toString("utf8"),
-      truncated: terminal.truncated,
+      output: terminal.output.read(),
+      truncated: terminal.output.truncated,
       exitStatus: hasExitStatus ? {
         exitCode: terminal.exitCode ?? null,
         signal: terminal.signal ?? null
@@ -35218,7 +36888,7 @@ var TerminalManager = class {
       status: "completed",
       summary: `terminal/wait_for_exit: ${params.terminalId}`,
       details: `exitCode=${response.exitCode ?? "null"}, signal=${response.signal ?? "null"}`,
-      timestamp: nowIso()
+      timestamp: nowIso$1()
     });
     return response;
   }
@@ -35231,7 +36901,7 @@ var TerminalManager = class {
       method: "terminal/kill",
       status: "running",
       summary,
-      timestamp: nowIso()
+      timestamp: nowIso$1()
     });
     try {
       await this.killProcess(terminal);
@@ -35239,7 +36909,7 @@ var TerminalManager = class {
         method: "terminal/kill",
         status: "completed",
         summary,
-        timestamp: nowIso()
+        timestamp: nowIso$1()
       });
       return {};
     } catch (error) {
@@ -35249,7 +36919,7 @@ var TerminalManager = class {
         status: "failed",
         summary,
         details: message,
-        timestamp: nowIso()
+        timestamp: nowIso$1()
       });
       throw error;
     }
@@ -35260,7 +36930,7 @@ var TerminalManager = class {
       method: "terminal/release",
       status: "running",
       summary,
-      timestamp: nowIso()
+      timestamp: nowIso$1()
     });
     const terminal = this.getTerminal(params.terminalId);
     if (!terminal) {
@@ -35269,7 +36939,7 @@ var TerminalManager = class {
         status: "completed",
         summary,
         details: "already released",
-        timestamp: nowIso()
+        timestamp: nowIso$1()
       });
       return {};
     }
@@ -35277,15 +36947,15 @@ var TerminalManager = class {
       await this.killProcess(terminal);
       await terminal.exitPromise.catch(() => {});
       terminal.descendants?.retire();
-      terminal.process.stdout.destroy();
-      terminal.process.stderr.destroy();
-      terminal.output = Buffer.alloc(0);
+      terminal.process.stdout?.destroy();
+      terminal.process.stderr?.destroy();
+      terminal.output.clear();
       this.terminals.delete(params.terminalId);
       this.emitOperation({
         method: "terminal/release",
         status: "completed",
         summary,
-        timestamp: nowIso()
+        timestamp: nowIso$1()
       });
       return {};
     } catch (error) {
@@ -35295,14 +36965,17 @@ var TerminalManager = class {
         status: "failed",
         summary,
         details: message,
-        timestamp: nowIso()
+        timestamp: nowIso$1()
       });
       throw error;
     }
   }
   async shutdown() {
     const creations = [...this.creations];
-    await Promise.allSettled(creations.map(([pending]) => pending));
+    const budget = new AbortController;
+    if (!await Promise.race([Promise.allSettled(creations.map(([pending]) => pending)).then(() => true), setTimeout$1(8000, false, { signal: budget.signal })]).finally(() => budget.abort()))
+      for (const [, creation] of creations)
+        creation.abandoned = true;
     const results = await Promise.allSettled(Array.from(this.terminals.keys(), (terminalId) => this.releaseTerminal({
       terminalId,
       sessionId: "shutdown"
@@ -35386,7 +37059,7 @@ var TerminalManager = class {
       const remaining = deadline - performance.now();
       if (remaining <= 0)
         return false;
-      await waitMs2(Math.min(25, remaining));
+      await waitMs$1(Math.min(25, remaining));
     }
     return true;
   }
@@ -35399,7 +37072,7 @@ async function spawnTerminalProcess(params, context, authority) {
       spawnCommand: directCommand
     };
   } catch (error) {
-    const fallbackCommand = params.args === undefined && isNotFoundSpawnError(error) ? buildTerminalFallbackSpawnCommand(params.command, params.cwd ?? context.cwd) : undefined;
+    const fallbackCommand = params.args === undefined && isShellFallbackSpawnError(error) ? buildTerminalFallbackSpawnCommand(params.command, params.cwd ?? context.cwd) : undefined;
     if (!fallbackCommand)
       throw error;
     return {
@@ -35415,7 +37088,7 @@ async function spawnAndWait(spawnCommand, params, context, authority) {
   assertControlAuthority(authority);
   let proc;
   try {
-    proc = spawn2(spawnCommand.command, spawnCommand.args, spawnOptions);
+    proc = context.launchProcess(spawnCommand.command, spawnCommand.args, spawnOptions);
     await waitForSpawn(proc);
   } catch (error) {
     throw describeSpawnEnoent(error, "", {
@@ -35426,8 +37099,14 @@ async function spawnAndWait(spawnCommand, params, context, authority) {
   }
   return proc;
 }
-function isNotFoundSpawnError(error) {
-  return error instanceof Error && error.code === "ENOENT";
+var SHELL_FALLBACK_SPAWN_ERROR_CODES = /* @__PURE__ */ new Set([
+  "ENOENT",
+  "ENAMETOOLONG",
+  "ENOTDIR"
+]);
+function isShellFallbackSpawnError(error) {
+  const code = error instanceof Error ? error.code : undefined;
+  return typeof code === "string" && SHELL_FALLBACK_SPAWN_ERROR_CODES.has(code);
 }
 function buildTerminalFallbackSpawnCommand(command, cwd, platform = process.platform) {
   if (commandPathExists(command, cwd))
@@ -35446,8 +37125,8 @@ function hasWindowsShellSyntax(command) {
 function commandPathExists(command, cwd) {
   if (!/[\\/]/u.test(command))
     return false;
-  const resolvedPath = path71.isAbsolute(command) ? command : path71.resolve(cwd, command);
-  return fs72.existsSync(resolvedPath);
+  const resolvedPath = path72.isAbsolute(command) ? command : path72.resolve(cwd, command);
+  return fs73.existsSync(resolvedPath);
 }
 async function listDescendantPids(rootPid, timeoutMs) {
   let output;
@@ -35624,8 +37303,13 @@ function toReconnectedSessionResult(response) {
       response
     }),
     configOptionsPresent: configOptions !== undefined,
-    legacyModelMetadataPresent: hasResponseField(response, "models")
+    legacyModelMetadataPresent: hasResponseField(response, "models"),
+    currentModeId: readReportedModeId(response)
   };
+}
+function readReportedModeId(response) {
+  const modeId = response?.modes?.currentModeId;
+  return typeof modeId === "string" && modeId.trim() ? modeId.trim() : undefined;
 }
 function snapshotPermissionPolicy(policy) {
   if (!policy)
@@ -35659,14 +37343,18 @@ function cancelledPermissionResponse() {
   return { outcome: { outcome: "cancelled" } };
 }
 var AcpClient = class {
+  launchProcess;
   options;
   connection;
   agent;
   agentDescendants = /* @__PURE__ */ new WeakMap;
   agentCleanups = /* @__PURE__ */ new WeakMap;
+  pendingSpawns = /* @__PURE__ */ new WeakMap;
   commandProbes = /* @__PURE__ */ new Set;
   initResult;
+  mcpSkipWarnedFor;
   loadedSessionId;
+  loadedModelControl;
   eventHandlers;
   permissionStats = {
     requested: 0,
@@ -35693,6 +37381,7 @@ var AcpClient = class {
   promptPermissionFailures = /* @__PURE__ */ new Map;
   pendingConnectionRequests = /* @__PURE__ */ new Set;
   constructor(options) {
+    this.launchProcess = options.launchProcess ?? launchLocalProcess;
     this.options = {
       ...options,
       cwd: asAbsoluteCwd(options.cwd),
@@ -35726,7 +37415,7 @@ var AcpClient = class {
       onOperation: (operation) => {
         this.eventHandlers.onClientOperation?.(operation);
       }
-    });
+    }, this.launchProcess);
   }
   get initializeResult() {
     return this.initResult;
@@ -35758,6 +37447,9 @@ var AcpClient = class {
   }
   supportsListSessions() {
     return Boolean(this.initResult?.agentCapabilities?.sessionCapabilities?.list);
+  }
+  supportsForkSession() {
+    return Boolean(this.initResult?.agentCapabilities?.sessionCapabilities?.fork);
   }
   setEventHandlers(handlers) {
     this.eventHandlers = { ...handlers };
@@ -35797,6 +37489,9 @@ var AcpClient = class {
   }
   hasReusableSession(sessionId) {
     return this.hasLiveConnection() && this.loadedSessionId === sessionId;
+  }
+  liveModelConfigId(sessionId) {
+    return this.hasReusableSession(sessionId) && this.loadedModelControl?.sessionId === sessionId ? this.loadedModelControl.configId : undefined;
   }
   hasActivePrompt(sessionId) {
     if (!this.activePrompt)
@@ -35848,7 +37543,7 @@ var AcpClient = class {
     });
     const startupFailure = this.createStartupFailureWatcher(child, startupStderr);
     try {
-      await this.admitAndObserveSpawnedProcess(child, startedProcess);
+      await this.admitAndObserveSpawnedProcess(child, startedProcess, authority);
       const admissionExit = startupFailure.getError();
       if (admissionExit)
         throw admissionExit;
@@ -35897,8 +37592,9 @@ var AcpClient = class {
   async resolveAgentLaunchPlan(epoch, authority) {
     const configuredCommand = resolveAgentCommandParts(this.options.agentCommand, this.options.agentArgv);
     const resolvedBuiltInLaunch = resolveBuiltInAgentLaunch(this.options.agentCommand);
-    const spawnCommand = resolvedBuiltInLaunch?.command ?? configuredCommand.command;
     const spawnOptions = buildAgentSpawnOptions(this.options.cwd, this.options.authCredentials, this.options.sessionOptions?.env, this.options.agentProcessEnv, this.inheritedEnvPolicy());
+    const launchCommand = resolvedBuiltInLaunch ?? resolvePreferredInstalledAgentCommand(configuredCommand, (command) => resolvePreferredExecutable(command, spawnOptions)) ?? configuredCommand;
+    const spawnCommand = launchCommand.command;
     const commandContext = {
       env: spawnOptions.env,
       readOutput: async (command, args, timeoutMs, diagnostic = false) => {
@@ -35916,7 +37612,7 @@ var AcpClient = class {
         }
       }
     };
-    let args = resolvedBuiltInLaunch?.args ?? configuredCommand.args;
+    let args = [...launchCommand.args];
     args = await resolveGeminiCommandArgs(spawnCommand, args, commandContext);
     if (isQoderAcpCommand(spawnCommand, args))
       args = buildQoderAcpCommandArgs(args, this.options);
@@ -35982,11 +37678,19 @@ var AcpClient = class {
     assertControlAuthority(authority);
     let spawnedChild;
     try {
-      spawnedChild = spawn2(launch.command, [...launch.args], {
+      spawnedChild = this.launchProcess(launch.command, [...launch.args], {
         ...plan.spawnOptions,
         windowsVerbatimArguments: prepared.windowsVerbatimArguments
       });
       await waitForSpawn(spawnedChild);
+      this.agentDescendants.set(spawnedChild, new ProcessDescendants(spawnedChild));
+      const child = requireAgentStdio(spawnedChild);
+      if (child.pid === undefined)
+        throw new Error("spawned agent process did not expose a PID");
+      return {
+        child,
+        process: this.startedProcess(launch, child.pid)
+      };
     } catch (error) {
       const spawnError = new AgentSpawnError(this.options.agentCommand, error, {
         command: launch.command,
@@ -35994,21 +37698,10 @@ var AcpClient = class {
         env: plan.spawnOptions.env
       });
       this.notifyProcessSpawnFailure(launch, spawnError);
+      if (spawnedChild)
+        await this.terminateAgentProcess(spawnedChild);
       throw spawnError;
     }
-    const child = requireAgentStdio(spawnedChild);
-    this.agentDescendants.set(child, new ProcessDescendants(child));
-    const pid = child.pid;
-    if (pid === undefined) {
-      const spawnError = new AgentSpawnError(this.options.agentCommand, /* @__PURE__ */ new Error("spawned agent process did not expose a PID"));
-      this.notifyProcessSpawnFailure(launch, spawnError);
-      await this.terminateAgentProcess(child);
-      throw spawnError;
-    }
-    return {
-      child,
-      process: this.startedProcess(launch, pid)
-    };
   }
   assertCommandProbeActive(epoch, authority) {
     assertControlAuthority(authority);
@@ -36029,7 +37722,7 @@ var AcpClient = class {
     }
     let child;
     try {
-      child = spawn2(launch.command, [...launch.args], {
+      child = this.launchProcess(launch.command, [...launch.args], {
         cwd: options.cwd,
         env: options.env,
         stdio: [
@@ -36051,10 +37744,12 @@ var AcpClient = class {
     }
     this.commandProbes.add(child);
     this.agentDescendants.set(child, new ProcessDescendants(child, { ownProcessGroup: true }));
+    const spawned = waitForSpawn(child);
+    this.pendingSpawns.set(child, spawned.catch(() => {}));
     const capture = captureCommandProbeOutput(child, timeoutMs, () => this.terminateAgentProcess(child));
     try {
       try {
-        await waitForSpawn(child);
+        await spawned;
       } catch (error) {
         this.notifyProcessSpawnFailure(launch, new AgentSpawnError(command, error, {
           command: launch.command,
@@ -36084,9 +37779,10 @@ var AcpClient = class {
       }
     }
   }
-  async admitAndObserveSpawnedProcess(child, process2) {
+  async admitAndObserveSpawnedProcess(child, process2, authority) {
     await this.admitSpawnedProcess(child, (barrier) => this.attachAgentLifecycleObservers(child, process2, barrier), async () => {
       await this.options.processLifecycle?.onSpawned?.(process2);
+      assertControlAuthority(authority);
     });
   }
   async admitSpawnedProcess(child, observe, admit) {
@@ -36173,7 +37869,9 @@ var AcpClient = class {
     throw normalizedError;
   }
   createTappedStream(base) {
+    const { command } = resolveAgentCommandParts(this.options.agentCommand, this.options.agentArgv);
     return observeAcpStream(base, {
+      normalizeInbound: (message) => normalizeCodeBuddyPermissionRequest(message, command, this.initResult?.agentInfo?.name),
       onMessage: (direction, message) => {
         this.eventHandlers.onAcpOutputMessage?.(direction, message);
         this.eventHandlers.onAcpMessage?.(direction, message);
@@ -36184,9 +37882,26 @@ var AcpClient = class {
       onPromptRequestWritten: (active, owner) => this.onPromptRequestWritten(active, owner)
     });
   }
+  isOpenClawAgent() {
+    return isOpenClawAcpAgent(this.options.agentCommand, this.options.agentArgv, this.initResult?.agentInfo?.name);
+  }
+  sessionMcpServers() {
+    const agentCapabilities = this.initResult?.agentCapabilities;
+    const servers = this.options.mcpServers ?? [];
+    const supported = servers.filter((server) => !("type" in server) || acceptsMcpTransport(agentCapabilities, server.type));
+    const skipped = servers.flatMap((server) => "type" in server && !supported.includes(server) ? [`${server.name} (${server.type})`] : []);
+    if (skipped.length > 0 && this.mcpSkipWarnedFor !== this.initResult) {
+      this.mcpSkipWarnedFor = this.initResult;
+      if (!this.options.suppressSdkConsoleErrors)
+        process.stderr.write(`[acpx] Skipped MCP servers whose transport the agent did not advertise: ${skipped.join(", ")}
+`);
+    }
+    return supported;
+  }
   sessionMeta() {
     const { command, args } = resolveAgentCommandParts(this.options.agentCommand, this.options.agentArgv);
-    return buildClaudeCodeOptionsMeta(this.options.sessionOptions, isClaudeAcpCommand(command, args));
+    const meta = buildClaudeCodeOptionsMeta(this.options.sessionOptions, isClaudeAcpCommand(command, args));
+    return advertisesAntigravitySystemPromptAppend(this.initResult?.agentCapabilities?._meta) ? withAntigravitySystemPrompt(meta, this.options.sessionOptions?.systemPrompt) : meta;
   }
   async createSession(cwd = this.options.cwd, authority) {
     assertControlAuthority(authority);
@@ -36198,7 +37913,7 @@ var AcpClient = class {
     try {
       const createPromise = this.runConnectionRequest(() => connection.agent.request(methods.agent.session.new, {
         cwd: sessionCwd,
-        mcpServers: this.options.mcpServers ?? [],
+        mcpServers: this.sessionMcpServers(),
         _meta: this.sessionMeta()
       }), authority);
       result = claudeAcp ? await withTimeout2(createPromise, resolveClaudeAcpSessionCreateTimeoutMs()) : await createPromise;
@@ -36216,6 +37931,10 @@ var AcpClient = class {
       configOptions,
       response: result
     });
+    this.loadedModelControl = {
+      sessionId: result.sessionId,
+      configId: models?.configId
+    };
     await this.captureAgentDescendants(this.agent);
     return {
       sessionId: result.sessionId,
@@ -36231,6 +37950,8 @@ var AcpClient = class {
     return await this.loadSessionWithOptions(sessionId, cwd, {});
   }
   async loadSessionWithOptions(sessionId, cwd = this.options.cwd, options = {}) {
+    if (this.isOpenClawAgent())
+      return await this.resumeSession(sessionId, cwd, options.authority);
     const connection = this.getConnection();
     const sessionCwd = await resolveAgentSessionCwd(cwd, this.options.agentCommand);
     assertControlAuthority(options.authority);
@@ -36241,7 +37962,7 @@ var AcpClient = class {
       response = await this.runConnectionRequest(() => connection.agent.request(methods.agent.session.load, {
         sessionId,
         cwd: sessionCwd,
-        mcpServers: this.options.mcpServers ?? [],
+        mcpServers: this.sessionMcpServers(),
         _meta: this.sessionMeta()
       }), options.authority);
       await this.waitForSessionUpdateDrain(options.replayIdleMs ?? REPLAY_IDLE_MS, options.replayDrainTimeoutMs ?? REPLAY_DRAIN_TIMEOUT_MS);
@@ -36250,30 +37971,43 @@ var AcpClient = class {
     }
     this.loadedSessionId = sessionId;
     const result = toReconnectedSessionResult(response);
+    this.loadedModelControl = {
+      sessionId,
+      configId: result.models?.configId
+    };
     await this.captureAgentDescendants(this.agent);
     return result;
   }
   async resumeSession(sessionId, cwd = this.options.cwd, authority) {
     assertControlAuthority(authority);
+    const openClaw = this.isOpenClawAgent();
+    if (openClaw && !this.supportsResumeSession())
+      throw new Error("OpenClaw recovery requires session/resume support; update OpenClaw before resuming this session.");
     const connection = this.getConnection();
     const sessionCwd = await resolveAgentSessionCwd(cwd, this.options.agentCommand);
     const response = await this.runConnectionRequest(() => connection.agent.request(methods.agent.session.resume, {
       sessionId,
       cwd: sessionCwd,
-      mcpServers: this.options.mcpServers ?? [],
-      _meta: this.sessionMeta()
+      mcpServers: this.sessionMcpServers(),
+      _meta: openClaw ? {
+        ...this.sessionMeta(),
+        ...openClawResumeMeta(sessionId, this.options.agentCommand, this.options.agentArgv)
+      } : this.sessionMeta()
     }), authority);
     this.loadedSessionId = sessionId;
     const result = toReconnectedSessionResult(response);
+    this.loadedModelControl = {
+      sessionId,
+      configId: result.models?.configId
+    };
     await this.captureAgentDescendants(this.agent);
     return result;
   }
-  async prompt(sessionId, prompt, onRequestWritten, onElicitation, onPermissionRequest, authority) {
+  async prompt(sessionId, prompt, onRequestWritten, onElicitation, onPermissionRequest, authority, options) {
     const connection = this.getConnection();
     const normalizedPrompt = this.normalizePromptForAgent(prompt);
-    const previousActivePrompt = this.activePrompt;
-    const replacedOwners = this.pendingPromptOwners.filter((owner) => owner.sessionId === sessionId);
-    const activePrompt = this.beginActivePrompt(sessionId, onRequestWritten, onElicitation, onPermissionRequest, authority);
+    const { steered, previousActivePrompt, replacedOwners } = this.resolvePromptSuccession(sessionId, options?.steer === true);
+    const activePrompt = this.beginActivePrompt(sessionId, onRequestWritten, onElicitation, onPermissionRequest, authority, steered);
     try {
       const promptPromise = this.runConnectionRequest(() => connection.agent.request(methods.agent.session.prompt, {
         sessionId,
@@ -36293,16 +38027,29 @@ var AcpClient = class {
       this.clearActivePrompt(activePrompt);
     }
   }
-  beginActivePrompt(sessionId, onRequestWritten, elicitationHandler, permissionHandler, authority) {
-    this.cancellingSessionIds.delete(sessionId);
+  resolvePromptSuccession(sessionId, steer) {
+    const sessionOwners = this.pendingPromptOwners.filter((owner) => owner.sessionId === sessionId);
+    if (steer)
+      return {
+        steered: sessionOwners.at(-1),
+        replacedOwners: []
+      };
+    return {
+      previousActivePrompt: this.activePrompt,
+      replacedOwners: sessionOwners
+    };
+  }
+  beginActivePrompt(sessionId, onRequestWritten, elicitationHandler, permissionHandler, authority, steered) {
+    if (!steered)
+      this.cancellingSessionIds.delete(sessionId);
     const active = {
       sessionId,
       onRequestWritten,
       authority,
       elicitationHandler,
       permissionHandler,
-      elicitationController: new AbortController,
-      requestController: new AbortController
+      elicitationController: steered?.elicitationController ?? new AbortController,
+      requestController: steered?.requestController ?? new AbortController
     };
     this.activePrompt = active;
     this.pendingPromptOwners.push(active);
@@ -36334,23 +38081,27 @@ var AcpClient = class {
   clearActivePrompt(active) {
     const pendingIndex = this.pendingPromptOwners.indexOf(active);
     const clearSession = !this.pendingPromptOwners.some((candidate, index) => index > pendingIndex && candidate.sessionId === active.sessionId);
-    if (this.activePrompt === active)
-      this.activePrompt = undefined;
     if (pendingIndex >= 0)
       this.pendingPromptOwners.splice(pendingIndex, 1);
+    const continuation = this.pendingPromptOwners.findLast((candidate) => candidate.requestController === active.requestController);
+    if (this.activePrompt === active)
+      this.activePrompt = continuation;
     let permissionController;
     if (clearSession) {
       this.cancellingSessionIds.delete(active.sessionId);
       permissionController = this.takePermissionAbortController(active.sessionId);
       this.promptPermissionFailures.delete(active.sessionId);
     }
-    active.elicitationController.abort();
-    active.requestController.abort();
+    if (!continuation) {
+      active.elicitationController.abort();
+      active.requestController.abort();
+    }
     permissionController?.abort();
   }
   normalizePromptForAgent(prompt) {
-    const normalizedPrompt = typeof prompt === "string" ? textPrompt(prompt) : prompt;
-    const unsupportedPromptContent = getUnsupportedPromptContentMessage(normalizedPrompt, this.initResult?.agentCapabilities);
+    const agentCapabilities = this.initResult?.agentCapabilities;
+    const normalizedPrompt = (typeof prompt === "string" ? textPrompt(prompt) : prompt).filter((block) => block.type !== "image" || block._meta?.["ai.openclaw/optional"] !== true || agentCapabilities?.promptCapabilities?.image === true);
+    const unsupportedPromptContent = getUnsupportedPromptContentMessage(normalizedPrompt, agentCapabilities);
     if (unsupportedPromptContent)
       throw new UnsupportedPromptContentError(unsupportedPromptContent);
     return normalizedPrompt;
@@ -36445,6 +38196,15 @@ var AcpClient = class {
     permissionController?.abort();
     await cancellation;
   }
+  async steer(sessionId, prompt, authority) {
+    const connection = this.getConnection();
+    const response = await this.runConnectionRequest(() => connection.agent.request(SESSION_STEERING_METHOD, {
+      sessionId,
+      prompt: this.normalizePromptForAgent(prompt),
+      _meta: { steering: { idleBehavior: "promptRequired" } }
+    }), authority);
+    return typeof response?.outcome === "string" ? response.outcome : undefined;
+  }
   async closeSession(sessionId) {
     const connection = this.getConnection();
     this.cancellingSessionIds.add(sessionId);
@@ -36456,6 +38216,18 @@ var AcpClient = class {
   async listSessions(params = {}) {
     const connection = this.getConnection();
     return await this.runConnectionRequest(() => connection.agent.request(methods.agent.session.list, params));
+  }
+  async forkSession(sessionId, cwd = this.options.cwd) {
+    const connection = this.getConnection();
+    const sessionCwd = await resolveAgentSessionCwd(cwd, this.options.agentCommand);
+    const response = await this.runConnectionRequest(() => connection.agent.request(methods.agent.session.fork, {
+      sessionId,
+      cwd: sessionCwd,
+      mcpServers: this.sessionMcpServers(),
+      _meta: this.sessionMeta()
+    }));
+    this.loadedSessionId = response.sessionId;
+    return response;
   }
   async requestCancelActivePrompt() {
     const active = this.activePrompt;
@@ -36536,7 +38308,8 @@ var AcpClient = class {
     } catch (error) {
       failures.push(error);
     }
-    const retired = await Promise.allSettled(owned.map((child) => this.terminateAgentProcess(child)));
+    const budget = new AbortController;
+    const retired = await Promise.allSettled(owned.map((child) => child.pid === undefined ? Promise.race([this.terminateAgentProcess(child), setTimeout$1(AGENT_CLEANUP_BUDGET_MS, undefined, { signal: budget.signal })]) : this.terminateAgentProcess(child))).finally(() => budget.abort());
     for (const result of retired)
       if (result.status === "rejected")
         failures.push(result.reason);
@@ -36568,14 +38341,16 @@ var AcpClient = class {
       this.log("could not verify agent descendants; skipping unverified process cleanup");
   }
   terminateAgentProcess(child) {
-    if (child.pid === undefined) {
-      this.agentDescendants.get(child)?.retire();
-      this.detachAgentHandles(child, true);
-      return Promise.resolve();
-    }
     let cleanup = this.agentCleanups.get(child);
     if (!cleanup) {
-      cleanup = Promise.resolve().then(() => this.cleanupAgentProcess(child));
+      cleanup = (this.pendingSpawns.get(child) ?? Promise.resolve()).then(async () => {
+        if (child.pid === undefined) {
+          this.agentDescendants.get(child)?.retire();
+          this.detachAgentHandles(child, true);
+          return;
+        }
+        await this.cleanupAgentProcess(child);
+      });
       this.agentCleanups.set(child, cleanup);
     }
     return cleanup;
@@ -36780,7 +38555,9 @@ var AcpClient = class {
   }
   isGrokBuildAcpCommand() {
     const { command, args } = resolveAgentCommandParts(this.options.agentCommand, this.options.agentArgv);
-    return command.replace(/\\/g, "/").split("/").pop()?.replace(/\.(cmd|exe|ps1)$/iu, "").toLowerCase() === "grok" && args[0] === "agent" && args[1] === "stdio";
+    const executable = command.replace(/\\/g, "/").split("/").pop()?.replace(/\.(cmd|exe|ps1)$/iu, "").toLowerCase();
+    const transport = args[1] === "--no-leader" ? args[2] : args[1];
+    return executable === "grok" && args[0] === "agent" && transport === "stdio";
   }
   async authenticateIfRequired(connection, authMethods) {
     if (authMethods.length === 0)
@@ -36801,7 +38578,7 @@ var AcpClient = class {
       return cancelledPermissionResponse();
     if (!this.hasPermissionOwner(params.sessionId))
       return this.finishPermissionRequest(params, owner, cancelledPermissionResponse());
-    if (this.initResult?.agentInfo?.name === "antigravity-acp" && params.toolCall.toolCallId.startsWith("interaction_")) {
+    if (params.toolCall.toolCallId.startsWith("interaction_")) {
       const response = this.handleModePermissionError(params.sessionId, new PermissionPromptUnavailableError("Antigravity requested a user answer. acpx cannot answer Antigravity interaction questions; continue in an interactive client."));
       return this.finishPermissionRequest(params, owner, response);
     }
@@ -36839,13 +38616,16 @@ var AcpClient = class {
       kind: "error",
       error
     })));
-    if (this.activePrompt !== active)
+    if (!this.isCurrentElicitationOwner(active))
       return cancelledElicitationResponse(ELICITATION_CANCEL_MESSAGES.inactive);
     if (!outcome || signal.aborted)
       return cancelledElicitationResponse(ELICITATION_CANCEL_MESSAGES.cancelled);
     if (outcome.kind === "error" || !isKnownElicitationResponse(outcome.response))
       return cancelledElicitationResponse(ELICITATION_CANCEL_MESSAGES.unavailable);
     return outcome.response;
+  }
+  isCurrentElicitationOwner(active) {
+    return this.activePrompt?.elicitationController === active.elicitationController;
   }
   resolveElicitationOwner(request) {
     if (!this.options.elicitationModes?.includes(request.mode))
@@ -37229,61 +39009,6 @@ var AcpClient = class {
     await this.waitForSessionUpdateDrain(options?.idleMs ?? 0, options?.timeoutMs ?? 0);
   }
 };
-function configOptionsAreAuthoritative(state) {
-  return state.model_control === "config_option";
-}
-function legacyModelState(state) {
-  if (!Array.isArray(state.available_models))
-    return;
-  return {
-    currentModelId: state.current_model_id ?? "",
-    availableModels: state.available_models.map((modelId) => ({
-      modelId,
-      name: state.available_model_names && Object.hasOwn(state.available_model_names, modelId) ? state.available_model_names[modelId] : modelId
-    }))
-  };
-}
-function advertisedModelState(state) {
-  if (!state)
-    return;
-  const configModels = modelStateFromConfigOptions(state?.config_options);
-  if (configModels)
-    return configModels;
-  if (configOptionsAreAuthoritative(state))
-    return;
-  return legacyModelState(state);
-}
-function applyAdvertisedModelState(state, models) {
-  state.current_model_id = models.currentModelId;
-  state.available_models = models.availableModels.map((model) => model.modelId);
-  state.available_model_names = Object.fromEntries(models.availableModels.map((model) => [model.modelId, model.name]));
-  state.model_control = models.configId ? "config_option" : "legacy_set_model";
-}
-function clearAdvertisedModelState(state) {
-  delete state.current_model_id;
-  delete state.available_models;
-  delete state.available_model_names;
-  delete state.model_control;
-}
-function removeModelConfigOptions(state) {
-  if (!state.config_options)
-    return;
-  state.config_options = state.config_options.filter((option) => option.category !== "model" && option.id !== "model");
-}
-function applyConfigOptionsModelState(state, configOptions) {
-  if (!Array.isArray(configOptions))
-    return;
-  const previousConfigModels = modelStateFromConfigOptions(state.config_options);
-  const preservesLegacyControl = state.model_control === "legacy_set_model" || state.model_control === undefined && previousConfigModels === undefined && legacyModelState(state) !== undefined;
-  state.config_options = structuredClone(configOptions);
-  const models = modelStateFromConfigOptions(configOptions);
-  if (models)
-    applyAdvertisedModelState(state, models);
-  else if (preservesLegacyControl)
-    state.model_control = "legacy_set_model";
-  else
-    clearAdvertisedModelState(state);
-}
 function resolveUserMessageId(value) {
   return typeof value === "string" ? value : value();
 }
@@ -37294,7 +39019,7 @@ function deepClone(value) {
     return value;
   }
 }
-function hasOwn2(source, key) {
+function hasOwn(source, key) {
   return Object.prototype.hasOwnProperty.call(source, key);
 }
 function normalizeAgentName2(value) {
@@ -37307,7 +39032,7 @@ function trimmedString(value) {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 function normalizeAvailableCommand(value) {
-  const record = asRecord(value);
+  const record = asRecord$1(value);
   if (!record)
     return;
   const name = trimmedString(record.name);
@@ -37369,27 +39094,27 @@ function resourceToUserContent(content) {
     content: content.resource.uri
   } };
 }
-function isUserMessage2(message) {
-  return typeof message === "object" && message !== null && hasOwn2(message, "User");
+function isUserMessage(message) {
+  return typeof message === "object" && message !== null && hasOwn(message, "User");
 }
-function isAgentMessage2(message) {
-  return typeof message === "object" && message !== null && hasOwn2(message, "Agent");
+function isAgentMessage(message) {
+  return typeof message === "object" && message !== null && hasOwn(message, "Agent");
 }
 function isAgentTextContent(content) {
-  return hasOwn2(content, "Text");
+  return hasOwn(content, "Text");
 }
 function isAgentThinkingContent(content) {
-  return hasOwn2(content, "Thinking");
+  return hasOwn(content, "Thinking");
 }
 function isAgentToolUseContent(content) {
-  return hasOwn2(content, "ToolUse");
+  return hasOwn(content, "ToolUse");
 }
 function updateConversationTimestamp(conversation, timestamp) {
   conversation.updated_at = timestamp;
 }
 function ensureAgentMessage(conversation) {
   const last = conversation.messages.at(-1);
-  if (last && isAgentMessage2(last))
+  if (last && isAgentMessage(last))
     return last.Agent;
   const created = {
     content: [],
@@ -37467,7 +39192,7 @@ function ensureToolUseContent(agent, toolCallId) {
   return created;
 }
 function upsertToolResult(agent, toolCallId, patch) {
-  const fallback = existingToolResultValues(hasOwn2(agent.tool_results, toolCallId) ? agent.tool_results[toolCallId] : undefined);
+  const fallback = existingToolResultValues(hasOwn(agent.tool_results, toolCallId) ? agent.tool_results[toolCallId] : undefined);
   const next = {
     tool_use_id: toolCallId,
     tool_name: patch.tool_name ?? fallback.tool_name,
@@ -37500,33 +39225,33 @@ function applyToolCallUpdate(agent, update) {
   applyToolInputUpdate(tool, update);
   applyToolStatusUpdate(tool, update);
   applyToolResultUpdate(agent, tool, update);
-  return agent.content.length !== contentCount || hasOwn2(update, "rawInput") || hasToolResultPatch(update);
+  return agent.content.length !== contentCount || hasOwn(update, "rawInput") || hasToolResultPatch(update);
 }
 function applyToolIdentityUpdate(tool, update) {
-  if (hasOwn2(update, "title"))
+  if (hasOwn(update, "title"))
     tool.name = normalizeAgentName2(update.title) ?? tool.name ?? "tool_call";
-  if (hasOwn2(update, "kind")) {
+  if (hasOwn(update, "kind")) {
     const kindName = normalizeAgentName2(update.kind);
     if (!tool.name || tool.name === "tool_call")
       tool.name = kindName ?? tool.name;
   }
 }
 function applyToolInputUpdate(tool, update) {
-  if (!hasOwn2(update, "rawInput"))
+  if (!hasOwn(update, "rawInput"))
     return;
   const rawInput = deepClone(update.rawInput);
   tool.input = rawInput ?? {};
   tool.raw_input = toRawInput(rawInput);
 }
 function applyToolStatusUpdate(tool, update) {
-  if (hasOwn2(update, "status"))
+  if (hasOwn(update, "status"))
     tool.is_input_complete = statusIndicatesComplete(update.status);
 }
 function applyToolResultUpdate(agent, tool, update) {
   if (!hasToolResultPatch(update))
     return;
   const status = update.status;
-  const output = hasOwn2(update, "rawOutput") ? deepClone(update.rawOutput) ?? undefined : undefined;
+  const output = hasOwn(update, "rawOutput") ? deepClone(update.rawOutput) ?? undefined : undefined;
   upsertToolResult(agent, update.toolCallId, {
     tool_name: tool.name,
     is_error: status === undefined ? undefined : statusIndicatesError(status),
@@ -37552,9 +39277,9 @@ function hasToolResultPatch(update) {
     "status",
     "title",
     "kind"
-  ].some((key) => hasOwn2(update, key));
+  ].some((key) => hasOwn(update, key));
 }
-function asRecord(value) {
+function asRecord$1(value) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return;
   return value;
@@ -37567,7 +39292,7 @@ function numberField(source, keys) {
   }
 }
 function sourceToTokenUsage(source) {
-  const usageRecord = asRecord(source);
+  const usageRecord = asRecord$1(source);
   if (!usageRecord)
     return;
   const normalized = {
@@ -37591,9 +39316,8 @@ function sourceToTokenUsage(source) {
   return normalized;
 }
 function usageToTokenUsage(update) {
-  const updateRecord = asRecord(update);
-  const usageMeta = asRecord(updateRecord?._meta)?.usage;
-  const source = asRecord(usageMeta) ?? updateRecord;
+  const updateRecord = asRecord$1(update);
+  const source = asRecord$1(asRecord$1(updateRecord?._meta)?.usage) ?? updateRecord;
   if (!source)
     return;
   return sourceToTokenUsage(source);
@@ -37602,7 +39326,7 @@ function hasTokenUsageValue(usage) {
   return Object.values(usage).some((value) => value !== undefined);
 }
 function usageCost(update) {
-  const cost = asRecord(asRecord(update)?.cost);
+  const cost = asRecord$1(asRecord$1(update)?.cost);
   if (!cost)
     return;
   return buildUsageCost(numberField(cost, ["amount"]), stringField(cost.currency));
@@ -37623,7 +39347,7 @@ function ensureAcpxState$1(state) {
 function lastUserMessageId(conversation) {
   for (let index = conversation.messages.length - 1;index >= 0; index -= 1) {
     const message = conversation.messages[index];
-    if (message && isUserMessage2(message))
+    if (message && isUserMessage(message))
       return message.User.id;
   }
 }
@@ -37650,6 +39374,12 @@ function cloneConversation(conversation) {
 function cloneUsageCost(cost) {
   return cost ? { ...cost } : undefined;
 }
+function cloneDesiredOptions(state) {
+  return {
+    ...state.pending_codex_speed ? { pending_codex_speed: state.pending_codex_speed } : {},
+    desired_config_options: state.desired_config_options ? { ...state.desired_config_options } : undefined
+  };
+}
 function cloneSessionAcpxState(state) {
   if (!state)
     return;
@@ -37657,7 +39387,7 @@ function cloneSessionAcpxState(state) {
     ...state.session_origin ? { session_origin: state.session_origin } : {},
     current_mode_id: state.current_mode_id,
     desired_mode_id: state.desired_mode_id,
-    desired_config_options: state.desired_config_options ? { ...state.desired_config_options } : undefined,
+    ...cloneDesiredOptions(state),
     current_model_id: state.current_model_id,
     available_models: state.available_models ? [...state.available_models] : undefined,
     ...state.available_model_names ? { available_model_names: { ...state.available_model_names } } : {},
@@ -37673,6 +39403,7 @@ function cloneSessionOptions(options) {
   return {
     model: options.model,
     allowed_tools: options.allowed_tools ? [...options.allowed_tools] : undefined,
+    ...options.disallowed_tools !== undefined ? { disallowed_tools: [...options.disallowed_tools] } : {},
     max_turns: options.max_turns,
     ...options.system_prompt !== undefined ? { system_prompt: cloneSystemPromptOption(options.system_prompt) } : {},
     ...options.env !== undefined ? { env: { ...options.env } } : {}
@@ -37792,9 +39523,9 @@ function applyTokenUsage(conversation, usage, promptMessageId) {
     });
 }
 function applySessionInfoUpdate(conversation, update) {
-  if (hasOwn2(update, "title"))
+  if (hasOwn(update, "title"))
     conversation.title = update.title ?? null;
-  if (hasOwn2(update, "updatedAt"))
+  if (hasOwn(update, "updatedAt"))
     conversation.updated_at = update.updatedAt ?? conversation.updated_at;
 }
 var MAX_RUNTIME_MESSAGES = 200;
@@ -37818,14 +39549,22 @@ function trimConversationForRuntime(conversation) {
     trimRuntimeMessage(message);
   const requestUsageEntries = Object.entries(conversation.request_token_usage);
   if (requestUsageEntries.length > MAX_RUNTIME_REQUEST_TOKEN_USAGE)
-    conversation.request_token_usage = Object.fromEntries(requestUsageEntries.slice(-100));
+    conversation.request_token_usage = Object.fromEntries(sortByPromptOrder(conversation, requestUsageEntries).slice(-100));
+}
+function sortByPromptOrder(conversation, entries) {
+  const promptIndex = /* @__PURE__ */ new Map;
+  conversation.messages.forEach((message, index) => {
+    if (isUserMessage(message))
+      promptIndex.set(message.User.id, index);
+  });
+  return entries.toSorted(([left], [right]) => (promptIndex.get(left) ?? -1) - (promptIndex.get(right) ?? -1));
 }
 function trimRuntimeMessage(message) {
-  if (isUserMessage2(message)) {
+  if (isUserMessage(message)) {
     trimRuntimeUserMessage(message.User);
     return;
   }
-  if (isAgentMessage2(message))
+  if (isAgentMessage(message))
     trimRuntimeAgentMessage(message.Agent);
 }
 function trimRuntimeUserMessage(message) {
@@ -37855,34 +39594,34 @@ function trimRuntimeToolResult(result) {
   if (typeof result.output === "string")
     result.output = trimRuntimeText(result.output, MAX_RUNTIME_TOOL_IO_CHARS);
 }
-function isoNow3() {
+function isoNow2() {
   return (/* @__PURE__ */ new Date()).toISOString();
 }
-function createSessionConversation(timestamp = isoNow3()) {
+function createSessionConversation(timestamp = isoNow2()) {
   return createConversation(timestamp);
 }
 function cloneSessionConversation(conversation) {
   return conversation ? cloneConversation(conversation) : createSessionConversation();
 }
-function recordPromptSubmission(conversation, prompt, timestamp = isoNow3(), messageId) {
+function recordPromptSubmission(conversation, prompt, timestamp = isoNow2(), messageId) {
   let promptMessageId = messageId;
   if (reducePromptSubmission(conversation, prompt, timestamp, () => promptMessageId ??= randomUUID10()).messageIndex === undefined)
     return;
   trimConversationForRuntime(conversation);
   return promptMessageId;
 }
-function recordSessionUpdate(conversation, state, notification, timestamp = isoNow3(), userMessageId) {
+function recordSessionUpdate(conversation, state, notification, timestamp = isoNow2(), userMessageId) {
   const { acpx } = reduceSessionUpdate(conversation, state, notification, timestamp, userMessageId ?? randomUUID10);
   trimConversationForRuntime(conversation);
   return acpx;
 }
-function recordPromptResponseUsage(conversation, usage, promptMessageId, timestamp = isoNow3()) {
+function recordPromptResponseUsage(conversation, usage, promptMessageId, timestamp = isoNow2()) {
   if (!reducePromptResponseUsage(conversation, usage, promptMessageId, timestamp))
     return false;
   trimConversationForRuntime(conversation);
   return true;
 }
-function recordClientOperation(conversation, state, _operation, timestamp = isoNow3()) {
+function recordClientOperation(conversation, state, _operation, timestamp = isoNow2()) {
   const acpx = state ?? {};
   conversation.updated_at = timestamp;
   trimConversationForRuntime(conversation);
@@ -37909,6 +39648,17 @@ function createInitialSessionRecord(params) {
     acpx: params.sessionOrigin ? { session_origin: params.sessionOrigin } : {}
   };
 }
+function applyInitializeResultToRecord(record, result) {
+  record.protocolVersion = result?.protocolVersion;
+  record.agentCapabilities = result?.agentCapabilities;
+  const info = result?.agentInfo;
+  record.agentInfo = info ? {
+    name: info.name,
+    version: info.version,
+    ...info.title == null ? {} : { title: info.title }
+  } : undefined;
+  record.initializeMeta = result?._meta ?? undefined;
+}
 function applyLifecycleSnapshotToRecord(record, snapshot) {
   if (!snapshot)
     return;
@@ -37933,7 +39683,7 @@ function reconcileAgentSessionId(record, agentSessionId) {
   record.agentSessionId = normalized;
 }
 function sessionHasAgentMessages(recordOrConversation) {
-  return recordOrConversation.messages.some((message) => typeof message === "object" && message !== null && ("Agent" in message));
+  return recordOrConversation.messages.some((message) => typeof message === "object" && message !== null && "Agent" in message);
 }
 function sessionHasAtMostOneUserMessage(recordOrConversation) {
   let userMessageCount = 0;
@@ -37946,7 +39696,7 @@ function sessionHasAtMostOneUserMessage(recordOrConversation) {
   return true;
 }
 function sessionHasUserMessages(recordOrConversation) {
-  return recordOrConversation.messages.some((message) => typeof message === "object" && message !== null && ("User" in message));
+  return recordOrConversation.messages.some((message) => typeof message === "object" && message !== null && "User" in message);
 }
 function applyConversation(record, conversation) {
   record.title = conversation.title;
@@ -37958,11 +39708,13 @@ function applyConversation(record, conversation) {
 }
 function mergeSessionOptions(preferred, fallback) {
   const merged = { ...fallback };
-  assignDefinedOption(merged, "model", preferred?.model);
-  assignDefinedOption(merged, "allowedTools", preferred?.allowedTools);
-  assignDefinedOption(merged, "maxTurns", preferred?.maxTurns);
-  assignDefinedOption(merged, "systemPrompt", preferred?.systemPrompt);
-  assignDefinedOption(merged, "env", mergeEnvRecords(fallback?.env, preferred?.env));
+  const overrides = preferred ?? {};
+  assignDefinedOption(merged, "model", overrides.model);
+  assignDefinedOption(merged, "allowedTools", overrides.allowedTools);
+  assignDefinedOption(merged, "disallowedTools", overrides.disallowedTools);
+  assignDefinedOption(merged, "maxTurns", overrides.maxTurns);
+  assignDefinedOption(merged, "systemPrompt", overrides.systemPrompt);
+  assignDefinedOption(merged, "env", mergeEnvRecords(fallback?.env, overrides.env));
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 function normalizeSessionOptionShape(options) {
@@ -38002,7 +39754,8 @@ function sessionOptionsFromRecord(record) {
     return;
   const sessionOptions = {};
   assignDefinedOption(sessionOptions, "model", nonEmptyString(stored.model));
-  assignDefinedOption(sessionOptions, "allowedTools", storedAllowedTools(stored.allowed_tools));
+  assignDefinedOption(sessionOptions, "allowedTools", storedToolList(stored.allowed_tools));
+  assignDefinedOption(sessionOptions, "disallowedTools", storedToolList(stored.disallowed_tools));
   assignDefinedOption(sessionOptions, "maxTurns", storedMaxTurns(stored.max_turns));
   assignDefinedOption(sessionOptions, "systemPrompt", normalizeSystemPromptOption(stored.system_prompt));
   assignDefinedOption(sessionOptions, "env", storedEnvRecord(stored.env));
@@ -38012,6 +39765,7 @@ function persistedSessionOptions(options) {
   const next = {
     model: nonEmptyString(options.model),
     allowed_tools: Array.isArray(options.allowedTools) ? [...options.allowedTools] : undefined,
+    ...Array.isArray(options.disallowedTools) ? { disallowed_tools: [...options.disallowedTools] } : {},
     max_turns: typeof options.maxTurns === "number" ? options.maxTurns : undefined,
     system_prompt: normalizeSystemPromptOption(options.systemPrompt),
     env: storedEnvRecord(options.env)
@@ -38019,7 +39773,7 @@ function persistedSessionOptions(options) {
   return hasPersistedSessionOptions(next) ? next : undefined;
 }
 function hasPersistedSessionOptions(options) {
-  return options.model !== undefined || options.allowed_tools !== undefined || options.max_turns !== undefined || options.system_prompt !== undefined || options.env !== undefined;
+  return options.model !== undefined || options.allowed_tools !== undefined || options.disallowed_tools !== undefined || options.max_turns !== undefined || options.system_prompt !== undefined || options.env !== undefined;
 }
 function storedEnvRecord(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value))
@@ -38053,7 +39807,7 @@ function appendedSystemPrompt(value) {
 function nonEmptyPromptText(value) {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
-function storedAllowedTools(value) {
+function storedToolList(value) {
   return Array.isArray(value) && value.every((item) => typeof item === "string") ? [...value] : undefined;
 }
 function storedMaxTurns(value) {
@@ -38089,9 +39843,10 @@ function getDesiredConfigOptions(state) {
 function setDesiredModeId(record, modeId) {
   const acpx = ensureAcpxState(record.acpx);
   const normalized = normalizeModeId(modeId);
-  if (normalized)
+  if (normalized) {
     acpx.desired_mode_id = normalized;
-  else
+    acpx.current_mode_id = normalized;
+  } else
     delete acpx.desired_mode_id;
   record.acpx = acpx;
 }
@@ -38179,6 +39934,12 @@ function applyAcceptedConfigOptions(state, response, selection) {
   reconcileDesiredConfigOptions(next, response.configOptions);
   return next;
 }
+function retainPendingSpeed(entries, state) {
+  const key = pendingSpeedKey(state);
+  const value = state.desired_config_options?.[key];
+  if (value !== undefined)
+    entries.push([key, value]);
+}
 function reconcileDesiredConfigOptions(state, configOptions) {
   if (!state.desired_config_options)
     return;
@@ -38186,6 +39947,8 @@ function reconcileDesiredConfigOptions(state, configOptions) {
   for (const option of configOptions)
     if (typeof option.currentValue === "string" && Object.hasOwn(state.desired_config_options, option.id))
       desiredEntries.push([option.id, option.currentValue]);
+  if (state.pending_codex_speed)
+    retainPendingSpeed(desiredEntries, state);
   if (desiredEntries.length > 0)
     state.desired_config_options = Object.fromEntries(desiredEntries);
   else
@@ -38212,6 +39975,7 @@ function applyConfigOptionSelection(state, configId, value, response, modelConfi
   if (isModelConfigSelection(configId, response, modelConfigId))
     return applyModelSelection(state, value, response, resolvedValue);
   const next = cloneSessionAcpxState(state) ?? {};
+  replacePendingSpeed(next, configId, value, response?.configOptions);
   next.desired_config_options = {
     ...next.desired_config_options,
     [configId]: value
@@ -38221,6 +39985,36 @@ function applyConfigOptionSelection(state, configId, value, response, modelConfi
     value
   });
 }
+function replacePendingSpeed(state, key, value, options) {
+  if (!state.pending_codex_speed || !["fast-mode", "ultrafast-mode"].includes(key))
+    return;
+  if (value === "off" && hasLegacyCodexSpeedOptions(options ?? state.config_options)) {
+    acknowledgeToggleOff(state, key);
+    return;
+  }
+  delete state.pending_codex_speed;
+  clearDesiredConfigOption(state, "fast-mode");
+  clearDesiredConfigOption(state, "ultrafast-mode");
+}
+function pendingSpeedKey(state) {
+  return state.pending_codex_speed === "ultrafast-mode" ? "ultrafast-mode" : "fast-mode";
+}
+function acknowledgeToggleOff(state, key) {
+  const desired = state.desired_config_options;
+  if (state.pending_codex_speed === "selector" && desired?.["fast-mode"] === "ultrafast") {
+    delete desired["fast-mode"];
+    desired["ultrafast-mode"] = "on";
+    state.pending_codex_speed = "ultrafast-mode";
+  }
+  if (key === pendingSpeedKey(state))
+    delete state.pending_codex_speed;
+}
+var PROCESS_SIGTERM_GRACE_MS = process.platform === "win32" ? 4000 : 12000;
+var DEFAULT_LIMITS = Object.freeze({
+  observerBytes: 67108864,
+  totalBytes: 268435456,
+  observers: 64
+});
 var SESSION_LOAD_UNSUPPORTED_CODES = /* @__PURE__ */ new Set([-32601, -32602]);
 function createReplayState(authority) {
   let failure;
@@ -38261,22 +40055,45 @@ function requiresSameSession(options) {
 function makeSessionResumeRequiredError(params) {
   return new SessionResumeRequiredError(`Persistent ACP session ${params.record.acpSessionId} could not be resumed: ${params.reason}`, { cause: params.cause instanceof Error ? params.cause : undefined });
 }
+function resolveModeToReplay(params) {
+  const { desiredModeId, reportedModeId } = params;
+  if (!desiredModeId || params.createdFreshSession)
+    return desiredModeId;
+  if (reportedModeId === undefined || reportedModeId === desiredModeId)
+    return;
+  const observedModeId = normalizeModeId(params.originalAcpx?.current_mode_id);
+  return observedModeId === undefined || observedModeId === desiredModeId ? desiredModeId : undefined;
+}
+function modeReplayMetadataSnapshot(record) {
+  return {
+    models: advertisedModelState(record.acpx),
+    configOptions: record.acpx?.config_options
+  };
+}
 async function replayDesiredMode(params) {
   if (!params.desiredModeId)
     return;
+  const before = modeReplayMetadataSnapshot(params.record);
   try {
     await withTimeout2(params.client.setSessionMode(params.sessionId, params.desiredModeId, params.replay.authority), params.timeoutMs);
     params.replay.acknowledged = true;
+    params.record.acpx = {
+      ...params.record.acpx,
+      current_mode_id: params.desiredModeId
+    };
     if (params.verbose)
-      process.stderr.write(`[acpx] replayed desired mode ${params.desiredModeId} on fresh ACP session ${params.sessionId} (previous ${params.previousSessionId})
+      process.stderr.write(`[acpx] replayed desired mode ${params.desiredModeId} on ACP session ${params.sessionId} (previous ${params.previousSessionId})
 `);
+    const after = modeReplayMetadataSnapshot(params.record);
+    if (!params.createdFreshSession && isDeepStrictEqual(before, after))
+      return;
     return {
-      models: advertisedModelState(params.record.acpx),
-      configOptionsPresent: params.record.acpx?.config_options !== undefined
+      models: after.models,
+      configOptionsPresent: after.configOptions !== undefined
     };
   } catch (error) {
     rethrowAuthorityFailure(params.replay, error);
-    throw new SessionModeReplayError(`Failed to replay saved session mode ${params.desiredModeId} on fresh ACP session ${params.sessionId}: ${formatErrorMessage(error)}`, {
+    throw new SessionModeReplayError(`Failed to replay saved session mode ${params.desiredModeId} on ACP session ${params.sessionId}: ${formatErrorMessage(error)}`, {
       cause: error instanceof Error ? error : undefined,
       retryable: true
     });
@@ -38327,10 +40144,14 @@ function emitModelSupportWarning(warning, suppressWarnings) {
     process.stderr.write(`[acpx] warning: ${warning}
 `);
 }
+function configReplayFailureMessage(configId, value, sessionId, error) {
+  const reason = formatErrorMessage(error).trimEnd();
+  return `Failed to replay saved session config option ${configId} = ${JSON.stringify(value)} on ACP session ${sessionId}: ${reason.endsWith(".") ? reason.slice(0, -1) : reason}. If the agent no longer accepts this saved value, every reconnect fails the same way until you replace it: set ${configId} to a value the agent advertises, or start a new session.`;
+}
 async function replayDesiredConfigOptions(params) {
   let result = { replayed: false };
   let acceptedConfigOptions = params.acceptedConfigOptions;
-  const replacingKey = resolveReplacingConfigOptionId(params.replacingConfigOption, params.record);
+  const replacingKey = params.replacingKey;
   for (const [configId, value] of Object.entries(params.desiredConfigOptions)) {
     if (configId === replacingKey || acceptedConfigOptions && !acceptsSavedConfigValue(acceptedConfigOptions.find((option) => option.id === configId), value))
       continue;
@@ -38355,7 +40176,7 @@ async function replayDesiredConfigOptions(params) {
 `);
     } catch (error) {
       rethrowAuthorityFailure(params.replay, error);
-      throw new SessionConfigOptionReplayError(`Failed to replay saved session config option ${configId} on ACP session ${params.sessionId}: ${formatErrorMessage(error)}`, {
+      throw new SessionConfigOptionReplayError(configReplayFailureMessage(configId, value, params.sessionId, error), {
         cause: error instanceof Error ? error : undefined,
         retryable: true
       });
@@ -38399,7 +40220,8 @@ async function connectAndLoadSession(options) {
     timeoutMs: options.timeoutMs,
     authority: options.authority,
     promptRecorded: options.promptRecorded,
-    strictResume: options.strictResume
+    strictResume: options.strictResume,
+    onSessionReplacement: options.onSessionReplacement
   });
   const { resumed, loadError, sessionId, createdFreshSession, pendingAgentSessionId, sessionModels } = loadState;
   applyReconnectedModelState(record, sessionModels, loadState.configOptionsPresent, loadState.legacyModelMetadataPresent, createdFreshSession);
@@ -38415,6 +40237,8 @@ async function connectAndLoadSession(options) {
     originalAgentSessionId,
     originalAcpx,
     desiredModeId,
+    reportedModeId: loadState.reportedModeId,
+    configOptionsPresent: loadState.configOptionsPresent,
     desiredModelId,
     desiredConfigOptions,
     sessionModels,
@@ -38484,10 +40308,33 @@ function replacesModel(replacingConfigOption, models, originalAcpx) {
 function acceptsSavedConfigValue(option, value) {
   if (!option || option.type !== "select")
     return false;
-  return option.currentValue === value || option.options.some((entry) => ("options" in entry) ? entry.options.some((choice) => choice.value === value) : entry.value === value);
+  return option.currentValue === value || option.options.some((entry) => "options" in entry ? entry.options.some((choice) => choice.value === value) : entry.value === value);
 }
 function resolveReplacingConfigOptionId(replacement, record) {
   return replacement?.resolve?.(record) ?? replacement?.key;
+}
+function replayCatalog(params, modeMetadata, modelReplay) {
+  return modelReplay.configOptions ?? (params.configOptionsPresent || modeMetadata?.configOptionsPresent ? params.record.acpx?.config_options : undefined);
+}
+function isSpeedReplacement(key) {
+  return key === "fast-mode" || key === "ultrafast-mode";
+}
+function configForReplay(params, modelReplay, modeMetadata, replacingModel) {
+  const replacingKey = replacingModel ? undefined : resolveReplacingConfigOptionId(params.replacingConfigOption, params.record);
+  const liveOptions = replayCatalog(params, modeMetadata, modelReplay);
+  const agent = params.client.initializeResult?.agentInfo;
+  const original = params.originalAcpx ?? {};
+  return {
+    replacingKey,
+    ...codexSpeedForReplay(agent?.name, replacingModel ? undefined : liveOptions, params.desiredConfigOptions, {
+      previous: original.config_options,
+      pending: original.pending_codex_speed,
+      previousAgent: params.record.agentInfo,
+      currentVersion: agent?.version,
+      replacingSpeed: isSpeedReplacement(replacingKey),
+      modelAcknowledged: replacingModel || modelReplay.configOptions !== undefined
+    })
+  };
 }
 async function replaySessionPreferences(params) {
   if (params.reusingLoadedSession)
@@ -38505,7 +40352,8 @@ async function replaySessionPreferences(params) {
       client: params.client,
       record: params.record,
       sessionId: params.sessionId,
-      desiredModeId: params.createdFreshSession ? params.desiredModeId : undefined,
+      desiredModeId: resolveModeToReplay(params),
+      createdFreshSession: params.createdFreshSession,
       replay,
       previousSessionId: params.originalSessionId,
       timeoutMs: params.timeoutMs,
@@ -38526,18 +40374,20 @@ async function replaySessionPreferences(params) {
       verbose: params.verbose,
       suppressWarnings: params.suppressWarnings
     });
+    const config = configForReplay(params, modelReplay, modeMetadata, replacingModel);
     configReplay = await replayDesiredConfigOptions({
       client: params.client,
       record: params.record,
       sessionId: params.sessionId,
-      desiredConfigOptions: replacingModel ? {} : params.desiredConfigOptions,
+      desiredConfigOptions: replacingModel ? {} : config.desired,
       replay,
       acceptedConfigOptions: modelReplay.configOptions,
-      replacingConfigOption: replacingModel ? undefined : params.replacingConfigOption,
+      replacingKey: config.replacingKey,
       previousSessionId: params.originalSessionId,
       timeoutMs: params.timeoutMs,
       verbose: params.verbose
     });
+    reconcileReplayOptions(params.record, config);
   } catch (error) {
     settleFailedReplay(params, replay, error);
     if (params.verbose)
@@ -38546,17 +40396,40 @@ async function replaySessionPreferences(params) {
     throw error;
   }
   params.record.acpSessionId = params.sessionId;
-  reconcileAgentSessionId(params.record, params.pendingAgentSessionId);
+  params.record.agentSessionId = params.pendingAgentSessionId;
   return {
     modelReplay,
     configReplay,
     modeMetadata
   };
 }
+function deferredSpeedKey(deferred, fastDisable) {
+  if (fastDisable || deferred["fast-mode"] === "on")
+    return "fast-mode";
+  if (deferred["ultrafast-mode"] !== undefined)
+    return "ultrafast-mode";
+  return "selector";
+}
+function reconcileReplayOptions(record, { deferred, retireSpeedToggle, pendingFastDisable }) {
+  if (retireSpeedToggle && record.acpx) {
+    delete record.acpx.pending_codex_speed;
+    clearDesiredConfigOption(record.acpx, "fast-mode");
+    clearDesiredConfigOption(record.acpx, "ultrafast-mode");
+  }
+  if (deferred && record.acpx) {
+    clearDesiredConfigOption(record.acpx, "fast-mode");
+    clearDesiredConfigOption(record.acpx, "ultrafast-mode");
+    record.acpx.pending_codex_speed = deferredSpeedKey(deferred, pendingFastDisable);
+    record.acpx.desired_config_options = {
+      ...record.acpx.desired_config_options,
+      ...deferred
+    };
+  }
+}
 function settleFailedReplay(params, replay, error) {
   if (replay.isAuthorityFailure(error) && replay.acknowledged) {
     params.record.acpSessionId = params.sessionId;
-    reconcileAgentSessionId(params.record, params.pendingAgentSessionId);
+    params.record.agentSessionId = params.pendingAgentSessionId;
   } else {
     restoreOriginalSessionState({
       record: params.record,
@@ -38577,6 +40450,12 @@ async function loadOrCreateRuntimeSession(params) {
       resumed: true,
       createdFreshSession: false
     };
+  if (isOpenClawAcpAgent(params.record.agentCommand, params.record.agentArgv, params.client.initializeResult?.agentInfo?.name))
+    return await loadRuntimeSession({
+      ...params,
+      sameSessionOnly: true,
+      strictResume: true
+    }, true);
   if (params.client.supportsResumeSession())
     return await loadRuntimeSession(params, true);
   if (params.client.supportsLoadSession())
@@ -38586,7 +40465,7 @@ async function loadOrCreateRuntimeSession(params) {
       record: params.record,
       reason: "agent does not support session/resume or session/load"
     });
-  return await createFreshRuntimeSession(params.client, params.record, params.timeoutMs, params.authority);
+  return await createFreshRuntimeSession(params.client, params.record, params.timeoutMs, params.authority, params.onSessionReplacement);
 }
 async function loadRuntimeSession(params, resume) {
   try {
@@ -38602,6 +40481,7 @@ async function loadRuntimeSession(params, resume) {
       sessionModels: loadResult.models,
       configOptionsPresent: loadResult.configOptionsPresent,
       legacyModelMetadataPresent: loadResult.legacyModelMetadataPresent,
+      reportedModeId: loadResult.currentModeId,
       resumed: true,
       createdFreshSession: false
     };
@@ -38627,7 +40507,7 @@ async function recoverRuntimeSessionLoadFailure(params, error) {
     throw error;
   }
   return {
-    ...await createFreshRuntimeSession(params.client, params.record, params.timeoutMs, params.authority),
+    ...await createFreshRuntimeSession(params.client, params.record, params.timeoutMs, params.authority, params.onSessionReplacement),
     loadError
   };
 }
@@ -38636,13 +40516,16 @@ function canRecoverLoadWithFreshSession(params, error) {
     return false;
   if (!params.sameSessionOnly)
     return shouldFallbackToNewSession(error, params.record);
-  return isUnpromptedNewSession(params.record, params.promptRecorded) && extractAcpError(error)?.code === -32603;
+  const code = extractAcpError(error)?.code;
+  return isUnpromptedNewSession(params.record, params.promptRecorded) && (code === -32603 || code === -32002);
 }
 function isUnpromptedNewSession(record, promptRecorded = false) {
   return record.acpx?.session_origin === "new" && !record.importedFrom && !sessionHasAgentMessages(record) && !record.messages.includes("Resume") && (promptRecorded ? sessionHasAtMostOneUserMessage(record) : !sessionHasUserMessages(record));
 }
-async function createFreshRuntimeSession(client, record, timeoutMs, authority) {
+async function createFreshRuntimeSession(client, record, timeoutMs, authority, onSessionReplacement) {
+  onSessionReplacement?.();
   const createdSession = await withTimeout2(client.createSession(record.cwd, authority), timeoutMs);
+  onSessionReplacement?.(createdSession.sessionId);
   record.acpx = {
     ...record.acpx,
     session_origin: "new"
@@ -38689,6 +40572,7 @@ async function withConnectedSession(options) {
     nonInteractivePermissions: options.nonInteractivePermissions,
     permissionPolicy: options.permissionPolicy,
     onPermissionRequest: options.onPermissionRequest,
+    ...options.agentProcessEnvironment,
     authCredentials: options.authCredentials,
     authPolicy: options.authPolicy,
     fs: options.fs,
@@ -38700,13 +40584,14 @@ async function withConnectedSession(options) {
   const client = options.createClient?.(clientOptions) ?? new AcpClient(clientOptions);
   let activeSessionIdForControl = record.acpSessionId;
   let notifiedClientAvailable = false;
+  let retained = false;
   const activeController = createActiveSessionController({
     client,
     record,
     getActiveSessionId: () => activeSessionIdForControl
   });
   try {
-    return await withInterrupt(async () => {
+    const result = await withInterrupt(async () => {
       const { sessionId, resumed, loadError } = await connectAndLoadSession({
         client,
         record,
@@ -38736,12 +40621,11 @@ async function withConnectedSession(options) {
         resumed,
         loadError
       });
-      const now = isoNow2();
+      const now = isoNow$1();
       record.lastUsedAt = now;
       record.closed = false;
       record.closedAt = undefined;
-      record.protocolVersion = client.initializeResult?.protocolVersion;
-      record.agentCapabilities = client.initializeResult?.agentCapabilities;
+      applyInitializeResultToRecord(record, client.initializeResult);
       applyLifecycleSnapshotToRecord(record, client.getAgentLifecycleSnapshot());
       await options.saveRecord(record);
       return {
@@ -38759,16 +40643,20 @@ async function withConnectedSession(options) {
       else
         await client.cancelActivePrompt(2500);
       applyLifecycleSnapshotToRecord(record, client.getAgentLifecycleSnapshot());
-      record.lastUsedAt = isoNow2();
+      record.lastUsedAt = isoNow$1();
       await options.saveRecord(record).catch(() => {});
       await client.close();
     });
+    retained = await options.retainConnection?.() === true;
+    return result;
   } finally {
     if (notifiedClientAvailable)
       options.onClientClosed?.();
-    await client.close();
-    applyLifecycleSnapshotToRecord(record, client.getAgentLifecycleSnapshot());
-    await options.saveRecord(record).catch(() => {});
+    if (!retained) {
+      await client.close();
+      applyLifecycleSnapshotToRecord(record, client.getAgentLifecycleSnapshot());
+      await options.saveRecord(record).catch(() => {});
+    }
   }
 }
 var SESSION_REPLY_IDLE_MS = 1000;
@@ -38794,11 +40682,19 @@ function promptRequestAuthority(lifetime, authority) {
     assertActive: () => assertControlAuthority(authority)
   };
 }
+function releasePromptRequests(lifetime, releaseAfter) {
+  const release = () => lifetime.abort();
+  const pending = releaseAfter?.();
+  if (pending)
+    pending.then(release, release);
+  else
+    release();
+}
 async function runPromptTurn(params) {
   let settledResponse;
   const lifetime = new AbortController;
   try {
-    const promptPromise = params.client.prompt(params.sessionId, params.prompt, params.onPromptRequestWritten, params.onElicitation, params.onPermissionRequest, promptRequestAuthority(lifetime, params.authority));
+    const promptPromise = params.client.prompt(params.sessionId, params.prompt, params.onPromptRequestWritten, params.onElicitation, params.onPermissionRequest, promptRequestAuthority(lifetime, params.authority), { steer: params.steer === true });
     promptPromise.then((response) => {
       settledResponse = response;
     }, () => {});
@@ -38826,7 +40722,7 @@ async function runPromptTurn(params) {
       return recoveredSessionResult(settledResponse, params.conversation, params.promptMessageId);
     throw error;
   } finally {
-    lifetime.abort();
+    releasePromptRequests(lifetime, params.releaseRequestsAfter);
   }
 }
 var DEFAULT_LIVE_CHECKPOINT_INTERVAL_MS = 500;
@@ -38889,10 +40785,10 @@ var LiveSessionCheckpoint = class {
 };
 
 // node_modules/acpx/dist/runtime.js
-import path72 from "node:path";
-import fs73 from "node:fs/promises";
-import { isDeepStrictEqual } from "node:util";
 import { randomUUID as randomUUID11 } from "node:crypto";
+import path73 from "node:path";
+import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
+import fs74 from "node:fs/promises";
 var AcpRuntimeError = class extends Error {
   code;
   cause;
@@ -38909,7 +40805,7 @@ function advertisedConfigOptionIds(record) {
     return;
   return new Set(configOptions.map((option) => option.id).filter((id) => typeof id === "string" && id.trim().length > 0));
 }
-function capabilitiesFromRecord(record) {
+function capabilitiesFromRecord(record, options) {
   const advertisedIds = advertisedConfigOptionIds(record);
   return {
     controls: [
@@ -38918,7 +40814,22 @@ function capabilitiesFromRecord(record) {
       "session/set_config_option",
       "session/status"
     ],
-    ...advertisedIds?.size ? { configOptionKeys: [...advertisedIds] } : {}
+    ...advertisedIds?.size ? { configOptionKeys: [...advertisedIds] } : {},
+    steer: options.steering && recordSupportsSteering(record),
+    ...agentIdentityFromRecord(record)
+  };
+}
+function recordSupportsSteering(record) {
+  return record !== undefined && resolveSteeringMethod({
+    agentInfo: record.agentInfo,
+    agentCapabilities: record.agentCapabilities,
+    _meta: record.initializeMeta
+  }) !== undefined;
+}
+function agentIdentityFromRecord(record) {
+  return {
+    ...record?.agentInfo ? { agentInfo: structuredClone(record.agentInfo) } : {},
+    ...record?.initializeMeta ? { initializeMeta: structuredClone(record.initializeMeta) } : {}
   };
 }
 function resolveSupportedConfigOptionId(record, configId) {
@@ -38981,6 +40892,10 @@ function configOptionStatusText(payload) {
 function sessionInfoStatusText(payload) {
   return asTrimmedString(payload.summary) || asTrimmedString(payload.message) || "session updated";
 }
+function compactionStatusText(compaction) {
+  const status = compaction.status?.trim();
+  return status ? `compaction ${status}` : "compaction summary";
+}
 function planStatusText(payload) {
   const content = asTrimmedString((Array.isArray(payload.entries) ? payload.entries : []).find((entry) => isRecord3(entry))?.content);
   return content ? `plan: ${content}` : null;
@@ -39042,10 +40957,10 @@ var ORIGIN_META_KEYS = [
   "source"
 ];
 function extractTextDeltaOrigin(payload) {
-  const messageId = asOptionalString(payload.messageId);
+  const messageId = asString(payload.messageId);
   const meta = sanitizeOriginMeta(payload._meta);
   return {
-    ...messageId ? { messageId } : {},
+    ...messageId?.trim() ? { messageId } : {},
     ...meta ? { meta } : {}
   };
 }
@@ -39213,22 +41128,30 @@ var TOOL_KINDS = /* @__PURE__ */ new Set([
   "switch_mode",
   "other"
 ]);
+function resolveToolCallTitle(payload, tag) {
+  const explicitTitle = asTrimmedString(payload.title);
+  const displayTitle = explicitTitle || "tool call";
+  return {
+    title: tag === "tool_call_update" ? explicitTitle : displayTitle,
+    displayTitle
+  };
+}
 function createToolCallEvent(params) {
-  const title = asTrimmedString(params.payload.title) || "tool call";
+  const { title, displayTitle } = resolveToolCallTitle(params.payload, params.tag);
   const status = asTrimmedString(params.payload.status);
   const inputSummary = summarizeToolInput(params.payload.rawInput);
   const outputSummary = summarizeToolContent(params.payload.content) ?? summarizeToolOutput(params.payload.rawOutput);
-  const toolCallId = asOptionalString(params.payload.toolCallId);
+  const toolCallId = asString(params.payload.toolCallId);
   const kind = readToolKind(params.payload.kind);
-  const summaryText = status ? `${title} (${status})` : title;
+  const summaryText = status ? `${displayTitle} (${status})` : displayTitle;
   const detailSummary = params.tag === "tool_call_update" ? outputSummary ?? inputSummary : inputSummary ?? outputSummary;
   const event = {
     type: "tool_call",
     text: detailSummary ? `${summaryText}: ${detailSummary}` : summaryText,
-    tag: params.tag,
-    title
+    tag: params.tag
   };
   assignToolCallEventMetadata(event, params.payload, {
+    title,
     toolCallId,
     status,
     kind
@@ -39242,6 +41165,8 @@ function assignToolCallEventMetadata(event, payload, values) {
     event.toolCallId = values.toolCallId;
   if (values.status)
     event.status = values.status;
+  if (values.title)
+    event.title = values.title;
   if (values.kind)
     event.kind = values.kind;
   assignForwardedToolPayload(event, payload);
@@ -39293,7 +41218,9 @@ var PROMPT_EVENT_PARSERS = {
   current_mode_update: (payload) => statusUpdateEvent("current_mode_update", payload),
   config_option_update: (payload) => statusUpdateEvent("config_option_update", payload),
   session_info_update: (payload) => statusUpdateEvent("session_info_update", payload),
-  plan: planUpdateEvent
+  plan: planUpdateEvent,
+  compaction_update: (payload) => compactionUpdateEvent("compaction_update", payload),
+  compaction_summary_chunk: (payload) => compactionUpdateEvent("compaction_summary_chunk", payload)
 };
 function promptEventParser(type) {
   return Object.hasOwn(PROMPT_EVENT_PARSERS, type) ? PROMPT_EVENT_PARSERS[type] : undefined;
@@ -39403,6 +41330,53 @@ function statusUpdateEvent(tag, payload) {
     tag
   };
 }
+function compactionUpdateEvent(tag, payload) {
+  const compaction = normalizeCompactionPayload(tag, payload);
+  if (!compaction)
+    return null;
+  return {
+    type: "status",
+    text: compactionStatusText(compaction),
+    tag,
+    compaction
+  };
+}
+function normalizeCompactionPayload(tag, payload) {
+  const { compactionId, status } = payload;
+  if (typeof compactionId !== "string" || !sessionUpdateHasRequiredFields({
+    ...payload,
+    sessionUpdate: tag
+  }))
+    return;
+  if (tag === "compaction_summary_chunk") {
+    const summary = compactionSummaryText([payload.content]);
+    return {
+      compactionId,
+      ...summary ? { summary } : {}
+    };
+  }
+  return typeof status === "string" ? compactionUpdate(compactionId, status, payload) : undefined;
+}
+function replacementSummary(value) {
+  if (value === null)
+    return "";
+  return Array.isArray(value) ? compactionSummaryText(value) ?? "" : undefined;
+}
+function replacementError(value) {
+  if (value === null)
+    return "";
+  return typeof value === "string" ? value : undefined;
+}
+function compactionUpdate(compactionId, status, payload) {
+  const summary = replacementSummary(payload.summary);
+  const error = replacementError(payload.error);
+  return {
+    compactionId,
+    status,
+    ...summary !== undefined ? { summary } : {},
+    ...error !== undefined ? { error } : {}
+  };
+}
 function clientOperationEvent(payload) {
   return {
     type: "status",
@@ -39455,10 +41429,11 @@ async function probeRuntime(options, deps = {}) {
   const agentCommand = normalizeAgentCommandInput(options.agentRegistry.resolve(agentName));
   const client = createProbeClient(options, agentName, agentCommand, deps);
   try {
-    await client.start();
+    await withTimeout2(client.start(), options.timeoutMs);
     return {
       ok: true,
       message: "embedded ACP runtime ready",
+      ...handshakeSnapshot(client),
       details: [
         `agent=${agentName}`,
         `command=${agentCommand.agentCommand}`,
@@ -39481,9 +41456,22 @@ async function probeRuntime(options, deps = {}) {
     await client.close().catch(() => {});
   }
 }
+function handshakeSnapshot(client) {
+  const result = client.initializeResult;
+  const info = result?.agentInfo;
+  return {
+    ...info ? { agentInfo: {
+      name: info.name,
+      version: info.version,
+      ...info.title == null ? {} : { title: info.title }
+    } } : {},
+    ...result?.agentCapabilities ? { agentCapabilities: structuredClone(result.agentCapabilities) } : {}
+  };
+}
 function createProbeClient(options, agentName, agentCommand, deps) {
   const clientOptions = {
     ...agentCommand,
+    launchProcess: options.launchProcess,
     cwd: options.cwd,
     agentProcessEnv: options.agentProcessEnv,
     agentProcessEnvAllow: options.agentProcessEnvAllow,
@@ -39506,7 +41494,7 @@ function createProbeClient(options, agentName, agentCommand, deps) {
 function shouldReuseExistingRecord(record, params) {
   if (record.acpx?.reset_on_next_ensure === true)
     return false;
-  if (path72.resolve(record.cwd) !== path72.resolve(params.cwd))
+  if (path73.resolve(record.cwd) !== path73.resolve(params.cwd))
     return false;
   if (record.agentCommand !== params.agentCommand)
     return false;
@@ -39524,6 +41512,7 @@ function sameArgv2(left, right) {
 function runtimeStatusFromRecord(record) {
   return {
     ...record.lastRequestId ? { lastRequestId: record.lastRequestId } : {},
+    ...record.acpx?.session_origin ? { sessionOrigin: record.acpx.session_origin } : {},
     summary: statusSummary(record),
     acpxRecordId: record.acpxRecordId,
     backendSessionId: record.acpSessionId,
@@ -39533,6 +41522,7 @@ function runtimeStatusFromRecord(record) {
     ...buildAvailableCommandsField(record),
     details: {
       cwd: record.cwd,
+      ...record.title ? { title: record.title } : {},
       lastUsedAt: record.lastUsedAt,
       closed: record.closed === true,
       ...record.acpx?.config_options !== undefined ? { configOptions: structuredClone(record.acpx.config_options) } : {}
@@ -39694,7 +41684,8 @@ function toPromptInput(text, attachments) {
       blocks.push({
         type: "image",
         mimeType: attachment.mediaType,
-        data: attachment.data
+        data: attachment.data,
+        ...attachment.optional === true ? { _meta: { "ai.openclaw/optional": true } } : {}
       });
       continue;
     }
@@ -39708,7 +41699,25 @@ function toPromptInput(text, attachments) {
     }
     throw new AcpRuntimeError("ACP_TURN_FAILED", `Unsupported ACP runtime attachment media type: ${attachment.mediaType}`);
   }
-  return blocks.length > 0 ? blocks : textPrompt(text);
+  return blocks;
+}
+function selectedTurnFailureFacts(normalized) {
+  return {
+    ...normalized.origin ? { origin: normalized.origin } : {},
+    ...normalized.acp ? { acp: selectedAcpFacts(normalized.acp) } : {}
+  };
+}
+function selectedAcpFacts(acp) {
+  const data = isRecord3(acp.data) ? acp.data : {};
+  const selected = {
+    ...typeof data.message === "string" && data.message.trim() ? { message: data.message } : {},
+    ...typeof data.details === "string" ? { details: data.details } : {}
+  };
+  return {
+    code: acp.code,
+    message: acp.message,
+    ...Object.keys(selected).length > 0 ? { data: selected } : {}
+  };
 }
 function legacyTerminalEventFromTurnResult(result) {
   if (result.status === "failed")
@@ -39725,6 +41734,7 @@ function legacyTerminalEventFromTurnResult(result) {
     ...result._meta === undefined ? {} : { _meta: result._meta }
   };
 }
+var RUNTIME_CANCEL_DEADLINE_MS = 1e4;
 async function settleAttempt(run) {
   try {
     return {
@@ -39741,7 +41751,10 @@ async function settleAttempt(run) {
 function firstFailedAttempt(attempts) {
   return attempts.find((attempt) => !attempt.ok);
 }
-function isoNow4() {
+function turnNotActiveError(recordId, cause) {
+  return new AcpRuntimeError("ACP_TURN_NOT_ACTIVE", `ACP session ${recordId} has no active turn to steer. Start a turn instead.`, cause === undefined ? undefined : { cause });
+}
+function isoNow3() {
   return (/* @__PURE__ */ new Date()).toISOString();
 }
 function isUnsupportedSessionCloseError(error) {
@@ -39769,7 +41782,7 @@ async function startRuntimeClient(client, agent, timeoutMs) {
   } catch (error) {
     if (!(error instanceof TimeoutError))
       throw error;
-    throw new AcpRuntimeError("ACP_SESSION_INIT_FAILED", `ACP agent ${path72.basename(agent.agentArgv?.[0] ?? agent.agentCommand.split(/\s+/)[0])} did not complete ACP initialization within ${timeoutMs}ms. Check that the configured command starts an ACP server.`, { cause: error });
+    throw new AcpRuntimeError("ACP_SESSION_INIT_FAILED", `ACP agent ${path73.basename(agent.agentArgv?.[0] ?? agent.agentCommand.split(/\s+/)[0])} did not complete ACP initialization within ${timeoutMs}ms. Check that the configured command starts an ACP server.`, { cause: error });
   }
 }
 async function withSessionSetupTimeout(method, request, timeoutMs) {
@@ -39838,6 +41851,7 @@ var AcpRuntimeManager = class {
     const clientOptions = {
       ...options,
       onAcpMessage: options.processLaunchScope?.kind === "runtime-session" ? this.observeAcpMessage : undefined,
+      launchProcess: this.options.launchProcess,
       agentProcessEnv: this.options.agentProcessEnv,
       agentProcessEnvAllow: this.options.agentProcessEnvAllow,
       agentProcessEnvBlock: this.options.agentProcessEnvBlock,
@@ -39972,7 +41986,7 @@ var AcpRuntimeManager = class {
     const { record, conversation } = target;
     if (active?.connected)
       record.acpx = active.acpxState;
-    record.lastUsedAt = isoNow4();
+    record.lastUsedAt = isoNow3();
     applyConversation(record, conversation);
     applyLifecycleSnapshotToRecord(record, owner.client.getAgentLifecycleSnapshot());
     await this.refreshClosedState(record);
@@ -39982,6 +41996,8 @@ var AcpRuntimeManager = class {
     const active = owner.activeTurn;
     if (active) {
       const { task, turn } = active;
+      if (!this.ownsTurnUpdate(turn, notification))
+        return;
       if (turn.connected) {
         turn.acpxState = recordSessionUpdate(turn.conversation, turn.acpxState, notification);
         owner.checkpoint.request();
@@ -40003,8 +42019,17 @@ var AcpRuntimeManager = class {
       owner.pendingSessionUpdates.push(notification);
       return;
     }
+    if (notification.sessionId !== projection.record.acpSessionId)
+      return;
     projection.record.acpx = recordSessionUpdate(projection.conversation, projection.record.acpx, notification);
     owner.checkpoint.request();
+  }
+  ownsTurnUpdate(turn, notification) {
+    if (turn.updateSessionId === undefined) {
+      turn.owner.pendingSessionUpdates.push(notification);
+      return false;
+    }
+    return notification.sessionId === turn.updateSessionId;
   }
   routeOwnedClientOperation(owner, operation) {
     const active = owner.activeTurn;
@@ -40066,7 +42091,7 @@ var AcpRuntimeManager = class {
     if (!owner)
       return;
     this.removeRetainedSessionOwner(owner);
-    await this.stopSessionOwner(owner);
+    return await this.stopSessionOwner(owner);
   }
   async stopSessionOwner(owner) {
     const flushAttempt = await settleAttempt(async () => this.flushSessionOwner(owner));
@@ -40111,7 +42136,7 @@ var AcpRuntimeManager = class {
       return;
     });
     record.closed = true;
-    record.closedAt = latest?.closedAt ?? record.closedAt ?? isoNow4();
+    record.closedAt = latest?.closedAt ?? record.closedAt ?? isoNow3();
     if (latest?.acpx?.reset_on_next_ensure === true)
       record.acpx = {
         ...record.acpx,
@@ -40186,6 +42211,8 @@ var AcpRuntimeManager = class {
       }
     }
     let controlClient;
+    let controlOwner;
+    let retained = false;
     let controlledRecord = record;
     const checkpoint = new LiveSessionCheckpoint({ save: async () => this.options.sessionStore.save(controlledRecord) });
     try {
@@ -40225,7 +42252,24 @@ var AcpRuntimeManager = class {
         replacingMode: replayOptions?.replacingMode,
         replacingConfigOption: replayOptions?.replacingConfigOption,
         authority,
-        run
+        run: async (context) => {
+          if (replayOptions?.retainConnection) {
+            controlOwner = this.createSessionOwner({
+              client: context.client,
+              sessionKey: context.record.name ?? context.record.acpxRecordId,
+              mode: sessionMode
+            });
+            this.attachIdleProjection(controlOwner, context.record);
+          }
+          return await run(context);
+        },
+        retainConnection: async () => {
+          if (!controlOwner || !controlOwner.client.hasReusableSession(controlledRecord.acpSessionId))
+            return false;
+          await this.retainInitializedSessionOwner(controlOwner, controlledRecord);
+          retained = true;
+          return true;
+        }
       }));
       this.controlSessionRecords.delete(record.acpxRecordId);
       const flushed = await settleAttempt(async () => checkpoint.flush());
@@ -40236,16 +42280,15 @@ var AcpRuntimeManager = class {
       return result.value.value;
     } finally {
       this.controlSessionRecords.delete(record.acpxRecordId);
-      if (controlClient)
+      if (controlClient && !retained)
         this.liveClients.delete(controlClient);
     }
   }
   refreshOwnedRecordLifecycle(owner, record) {
-    record.lastUsedAt = isoNow4();
+    record.lastUsedAt = isoNow3();
     record.closed = false;
     record.closedAt = undefined;
-    record.protocolVersion = owner.client.initializeResult?.protocolVersion;
-    record.agentCapabilities = owner.client.initializeResult?.agentCapabilities;
+    applyInitializeResultToRecord(record, owner.client.initializeResult);
     applyLifecycleSnapshotToRecord(record, owner.client.getAgentLifecycleSnapshot());
   }
   async ensureSession(input) {
@@ -40289,7 +42332,7 @@ var AcpRuntimeManager = class {
     }
   }
   async ensureSessionWithOwnership(input) {
-    const cwd = path72.resolve(input.cwd?.trim() || this.options.cwd);
+    const cwd = path73.resolve(input.cwd?.trim() || this.options.cwd);
     const { agentCommand, agentArgv } = normalizeAgentCommandInput(this.options.agentRegistry.resolve(input.agent));
     const agent = {
       cwd,
@@ -40357,7 +42400,7 @@ var AcpRuntimeManager = class {
       return false;
     if (input.mode === "persistent")
       return true;
-    return Boolean(existing.owner && !existing.record.closed && this.pendingOneShotRecordIds.get(input.sessionKey) === existing.record.acpxRecordId && this.retainedSessionOwners.get(existing.record.acpxRecordId) === existing.owner && isDeepStrictEqual(sessionOptionsFromRecord(existing.record), normalizeSessionOptionShape(input.sessionOptions)));
+    return Boolean(existing.owner && !existing.record.closed && this.pendingOneShotRecordIds.get(input.sessionKey) === existing.record.acpxRecordId && this.retainedSessionOwners.get(existing.record.acpxRecordId) === existing.owner && isDeepStrictEqual2(sessionOptionsFromRecord(existing.record), normalizeSessionOptionShape(input.sessionOptions)));
   }
   assertRuntimeSessionIdle(recordId) {
     if (this.sessionTasks.has(recordId) || this.runtimeOperationLocks.has(recordId))
@@ -40468,8 +42511,7 @@ var AcpRuntimeManager = class {
       agentSessionId: session.agentSessionId
     });
     this.closingActiveRecords.delete(record.acpxRecordId);
-    record.protocolVersion = client.initializeResult?.protocolVersion;
-    record.agentCapabilities = client.initializeResult?.agentCapabilities;
+    applyInitializeResultToRecord(record, client.initializeResult);
     this.attachIdleProjection(owner, record);
     applyConfigOptionsToRecord(record, session.sessionResult);
     const modelApplication = await applyRequestedModelIfAdvertised({
@@ -40590,6 +42632,7 @@ var AcpRuntimeManager = class {
         turn = await this.prepareRuntimeTurn(task);
         const { sessionId } = await this.connectRuntimeTurn(task, turn);
         this.assertOpen();
+        const firstTurn = turn.record.lastRequestId === undefined;
         await this.resolveRuntimeTurnReady(task, turn);
         if (this.cancelRuntimeTurnBeforePrompt(task))
           terminalResult = {
@@ -40597,8 +42640,8 @@ var AcpRuntimeManager = class {
             stopReason: "cancelled"
           };
         else {
-          const response = await this.runRuntimePrompt(task, turn, sessionId);
-          this.updateCompletedRuntimeTurn(turn);
+          const response = await this.settleSteeredPrompts(turn, await this.runRuntimePrompt(task, turn, sessionId));
+          await this.updateCompletedRuntimeTurn(turn, firstTurn, response.stopReason, task.input.signal);
           terminalResult = {
             status: response.stopReason === "cancelled" ? "cancelled" : "completed",
             ...response.stopReason ? { stopReason: response.stopReason } : {},
@@ -40616,6 +42659,89 @@ var AcpRuntimeManager = class {
     }
     task.settleResult(terminalResult);
   }
+  async settleSteeredPrompts(turn, response) {
+    turn.lastPromptResult = response;
+    while (turn.steeredPrompts.size > 0)
+      await Promise.all(turn.steeredPrompts);
+    turn.acceptingSteers = false;
+    return turn.lastPromptResult;
+  }
+  releaseAfterSteeredPrompts(turn) {
+    if (turn.steeredPrompts.size === 0)
+      return;
+    return (async () => {
+      while (turn.steeredPrompts.size > 0)
+        await Promise.allSettled(turn.steeredPrompts);
+    })();
+  }
+  steerTurn(input) {
+    this.assertOpen();
+    const recordId = input.handle.acpxRecordId ?? input.handle.sessionKey;
+    const controller = this.activeControllers.get(recordId);
+    if (!controller)
+      return Promise.reject(turnNotActiveError(recordId));
+    return this.trackTask(controller.steer(input));
+  }
+  async steerRuntimeTurn(task, turn, input) {
+    const recordId = turn.record.acpxRecordId;
+    await task.promptStarted.promise.catch((error) => {
+      throw turnNotActiveError(recordId, error);
+    });
+    assertControlAuthority(input);
+    if (!turn.acceptingSteers || !task.state.turnActive)
+      throw turnNotActiveError(recordId);
+    const method = resolveSteeringMethod(turn.client.initializeResult);
+    if (!method)
+      throw new AcpRuntimeError("ACP_STEERING_UNSUPPORTED", `ACP agent for session ${recordId} does not support steering an active turn.`);
+    const prompt = toPromptInput(input.text, input.attachments);
+    if (method === "_session/steering") {
+      if (await turn.client.steer(turn.activeSessionId, prompt, task.input) !== "injected")
+        throw turnNotActiveError(recordId);
+      this.recordSteerSubmission(turn, prompt, input.requestId);
+      return;
+    }
+    const { requestId } = input;
+    const written = createDeferred();
+    let delivered = false;
+    let promptMessageId;
+    const steered = runPromptTurn({
+      client: turn.client,
+      sessionId: turn.activeSessionId,
+      prompt,
+      timeoutMs: task.input.timeoutMs ?? this.options.timeoutMs,
+      conversation: turn.conversation,
+      get promptMessageId() {
+        return promptMessageId;
+      },
+      onPromptRequestWritten: () => {
+        delivered = true;
+        written.resolve();
+        promptMessageId = this.recordSteerSubmission(turn, prompt, requestId);
+      },
+      onElicitation: task.input.onElicitation,
+      onPermissionRequest: task.input.onPermissionRequest,
+      authority: task.input,
+      steer: true,
+      releaseRequestsAfter: () => this.releaseAfterSteeredPrompts(turn)
+    }).then((result) => {
+      turn.lastPromptResult = result;
+      return result;
+    });
+    const tracked = steered.catch((error) => {
+      if (delivered)
+        throw error;
+    });
+    turn.steeredPrompts.add(tracked);
+    const remove = () => turn.steeredPrompts.delete(tracked);
+    tracked.then(remove, remove);
+    await Promise.race([written.promise, steered]);
+  }
+  recordSteerSubmission(turn, prompt, requestId) {
+    const promptMessageId = recordPromptSubmission(turn.conversation, prompt, isoNow3(), requestId);
+    turn.record.lastRequestId = requestId;
+    turn.owner.checkpoint.request();
+    return promptMessageId;
+  }
   async runRuntimePrompt(task, turn, sessionId) {
     return await runPromptTurn({
       client: turn.client,
@@ -40627,7 +42753,8 @@ var AcpRuntimeManager = class {
       onPromptRequestWritten: () => task.promptStarted.resolve(),
       onElicitation: task.input.onElicitation,
       onPermissionRequest: task.input.onPermissionRequest,
-      authority: task.input
+      authority: task.input,
+      releaseRequestsAfter: () => this.releaseAfterSteeredPrompts(turn)
     });
   }
   async prepareRuntimeTurn(task) {
@@ -40663,8 +42790,8 @@ var AcpRuntimeManager = class {
     const conversation = cloneSessionConversation(record);
     const acpxState = cloneSessionAcpxState(record.acpx);
     try {
-      const promptStartedAt = isoNow4();
-      const promptMessageId = recordPromptSubmission(conversation, task.promptInput, promptStartedAt);
+      const promptStartedAt = isoNow3();
+      const promptMessageId = recordPromptSubmission(conversation, task.promptInput, promptStartedAt, task.input.requestId);
       record.lastPromptAt = promptStartedAt;
       record.lastUsedAt = promptStartedAt;
       record.acpx = acpxState;
@@ -40726,7 +42853,10 @@ var AcpRuntimeManager = class {
       owner,
       connected,
       promptMessageId,
-      activeSessionId: record.acpSessionId
+      activeSessionId: record.acpSessionId,
+      updateSessionId: record.acpSessionId,
+      acceptingSteers: true,
+      steeredPrompts: /* @__PURE__ */ new Set
     };
   }
   activateRuntimeTurn(task, turn) {
@@ -40770,12 +42900,14 @@ var AcpRuntimeManager = class {
   buildRuntimeTurnController(task, turn) {
     return {
       hasActivePrompt: () => turn.client.hasActivePrompt(),
+      steer: async (input) => await this.steerRuntimeTurn(task, turn, input),
       requestCancelActivePrompt: async () => await this.requestRuntimeTurnCancel(task, turn),
       setSessionMode: async (modeId, authority) => {
         await this.waitForRuntimeControlSession(task, turn);
         await turn.client.setSessionMode(turn.activeSessionId, modeId, authority);
         const nextState = cloneSessionAcpxState(turn.acpxState) ?? {};
         nextState.desired_mode_id = modeId;
+        nextState.current_mode_id = modeId;
         turn.acpxState = nextState;
         await turn.owner.checkpoint.checkpoint();
       },
@@ -40806,10 +42938,20 @@ var AcpRuntimeManager = class {
   async requestRuntimeTurnCancel(task, turn) {
     if (!task.state.turnActive)
       return false;
-    if (turn.client.hasActivePrompt())
+    if (turn.client.hasActivePrompt()) {
+      this.armRuntimeTurnCancelDeadline(task, turn);
       return await turn.client.requestCancelActivePrompt();
+    }
     task.state.pendingCancel = true;
     return true;
+  }
+  armRuntimeTurnCancelDeadline(task, turn) {
+    task.state.cancelDeadline ??= setTimeout(() => {
+      if (!task.state.turnActive || !turn.client.hasActivePrompt())
+        return;
+      task.state.cancelDeadlineExpired = true;
+      this.closeClient(turn.client).catch(() => {});
+    }, this.deps.cancelDeadlineMs ?? RUNTIME_CANCEL_DEADLINE_MS);
   }
   async setRuntimeResolvedSessionConfigOption(task, turn, configId, value, authority) {
     await this.waitForRuntimeControlSession(task, turn);
@@ -40862,7 +43004,12 @@ var AcpRuntimeManager = class {
       activeController: task.state.activeController,
       onClientAvailable: () => this.publishRuntimeTurnController(task, turn),
       onConnectedRecord: (connectedRecord) => {
-        connectedRecord.lastPromptAt = isoNow4();
+        connectedRecord.lastPromptAt = isoNow3();
+      },
+      onSessionReplacement: (sessionId) => {
+        turn.updateSessionId = sessionId;
+        if (sessionId !== undefined)
+          this.drainPendingSessionUpdates(turn.owner);
       },
       onSessionIdResolved: (sessionIdValue) => {
         turn.activeSessionId = sessionIdValue;
@@ -40877,10 +43024,10 @@ var AcpRuntimeManager = class {
   async resolveRuntimeTurnReady(task, turn) {
     task.sessionReady.resolve();
     turn.record.lastRequestId = task.input.requestId;
-    turn.record.lastPromptAt = isoNow4();
+    turn.record.lastPromptAt = isoNow3();
     turn.record.closed = false;
     turn.record.closedAt = undefined;
-    turn.record.lastUsedAt = isoNow4();
+    turn.record.lastUsedAt = isoNow3();
     await turn.owner.checkpoint.checkpoint();
   }
   cancelRuntimeTurnBeforePrompt(task) {
@@ -40890,13 +43037,27 @@ var AcpRuntimeManager = class {
     task.promptStarted.reject(/* @__PURE__ */ new Error("ACP turn cancelled before prompt submission."));
     return true;
   }
-  updateCompletedRuntimeTurn(turn) {
+  async updateCompletedRuntimeTurn(turn, firstTurn, stopReason, signal) {
     turn.record.acpSessionId = turn.activeSessionId;
     reconcileAgentSessionId(turn.record, turn.record.agentSessionId);
-    turn.record.protocolVersion = turn.client.initializeResult?.protocolVersion;
-    turn.record.agentCapabilities = turn.client.initializeResult?.agentCapabilities;
+    applyInitializeResultToRecord(turn.record, turn.client.initializeResult);
+    if (firstTurn && stopReason === "end_turn" && !signal?.aborted)
+      await this.fillMissingFirstTurnTitle(turn);
+  }
+  async fillMissingFirstTurnTitle({ client, conversation, record }) {
+    if (conversation.title != null || !record.agentCapabilities?.sessionCapabilities?.list)
+      return;
+    const title = await withTimeout2(client.listSessions({ cwd: record.cwd }), 500).then(({ sessions }) => sessions.find((session) => session.sessionId === record.acpSessionId && session.cwd === record.cwd)?.title?.trim()).catch(() => {
+      return;
+    });
+    if (title)
+      conversation.title ??= title;
   }
   handleRuntimeTurnFailure(task, error) {
+    if (task.state.cancelDeadlineExpired) {
+      const deadlineMs = this.deps.cancelDeadlineMs ?? RUNTIME_CANCEL_DEADLINE_MS;
+      return this.failRuntimeTurn(task, new AcpRuntimeError("ACP_TURN_FAILED", `ACP agent did not answer session/cancel within ${deadlineMs}ms; stopped the agent process.`, { cause: error }));
+    }
     if (!task.input.signal?.aborted || error !== task.input.signal.reason)
       return this.failRuntimeTurn(task, error);
     task.promptStarted.reject(error);
@@ -40916,12 +43077,14 @@ var AcpRuntimeManager = class {
         message: normalized.message,
         ...normalized.code ? { code: normalized.code } : {},
         ...normalized.detailCode ? { detailCode: normalized.detailCode } : {},
-        ...normalized.retryable !== undefined ? { retryable: normalized.retryable } : {}
+        ...normalized.retryable !== undefined ? { retryable: normalized.retryable } : {},
+        ...selectedTurnFailureFacts(normalized)
       }
     };
   }
   async finalizeRuntimeTurn(task, turn) {
     task.state.turnActive = false;
+    clearTimeout(task.state.cancelDeadline);
     const abortHandlerAttempt = await settleAttempt(() => task.input.signal?.removeEventListener("abort", task.abortHandler));
     const recordAttempt = await settleAttempt(async () => turn ? await this.finalizeRuntimeTurnRecord(turn) : false);
     let failure = firstFailedAttempt([abortHandlerAttempt, recordAttempt]);
@@ -41062,10 +43225,13 @@ var AcpRuntimeManager = class {
       const response = await client.setSessionConfigOption(sessionId, configId, value, models, authority);
       connectedRecord.acpx = applyConfigOptionSelection(connectedRecord.acpx, configId, value, response, modelConfigId, resolvedValue);
       return response;
-    }, { replacingConfigOption: {
-      key,
-      resolve: (connectedRecord) => resolveSupportedConfigOptionId(connectedRecord, key)
-    } }, authority);
+    }, {
+      retainConnection: authority?.retainConnection,
+      replacingConfigOption: {
+        key,
+        resolve: (connectedRecord) => resolveSupportedConfigOptionId(connectedRecord, key)
+      }
+    }, authority);
   }
   async cancel(handle) {
     await this.activeControllers.get(handle.acpxRecordId ?? handle.sessionKey)?.requestCancelActivePrompt();
@@ -41108,7 +43274,7 @@ var AcpRuntimeManager = class {
   }
   async saveClosedRuntimeRecord(record, reset) {
     record.closed = true;
-    record.closedAt = isoNow4();
+    record.closedAt = isoNow3();
     if (reset)
       record.acpx = {
         ...record.acpx,
@@ -41137,7 +43303,7 @@ var AcpRuntimeManager = class {
       }
       await this.retrySessionCleanup(record.acpxRecordId);
     } else
-      await this.closeRetainedSessionOwner(record.acpxRecordId);
+      return await this.closeRetainedSessionOwner(record.acpxRecordId);
   }
   async closeBackendSession(record) {
     const connection = await this.acquireBackendCloseConnection(record);
@@ -41216,13 +43382,13 @@ var FileSessionStore = class {
     this.stateDir = stateDir;
   }
   get sessionDir() {
-    return path72.join(this.stateDir, "sessions");
+    return path73.join(this.stateDir, "sessions");
   }
   filePath(sessionId) {
-    return path72.join(this.sessionDir, `${safeSessionId2(sessionId)}.json`);
+    return path73.join(this.sessionDir, `${safeSessionId2(sessionId)}.json`);
   }
   async ensureDir() {
-    await fs73.mkdir(this.sessionDir, {
+    await fs74.mkdir(this.sessionDir, {
       recursive: true,
       mode: 448
     });
@@ -41231,7 +43397,7 @@ var FileSessionStore = class {
     await this.ensureDir();
     let payload;
     try {
-      payload = await fs73.readFile(this.filePath(sessionId), "utf8");
+      payload = await fs74.readFile(this.filePath(sessionId), "utf8");
     } catch (error) {
       if (error.code === "ENOENT")
         return;
@@ -41251,9 +43417,20 @@ var FileSessionStore = class {
     assertPersistedKeyPolicy(persisted);
     await writePrivateJsonFile(this.filePath(record.acpxRecordId), persisted);
   }
+  async prune(options = {}) {
+    const { before, olderThanMs } = options;
+    if (olderThanMs !== undefined && !(Number.isFinite(olderThanMs) && olderThanMs >= 0) || before !== undefined && Number.isNaN(before.getTime()))
+      throw new AcpRuntimeError("ACP_INVALID_RUNTIME_OPTION", "prune requires a valid before date or a finite, non-negative olderThanMs");
+    return await pruneSessions({
+      before,
+      olderThanMs,
+      dryRun: options.dryRun,
+      sessionDir: this.sessionDir
+    });
+  }
 };
 function createFileSessionStore(options) {
-  return new FileSessionStore(path72.resolve(options.stateDir));
+  return new FileSessionStore(path73.resolve(options.stateDir));
 }
 var ACPX_RUNTIME_HANDLE_PREFIX = "acpx:v2:";
 function encodeAcpxRuntimeHandleState(state) {
@@ -41332,7 +43509,9 @@ var AcpxRuntime = class {
       ok: report.ok,
       code: report.ok ? undefined : "ACP_BACKEND_UNAVAILABLE",
       message: report.message,
-      details: normalizeRuntimeDetails(report.details)
+      details: normalizeRuntimeDetails(report.details),
+      ...report.agentInfo ? { agentInfo: report.agentInfo } : {},
+      ...report.agentCapabilities ? { agentCapabilities: report.agentCapabilities } : {}
     };
   }
   resolveSessionIdentity(input) {
@@ -41429,6 +43608,13 @@ var AcpxRuntime = class {
       }
     };
   }
+  async steerTurn(input) {
+    const { handle } = this.resolveManagerHandle(input.handle);
+    await (await this.getManager()).steerTurn({
+      ...input,
+      handle
+    });
+  }
   async* runTurn(input) {
     const timeoutMs = input.timeoutMs;
     validateRuntimeTimeoutMs(timeoutMs);
@@ -41449,9 +43635,9 @@ var AcpxRuntime = class {
   }
   async getCapabilities(input) {
     if (!input?.handle)
-      return capabilitiesFromRecord(undefined);
+      return capabilitiesFromRecord(undefined, { steering: false });
     const { handle } = this.resolveManagerHandle(input.handle);
-    return capabilitiesFromRecord(await this.options.sessionStore.load(handle.acpxRecordId ?? handle.sessionKey));
+    return capabilitiesFromRecord(await this.options.sessionStore.load(handle.acpxRecordId ?? handle.sessionKey), { steering: true });
   }
   async getStatus(input) {
     const { handle } = this.resolveManagerHandle(input.handle);
@@ -41555,13 +43741,13 @@ var AcpxRuntime = class {
 // src/shared/live-registry.ts
 import { chmodSync, existsSync, mkdirSync, readdirSync as readdirSync2, readFileSync as readFileSync2, unlinkSync, writeFileSync } from "node:fs";
 import os5 from "node:os";
-import path73 from "node:path";
+import path74 from "node:path";
 function defaultLiveRegistryDir(homeDir = os5.homedir()) {
-  return path73.join(homeDir, ".acpx", "openchamber-live");
+  return path74.join(homeDir, ".acpx", "openchamber-live");
 }
 function registrationFilePath(instanceId, dir = defaultLiveRegistryDir()) {
   const safe = instanceId.replace(/[^A-Za-z0-9_.-]/g, "_");
-  return path73.join(dir, `${safe}.json`);
+  return path74.join(dir, `${safe}.json`);
 }
 function writeLiveRegistration(registration, dir = defaultLiveRegistryDir()) {
   mkdirSync(dir, { recursive: true, mode: 448 });
@@ -41585,7 +43771,7 @@ function removeLiveRegistration(instanceId, dir = defaultLiveRegistryDir()) {
 import { constants as fsConstants2 } from "node:fs";
 import { accessSync, existsSync as existsSync2, readFileSync as readFileSync3, statSync as statSync2 } from "node:fs";
 import os6 from "node:os";
-import path74 from "node:path";
+import path75 from "node:path";
 import { createHash as createHash3 } from "node:crypto";
 var CLAUDE_ADAPTER_PACKAGE = "@agentclientprotocol/claude-agent-acp@^0.95.0";
 var OPENCODE_FALLBACK_PACKAGE = "opencode-ai";
@@ -41594,31 +43780,31 @@ function expandHome(inputPath, homeDir = os6.homedir()) {
   if (inputPath === "~")
     return homeDir;
   if (inputPath.startsWith("~/") || inputPath.startsWith("~\\")) {
-    return path74.join(homeDir, inputPath.slice(2));
+    return path75.join(homeDir, inputPath.slice(2));
   }
   return inputPath;
 }
 function defaultTargetsFilePath(homeDir = os6.homedir()) {
-  return path74.join(homeDir, ".config", "openchamber-acpx", "targets.json");
+  return path75.join(homeDir, ".config", "openchamber-acpx", "targets.json");
 }
 function defaultAcpxStateDir(homeDir = os6.homedir()) {
-  return path74.join(homeDir, ".acpx");
+  return path75.join(homeDir, ".acpx");
 }
 function defaultAcpxSessionsDir(homeDir = os6.homedir()) {
-  return path74.join(defaultAcpxStateDir(homeDir), "sessions");
+  return path75.join(defaultAcpxStateDir(homeDir), "sessions");
 }
 function defaultCookieJarDir(homeDir = os6.homedir()) {
-  return path74.join(defaultAcpxStateDir(homeDir), "cookies");
+  return path75.join(defaultAcpxStateDir(homeDir), "cookies");
 }
 function cookieJarPathForTarget(targetId, url, homeDir = os6.homedir()) {
   const hash = createHash3("sha256").update(`${targetId}:${url}`).digest("hex").slice(0, 16);
   const safeId = targetId.replace(/[^A-Za-z0-9_.-]/g, "_");
-  return path74.join(defaultCookieJarDir(homeDir), `${safeId}-${hash}.json`);
+  return path75.join(defaultCookieJarDir(homeDir), `${safeId}-${hash}.json`);
 }
 function defaultSearchDirs(homeDir) {
   return [
-    path74.join(homeDir, ".local", "bin"),
-    path74.join(homeDir, ".local", "share", "mise", "shims"),
+    path75.join(homeDir, ".local", "bin"),
+    path75.join(homeDir, ".local", "share", "mise", "shims"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
     "/usr/bin",
@@ -41671,18 +43857,18 @@ function findExecutable(command, env = process.env, homeDir = os6.homedir(), pla
   if (!command)
     return;
   const exts = executableExtensions(env, platform);
-  if (command.includes("/") || command.includes("\\") || path74.isAbsolute(command)) {
+  if (command.includes("/") || command.includes("\\") || path75.isAbsolute(command)) {
     return resolveExecutableCandidate(expandHome(command, homeDir), exts);
   }
   const rawPath = getEnvCaseInsensitive(env, "PATH") ?? "";
-  const delimiter = platform === "win32" ? ";" : path74.delimiter;
+  const delimiter = platform === "win32" ? ";" : path75.delimiter;
   const pathDirs = rawPath.split(delimiter).map((dir) => dir.trim()).filter(Boolean);
   const seen = new Set;
   for (const dir of [...pathDirs, ...defaultSearchDirs(homeDir)]) {
     if (seen.has(dir))
       continue;
     seen.add(dir);
-    const found = resolveExecutableCandidate(path74.join(dir, command), exts);
+    const found = resolveExecutableCandidate(path75.join(dir, command), exts);
     if (found)
       return found;
   }
@@ -41916,7 +44102,7 @@ function buildBuiltinTargets(env, homeDir) {
 function resolveTargets(options = {}) {
   const env = options.env ?? process.env;
   const homeDir = options.homeDir ?? os6.homedir();
-  const cwd = options.cwd ? path74.resolve(options.cwd) : process.cwd();
+  const cwd = options.cwd ? path75.resolve(options.cwd) : process.cwd();
   const targetsFile = options.targetsFilePath ?? defaultTargetsFilePath(homeDir);
   const bridgeScriptPath = options.bridgeScriptPath;
   const runtimeBin = resolveJsRuntimeBinary(env, homeDir);
@@ -41925,8 +44111,8 @@ function resolveTargets(options = {}) {
     byId.set(target.id, target);
   }
   const acpxConfigFiles = [
-    path74.join(defaultAcpxStateDir(homeDir), "config.json"),
-    path74.join(cwd, ".acpxrc.json")
+    path75.join(defaultAcpxStateDir(homeDir), "config.json"),
+    path75.join(cwd, ".acpxrc.json")
   ];
   for (const file of acpxConfigFiles) {
     for (const [id, argv] of readAcpxAgents(file)) {
@@ -41934,11 +44120,11 @@ function resolveTargets(options = {}) {
       const resolvedExe = exe ? findExecutable(exe, env, homeDir) : undefined;
       const finalArgv = resolvedExe ? [resolvedExe, ...argv.slice(1)] : argv;
       const commandString = renderArgvCommand(finalArgv);
-      const isSsh = path74.basename(finalArgv[0] ?? "") === "ssh";
+      const isSsh = path75.basename(finalArgv[0] ?? "") === "ssh";
       byId.set(id, {
         id,
         name: `${id} (acpx config)`,
-        description: `Custom ACP target from ${path74.basename(file)}`,
+        description: `Custom ACP target from ${path75.basename(file)}`,
         transport: "stdio",
         isRemote: isSsh,
         argv: finalArgv,
@@ -41987,7 +44173,9 @@ function resolveTargets(options = {}) {
         authIssue,
         fs: false,
         terminal: false,
-        defaultCwd: entry.cwd
+        defaultCwd: entry.cwd,
+        defaultModel: entry.model,
+        defaultAgentMode: entry.agentMode
       });
       continue;
     }
@@ -41996,7 +44184,7 @@ function resolveTargets(options = {}) {
     const exe = rawArgv[0];
     const resolvedExe = exe ? findExecutable(exe, env, homeDir) : undefined;
     const finalArgv = resolvedExe ? [resolvedExe, ...rawArgv.slice(1)] : rawArgv;
-    const isSsh = finalArgv.length > 0 && path74.basename(finalArgv[0] ?? "") === "ssh";
+    const isSsh = finalArgv.length > 0 && path75.basename(finalArgv[0] ?? "") === "ssh";
     byId.set(id, {
       id,
       name: entry.name ?? id,
@@ -42008,9 +44196,11 @@ function resolveTargets(options = {}) {
       source: "targets-json",
       available: Boolean(finalArgv.length > 0 && resolvedExe),
       unavailableReason: finalArgv.length === 0 ? "Missing command in targets.json" : resolvedExe ? undefined : `Command not found: ${exe ?? id}`,
-      fs: entry.fs ?? !isSsh,
-      terminal: entry.terminal ?? !isSsh,
-      defaultCwd: entry.cwd
+      fs: isSsh ? false : entry.fs ?? true,
+      terminal: isSsh ? false : entry.terminal ?? true,
+      defaultCwd: entry.cwd,
+      defaultModel: entry.model,
+      defaultAgentMode: entry.agentMode
     });
   }
   return [...byId.values()];
@@ -42026,32 +44216,290 @@ function buildAgentRegistry(targets) {
 }
 
 // src/shared/session-store-view.ts
-import { existsSync as existsSync3, readdirSync as readdirSync3, readFileSync as readFileSync4, renameSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync3, readdirSync as readdirSync3, readFileSync as readFileSync4, renameSync, statSync as statSync3, writeFileSync as writeFileSync2 } from "node:fs";
 import os7 from "node:os";
-import path75 from "node:path";
-function readSavedAcpxSessionOptions(acpxRecordId, options = {}) {
+import path76 from "node:path";
+function findSessionRecordFile(acpxRecordId, options = {}) {
   const homeDir = options.homeDir ?? os7.homedir();
   const dir = options.sessionsDir ?? defaultAcpxSessionsDir(homeDir);
   if (!existsSync3(dir))
     return;
   const candidates = [
-    path75.join(dir, `${encodeURIComponent(acpxRecordId)}.json`),
-    path75.join(dir, `${acpxRecordId}.json`)
+    path76.join(dir, `${encodeURIComponent(acpxRecordId)}.json`),
+    path76.join(dir, `${acpxRecordId}.json`)
   ];
-  const filePath = candidates.find((candidate) => existsSync3(candidate));
-  if (!filePath)
-    return;
+  const direct = candidates.find((candidate) => existsSync3(candidate));
+  if (direct)
+    return direct;
+  let entries = [];
   try {
-    const parsed = JSON.parse(readFileSync4(filePath, "utf8"));
-    if (!parsed || typeof parsed !== "object" || !parsed.acpx)
-      return;
-    return {
-      currentModelId: typeof parsed.acpx.current_model_id === "string" ? parsed.acpx.current_model_id : undefined,
-      configOptions: Array.isArray(parsed.acpx.config_options) ? parsed.acpx.config_options : undefined
-    };
+    entries = readdirSync3(dir);
   } catch {
     return;
   }
+  for (const name of entries) {
+    if (!name.endsWith(".json") || name.startsWith("."))
+      continue;
+    const filePath = path76.join(dir, name);
+    const parsed = readRawRecordByFile(filePath);
+    if (parsed?.acpx_record_id === acpxRecordId)
+      return filePath;
+  }
+  return;
+}
+var recordCache = new Map;
+function readRawRecordByFile(filePath) {
+  try {
+    const st = statSync3(filePath);
+    const cached = recordCache.get(filePath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.record;
+    }
+    const parsed = JSON.parse(readFileSync4(filePath, "utf8"));
+    if (!parsed || typeof parsed !== "object")
+      return;
+    recordCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, record: parsed });
+    return parsed;
+  } catch {
+    recordCache.delete(filePath);
+    return;
+  }
+}
+function parseTokenUsage2(raw) {
+  if (!raw || typeof raw !== "object")
+    return;
+  const usage = {
+    ...typeof raw.input_tokens === "number" ? { inputTokens: raw.input_tokens } : {},
+    ...typeof raw.output_tokens === "number" ? { outputTokens: raw.output_tokens } : {},
+    ...typeof raw.cache_creation_input_tokens === "number" ? { cacheCreationInputTokens: raw.cache_creation_input_tokens } : {},
+    ...typeof raw.cache_read_input_tokens === "number" ? { cacheReadInputTokens: raw.cache_read_input_tokens } : {},
+    ...typeof raw.thought_tokens === "number" ? { thoughtTokens: raw.thought_tokens } : {},
+    ...typeof raw.total_tokens === "number" ? { totalTokens: raw.total_tokens } : {}
+  };
+  return Object.keys(usage).length > 0 ? usage : undefined;
+}
+function extractConfigValue(options, categoryOrId) {
+  if (!Array.isArray(options))
+    return;
+  const match = options.find((opt) => opt.category === categoryOrId || opt.id === categoryOrId);
+  return typeof match?.currentValue === "string" && match.currentValue.length > 0 ? match.currentValue : undefined;
+}
+function extractMetadataFromRecord(parsed) {
+  const configOptions = Array.isArray(parsed.acpx?.config_options) ? parsed.acpx.config_options : undefined;
+  const currentModelId = typeof parsed.acpx?.current_model_id === "string" && parsed.acpx.current_model_id.length > 0 ? parsed.acpx.current_model_id : extractConfigValue(configOptions, "model");
+  return {
+    acpSessionId: typeof parsed.acp_session_id === "string" ? parsed.acp_session_id : undefined,
+    title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim() : undefined,
+    currentModelId,
+    currentAgentMode: extractConfigValue(configOptions, "mode"),
+    currentThoughtLevel: extractConfigValue(configOptions, "thought_level") ?? extractConfigValue(configOptions, "reasoning_effort"),
+    tokenUsage: parseTokenUsage2(parsed.cumulative_token_usage),
+    configOptions
+  };
+}
+function readSavedAcpxSessionOptions(acpxRecordId, options = {}) {
+  const filePath = findSessionRecordFile(acpxRecordId, options);
+  if (!filePath)
+    return;
+  const parsed = readRawRecordByFile(filePath);
+  if (!parsed)
+    return;
+  return extractMetadataFromRecord(parsed);
+}
+function parseTimestamp(iso) {
+  if (!iso)
+    return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+function isOneshotRecordId(acpxRecordId) {
+  return acpxRecordId.includes(":oneshot:");
+}
+function inferAgentAndTransport(agentCommand, targets) {
+  const normalized = agentCommand.trim();
+  for (const target of targets) {
+    if (target.commandString === normalized) {
+      return { agent: target.id, transport: target.transport };
+    }
+  }
+  if (normalized.includes("claude-agent-acp"))
+    return { agent: "claude", transport: "stdio" };
+  if (normalized.includes("gemini") && normalized.includes("--acp"))
+    return { agent: "gemini", transport: "stdio" };
+  if (normalized.includes("agy"))
+    return { agent: "agy", transport: "stdio" };
+  if (normalized.includes("opencode") && normalized.includes("acp"))
+    return { agent: "opencode", transport: "stdio" };
+  if (normalized.includes("--transport ws"))
+    return { agent: "remote-ws", transport: "ws" };
+  if (normalized.includes("--transport http"))
+    return { agent: "remote-http", transport: "http" };
+  const firstToken = path76.basename(normalized.split(/\s+/u)[0] ?? normalized);
+  return { agent: firstToken || "custom", transport: "stdio" };
+}
+function extractLastAgentText(messages) {
+  if (!messages || messages.length === 0)
+    return;
+  for (let i = messages.length - 1;i >= 0; i--) {
+    const msg = messages[i];
+    if (!msg?.Agent?.content)
+      continue;
+    const text = msg.Agent.content.map((part) => typeof part.Text === "string" ? part.Text : "").filter(Boolean).join("").trim();
+    if (text)
+      return text.slice(0, 240);
+  }
+  return;
+}
+function parseToolInput(rawInput, fallback) {
+  if (typeof rawInput === "string" && rawInput.trim()) {
+    try {
+      return JSON.parse(rawInput);
+    } catch {
+      return rawInput;
+    }
+  }
+  return fallback;
+}
+function normalizeMessageParts(content, includeTools, includeThinking) {
+  if (!Array.isArray(content))
+    return [];
+  const parts = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object")
+      continue;
+    if (typeof part.Text === "string" && part.Text.length > 0) {
+      parts.push({ kind: "text", text: part.Text });
+      continue;
+    }
+    if (part.Thinking && includeThinking) {
+      const thinkingText = typeof part.Thinking === "string" ? part.Thinking : typeof part.Thinking.text === "string" ? part.Thinking.text : "";
+      if (thinkingText.length > 0) {
+        parts.push({ kind: "thinking", text: thinkingText });
+      }
+      continue;
+    }
+    if (part.ToolUse && includeTools) {
+      const name = typeof part.ToolUse.name === "string" ? part.ToolUse.name : "tool_use";
+      const input = parseToolInput(part.ToolUse.raw_input, part.ToolUse.input);
+      parts.push({
+        kind: "tool_use",
+        ...typeof part.ToolUse.id === "string" ? { id: part.ToolUse.id } : {},
+        name,
+        ...input !== undefined ? { input } : {}
+      });
+    }
+  }
+  return parts;
+}
+function readSavedAcpxSessionMessages(acpxRecordId, options = {}) {
+  const filePath = findSessionRecordFile(acpxRecordId, options);
+  if (!filePath)
+    return;
+  const parsed = readRawRecordByFile(filePath);
+  if (!parsed || !parsed.acpx_record_id)
+    return;
+  const meta = extractMetadataFromRecord(parsed);
+  const roleFilter = options.role ?? "all";
+  const includeTools = options.includeTools ?? true;
+  const includeThinking = options.includeThinking ?? false;
+  const normalized = [];
+  for (const msg of parsed.messages ?? []) {
+    if (msg?.User && (roleFilter === "all" || roleFilter === "user")) {
+      const parts = normalizeMessageParts(msg.User.content, includeTools, includeThinking);
+      if (parts.length > 0) {
+        normalized.push({
+          role: "user",
+          ...typeof msg.User.id === "string" ? { id: msg.User.id } : {},
+          parts
+        });
+      }
+    } else if (msg?.Agent && (roleFilter === "all" || roleFilter === "assistant")) {
+      const parts = normalizeMessageParts(msg.Agent.content, includeTools, includeThinking);
+      if (parts.length > 0) {
+        normalized.push({
+          role: "assistant",
+          ...typeof msg.Agent.id === "string" ? { id: msg.Agent.id } : {},
+          parts
+        });
+      }
+    }
+  }
+  const totalMessages = normalized.length;
+  let sliced = normalized;
+  if (options.last) {
+    sliced = normalized.slice(-1);
+  } else if (typeof options.limit === "number" && options.limit > 0) {
+    sliced = normalized.slice(-Math.floor(options.limit));
+  }
+  return {
+    acpxRecordId: parsed.acpx_record_id,
+    acpSessionId: meta.acpSessionId,
+    title: meta.title,
+    cwd: parsed.cwd,
+    closed: Boolean(parsed.closed),
+    currentModelId: meta.currentModelId,
+    currentAgentMode: meta.currentAgentMode,
+    currentThoughtLevel: meta.currentThoughtLevel,
+    tokenUsage: meta.tokenUsage,
+    totalMessages,
+    messages: sliced
+  };
+}
+function listSavedAcpxSessions(options = {}) {
+  const homeDir = options.homeDir ?? os7.homedir();
+  const dir = options.sessionsDir ?? defaultAcpxSessionsDir(homeDir);
+  if (!existsSync3(dir))
+    return [];
+  let entries = [];
+  try {
+    entries = readdirSync3(dir);
+  } catch {
+    return [];
+  }
+  const targets = options.targets ?? [];
+  const includeClosed = options.includeClosed ?? false;
+  const includeOneshot = options.includeOneshot ?? false;
+  const out = [];
+  for (const file of entries) {
+    if (!file.endsWith(".json") || file.startsWith("."))
+      continue;
+    const fullPath = path76.join(dir, file);
+    const parsed = readRawRecordByFile(fullPath);
+    if (!parsed || !parsed.acpx_record_id || !parsed.agent_command || !parsed.cwd) {
+      continue;
+    }
+    const isOneshot = isOneshotRecordId(parsed.acpx_record_id);
+    if (isOneshot && !includeOneshot)
+      continue;
+    if (parsed.closed && !includeClosed)
+      continue;
+    const { agent, transport } = inferAgentAndTransport(parsed.agent_command, targets);
+    const sessionKey = parsed.name?.trim() || "default";
+    const meta = extractMetadataFromRecord(parsed);
+    const updatedAt = Math.max(parseTimestamp(parsed.updated_at), parseTimestamp(parsed.last_used_at), parseTimestamp(parsed.last_prompt_at), parseTimestamp(parsed.created_at));
+    out.push({
+      id: isOneshot ? `${agent}:${parsed.cwd}:${parsed.acpx_record_id}` : `${agent}:${parsed.cwd}:${sessionKey}`,
+      acpxRecordId: parsed.acpx_record_id,
+      acpSessionId: meta.acpSessionId,
+      title: meta.title,
+      agent,
+      sessionKey,
+      cwd: parsed.cwd,
+      transport,
+      state: parsed.closed ? "closed" : "idle",
+      isOneshot,
+      requestId: parsed.last_request_id,
+      lastText: extractLastAgentText(parsed.messages),
+      currentModelId: meta.currentModelId,
+      currentAgentMode: meta.currentAgentMode,
+      currentThoughtLevel: meta.currentThoughtLevel,
+      tokenUsage: meta.tokenUsage,
+      startedAt: parseTimestamp(parsed.created_at) || undefined,
+      updatedAt,
+      eventCount: parsed.messages?.length ?? 0
+    });
+  }
+  return out.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 // src/plugin/elicitation.ts
@@ -42189,6 +44637,255 @@ async function runSessionElicitation(formDomain, sessionID, titlePrefix, request
   }
 }
 
+// src/plugin/permissions.ts
+import os8 from "node:os";
+import path77 from "node:path";
+var KNOWN_ACP_KINDS = new Set([
+  "read",
+  "edit",
+  "delete",
+  "move",
+  "search",
+  "execute",
+  "think",
+  "fetch",
+  "switch_mode",
+  "other"
+]);
+var SINGLE_PATH_KEYS = ["path", "file_path", "filePath", "Path", "TargetFile", "file", "filename", "directory", "dir", "SearchPath"];
+var EXTRA_PATH_KEYS = ["old_path", "new_path", "source", "destination", "src", "dest", "target", "from", "to"];
+var COMMAND_KEYS = ["command", "CommandLine", "cmd", "script"];
+var URL_KEYS = ["url", "Url", "uri", "href"];
+function normalizeKind(rawKind) {
+  if (!rawKind)
+    return "other";
+  const cleaned = rawKind.trim().toLowerCase();
+  return KNOWN_ACP_KINDS.has(cleaned) ? cleaned : "other";
+}
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
+}
+function expandHome2(inputPath, homeDir) {
+  if (inputPath === "~")
+    return homeDir;
+  if (inputPath.startsWith("~/") || inputPath.startsWith("~\\")) {
+    return path77.join(homeDir, inputPath.slice(2));
+  }
+  return inputPath;
+}
+function normalizeForComparison(p) {
+  const resolved = path77.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+function isInsideDir(filePath, dirPath) {
+  const target = normalizeForComparison(filePath);
+  const root = normalizeForComparison(dirPath);
+  if (target === root)
+    return true;
+  const rel = path77.relative(root, target);
+  return rel.length > 0 && !rel.startsWith("..") && !path77.isAbsolute(rel);
+}
+function extractPaths(rawInput, locations) {
+  const out = [];
+  const seen = new Set;
+  const push = (value) => {
+    if (typeof value !== "string")
+      return;
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed))
+      return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  if (Array.isArray(locations)) {
+    for (const loc of locations) {
+      push(loc?.path);
+    }
+  }
+  const rec = asRecord(rawInput);
+  if (rec) {
+    for (const key of SINGLE_PATH_KEYS)
+      push(rec[key]);
+    for (const key of EXTRA_PATH_KEYS)
+      push(rec[key]);
+    if (Array.isArray(rec.paths)) {
+      for (const item of rec.paths)
+        push(item);
+    }
+  }
+  return out;
+}
+function extractCommand(rawInput) {
+  const rec = asRecord(rawInput);
+  if (!rec)
+    return;
+  for (const key of COMMAND_KEYS) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return;
+}
+function extractUrl(rawInput) {
+  const rec = asRecord(rawInput);
+  if (!rec)
+    return;
+  for (const key of URL_KEYS) {
+    const val = rec[key];
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (/^https?:\/\/\S+$/i.test(trimmed))
+        return trimmed;
+    }
+  }
+  return;
+}
+function commandSavePatterns(command) {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.includes(`
+`))
+    return ["*"];
+  const tokens = trimmed.split(/\s+/u).filter(Boolean);
+  if (tokens.length === 0)
+    return ["*"];
+  const head = tokens[0];
+  if (tokens.length >= 2 && /^[A-Za-z0-9._-]+$/u.test(tokens[1])) {
+    return [`${head} ${tokens[1]} *`, `${head} *`, "*"];
+  }
+  return [`${head} *`, "*"];
+}
+function pathSavePatterns(paths) {
+  const globs = new Set;
+  for (const p of paths) {
+    const dir = path77.dirname(p).replace(/\\/g, "/");
+    globs.add(`${dir}/*`);
+  }
+  globs.add("*");
+  return [...globs];
+}
+function urlSavePatterns(url) {
+  try {
+    const parsed = new URL(url);
+    return [`${parsed.origin}/*`, "*"];
+  } catch {
+    return ["*"];
+  }
+}
+function acpFallbackClaim(kind, targetId, title, baseMetadata, reason) {
+  const action = `acp_${kind}`;
+  return {
+    action,
+    resources: [`${targetId}:${title}`],
+    save: [`${targetId}:*`],
+    metadata: {
+      ...baseMetadata,
+      mappedAction: action,
+      fallbackReason: reason
+    }
+  };
+}
+function buildPermissionClaims(input) {
+  const { request, targetId, isRemote, cwd, sessionKey } = input;
+  const homeDir = input.homeDir ?? os8.homedir();
+  const toolCall = request.raw.toolCall;
+  const kind = normalizeKind(request.inferredKind ?? toolCall.kind ?? undefined);
+  const title = toolCall.title?.trim() || toolCall.toolCallId || "ACP tool call";
+  const baseMetadata = {
+    source: "openchamber-acpx",
+    agent: targetId,
+    targetId,
+    sessionKey,
+    acpKind: kind,
+    kind,
+    title,
+    toolCallId: toolCall.toolCallId,
+    isRemote
+  };
+  if (isRemote) {
+    return [acpFallbackClaim(kind, targetId, title, baseMetadata, "remote-target-isolated")];
+  }
+  if (kind === "read" || kind === "search" || kind === "edit" || kind === "delete" || kind === "move") {
+    const rawPaths = extractPaths(toolCall.rawInput, toolCall.locations);
+    if (rawPaths.length === 0) {
+      return [acpFallbackClaim(kind, targetId, title, baseMetadata, "missing-path")];
+    }
+    const resolvedPaths = rawPaths.map((p) => {
+      const expanded = expandHome2(p, homeDir);
+      return path77.isAbsolute(expanded) ? path77.resolve(expanded) : path77.resolve(cwd, expanded);
+    });
+    const claims = [];
+    const externalDirs = new Set;
+    for (const fullPath of resolvedPaths) {
+      if (!isInsideDir(fullPath, cwd)) {
+        const parent = path77.dirname(fullPath).replace(/\\/g, "/");
+        externalDirs.add(`${parent}/*`);
+      }
+    }
+    if (externalDirs.size > 0) {
+      const extList = [...externalDirs];
+      claims.push({
+        action: "external_directory",
+        resources: extList,
+        save: extList,
+        metadata: {
+          ...baseMetadata,
+          mappedAction: "external_directory"
+        }
+      });
+    }
+    const nativeAction = kind === "read" || kind === "search" ? "read" : "edit";
+    claims.push({
+      action: nativeAction,
+      resources: resolvedPaths,
+      save: pathSavePatterns(resolvedPaths),
+      metadata: {
+        ...baseMetadata,
+        mappedAction: nativeAction,
+        paths: resolvedPaths
+      }
+    });
+    return claims;
+  }
+  if (kind === "execute") {
+    const command = extractCommand(toolCall.rawInput);
+    if (!command) {
+      return [acpFallbackClaim(kind, targetId, title, baseMetadata, "missing-command")];
+    }
+    return [
+      {
+        action: "shell",
+        resources: [command],
+        save: commandSavePatterns(command),
+        metadata: {
+          ...baseMetadata,
+          mappedAction: "shell",
+          command
+        }
+      }
+    ];
+  }
+  if (kind === "fetch") {
+    const url = extractUrl(toolCall.rawInput);
+    if (!url) {
+      return [acpFallbackClaim(kind, targetId, title, baseMetadata, "missing-url")];
+    }
+    return [
+      {
+        action: "webfetch",
+        resources: [url],
+        save: urlSavePatterns(url),
+        metadata: {
+          ...baseMetadata,
+          mappedAction: "webfetch",
+          url
+        }
+      }
+    ];
+  }
+  return [acpFallbackClaim(kind, targetId, title, baseMetadata, "non-io-acp-kind")];
+}
+
 // src/plugin/manager.ts
 var EVENT_RING_MAX = 200;
 var DEFAULT_PROMPT_TIMEOUT_SEC = 1800;
@@ -42200,8 +44897,9 @@ Configured ACP targets:
 class AcpHarnessManager {
   instanceId;
   host;
-  localRuntime;
-  remoteRuntime;
+  runtimeFactory;
+  dynamicRegistry;
+  runtimesByCaps = new Map;
   sessions = new Map;
   sessionsDir;
   liveDir;
@@ -42222,8 +44920,8 @@ class AcpHarnessManager {
         return buildAgentRegistry(targets).list();
       }
     };
-    const stateDir = host.sessionsDir ? path76.dirname(host.sessionsDir) : defaultAcpxStateDir(host.homeDir);
-    this.sessionsDir = host.sessionsDir ?? path76.join(stateDir, "sessions");
+    const stateDir = host.sessionsDir ? path78.dirname(host.sessionsDir) : defaultAcpxStateDir(host.homeDir);
+    this.sessionsDir = host.sessionsDir ?? path78.join(stateDir, "sessions");
     const factory = deps.runtimeFactory ?? ((opts) => new AcpxRuntime({
       cwd: opts.cwd,
       sessionStore: createFileSessionStore({ stateDir }),
@@ -42234,18 +44932,22 @@ class AcpHarnessManager {
       fs: opts.fs,
       terminal: opts.terminal
     }));
-    this.localRuntime = factory({
-      cwd: host.directory,
-      fs: true,
-      terminal: true,
-      agentRegistry: dynamicRegistry
+    this.dynamicRegistry = dynamicRegistry;
+    this.runtimeFactory = factory;
+  }
+  runtimeForCapabilities(fs, terminal) {
+    const key = `${fs}:${terminal}`;
+    const existing = this.runtimesByCaps.get(key);
+    if (existing)
+      return existing;
+    const created = this.runtimeFactory({
+      cwd: this.host.directory,
+      fs,
+      terminal,
+      agentRegistry: this.dynamicRegistry
     });
-    this.remoteRuntime = factory({
-      cwd: host.directory,
-      fs: false,
-      terminal: false,
-      agentRegistry: dynamicRegistry
-    });
+    this.runtimesByCaps.set(key, created);
+    return created;
   }
   async startControlServer() {
     if (this.registration)
@@ -42281,7 +44983,7 @@ class AcpHarnessManager {
   listTargets(cwd = this.host.directory) {
     return resolveTargets({
       cwd,
-      homeDir: this.host.homeDir ?? os8.homedir(),
+      homeDir: this.host.homeDir ?? os9.homedir(),
       env: process.env,
       targetsFilePath: this.host.targetsFilePath ?? defaultTargetsFilePath(this.host.homeDir),
       bridgeScriptPath: this.host.bridgeScriptPath
@@ -42307,18 +45009,6 @@ class AcpHarnessManager {
         return true;
     }
     return false;
-  }
-  activeBackgroundDescriptions() {
-    const active = [];
-    for (const entry of this.sessions.values()) {
-      if (entry.state === "running" && entry.activeTurn) {
-        active.push({
-          title: entry.label ?? `${entry.agent} · ${entry.sessionKey}`,
-          description: entry.toolTitle ?? "Running ACP turn"
-        });
-      }
-    }
-    return active;
   }
   getStatusPayload() {
     const targets = this.listTargets(this.host.directory).map((t) => ({
@@ -42347,30 +45037,36 @@ class AcpHarnessManager {
     const explicitSessionKey = input.sessionKey?.trim() || undefined;
     const ensureMode = input.mode ?? (explicitSessionKey ? "persistent" : "oneshot");
     const sessionKey = explicitSessionKey ?? (ensureMode === "oneshot" ? `oneshot-${requestId.slice(0, 8)}` : "default");
-    const cwd = path76.resolve(input.cwd ?? this.host.directory);
+    const cwd = path78.resolve(input.cwd ?? this.host.directory);
     const target = this.resolveTargetForCall(agent, cwd);
-    const runtime = target.isRemote ? this.remoteRuntime : this.localRuntime;
+    const runtime = target.isRemote ? this.runtimeForCapabilities(false, false) : this.runtimeForCapabilities(target.fs, target.terminal);
     const runInBackground = input.background ?? true;
+    const effectiveModel = input.model ?? target.defaultModel;
+    const effectiveAgentMode = input.agentMode ?? target.defaultAgentMode;
     const ensureInput = {
       sessionKey,
       agent: target.id,
       mode: ensureMode,
       cwd,
-      ...input.model ? { sessionOptions: { model: input.model } } : {}
+      ...effectiveModel ? { sessionOptions: { model: effectiveModel } } : {}
     };
     const handle = await runtime.ensureSession(ensureInput);
     const entry = this.upsertEntry(target, runtime, handle, sessionKey, cwd, ensureMode === "oneshot" ? requestId : undefined);
     const label = input.description?.trim();
     entry.label = label || undefined;
-    const savedOptions = (input.model || input.effort) && handle.acpxRecordId ? readSavedAcpxSessionOptions(handle.acpxRecordId, {
+    const savedOptions = (effectiveModel || input.effort) && handle.acpxRecordId ? readSavedAcpxSessionOptions(handle.acpxRecordId, {
       sessionsDir: this.sessionsDir,
       homeDir: this.host.homeDir
     }) : undefined;
-    if (input.agentMode && runtime.setMode) {
-      await runtime.setMode({ handle, mode: input.agentMode });
+    if (effectiveAgentMode && runtime.setMode) {
+      await runtime.setMode({ handle, mode: effectiveAgentMode });
+      entry.agentMode = effectiveAgentMode;
     }
-    if (input.model && runtime.setModel && savedOptions?.currentModelId !== input.model) {
-      await runtime.setModel({ handle, model: input.model });
+    if (effectiveModel && runtime.setModel && savedOptions?.currentModelId !== effectiveModel) {
+      await runtime.setModel({ handle, model: effectiveModel });
+      entry.model = effectiveModel;
+    } else if (effectiveModel) {
+      entry.model = effectiveModel;
     }
     if (input.effort && runtime.setConfigOption) {
       const effortKey = resolveEffortConfigOptionKey(savedOptions?.configOptions);
@@ -42379,9 +45075,10 @@ class AcpHarnessManager {
         throw new Error(`ACP target "${target.id}" does not advertise a thinking/effort config option (advertised: ${advertised.join(", ")})`);
       }
       await runtime.setConfigOption({ handle, key: effortKey, value: input.effort });
+      entry.effort = input.effort;
     }
     const onPermissionRequest = this.createPermissionHandler(entry, target.id, sessionKey, context);
-    const onElicitation = this.createElicitationHandler(target.name, context);
+    const onElicitation = this.createElicitationHandler(entry, target.name, context);
     const timeoutMs = (input.timeoutSec ?? DEFAULT_PROMPT_TIMEOUT_SEC) * 1000;
     const turn = runtime.startTurn({
       handle,
@@ -42420,6 +45117,7 @@ class AcpHarnessManager {
       }
       this.runBackgroundTurn(entry, turn, context.sessionID, ensureMode);
       const output = `Started **${target.id}** (${target.transport}) turn in background for session \`${sessionKey}\` (\`requestId\`: \`${requestId}\`). You will be woken automatically on completion, or you can inspect/cancel via \`acp_session\`.`;
+      const summary = formatDelegateSummary(entry.model, entry.agentMode, entry.effort, entry.toolTitle);
       return {
         content: output,
         metadata: {
@@ -42428,7 +45126,11 @@ class AcpHarnessManager {
           sessionKey,
           requestId,
           transport: target.transport,
-          toolTitle: entry.toolTitle
+          model: entry.model,
+          agentMode: entry.agentMode,
+          effort: entry.effort,
+          toolTitle: entry.toolTitle,
+          summary
         }
       };
     }
@@ -42461,11 +45163,28 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
             sessionKey,
             requestId,
             transport: target.transport,
-            toolTitle: "Cancelled"
+            model: entry.model,
+            agentMode: entry.agentMode,
+            effort: entry.effort,
+            toolTitle: "Cancelled",
+            summary: formatDelegateSummary(entry.model, entry.agentMode, entry.effort, "Cancelled")
           }
         };
       }
-      const finalOutput = formatTurnMarkdown(target, sessionKey, requestId, text, toolSummary);
+      const savedOptions = handle.acpxRecordId ? readSavedAcpxSessionOptions(handle.acpxRecordId, {
+        sessionsDir: this.sessionsDir,
+        homeDir: this.host.homeDir
+      }) : undefined;
+      const durationMs = entry.startedAt ? Date.now() - entry.startedAt : undefined;
+      const finalOutput = formatTurnMarkdown(target, sessionKey, requestId, text, toolSummary, {
+        durationMs,
+        savedOptions,
+        model: entry.model,
+        agentMode: entry.agentMode,
+        effort: entry.effort
+      });
+      const toolTitle = toolSummary.length > 0 ? `${toolSummary.length} tool call(s)` : "Completed";
+      const tokensLabel = formatTokenCount(savedOptions?.tokenUsage);
       return {
         content: finalOutput,
         metadata: {
@@ -42475,7 +45194,13 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
           requestId,
           transport: target.transport,
           stopReason: result.stopReason ?? "end_turn",
-          toolTitle: toolSummary.length > 0 ? `${toolSummary.length} tool call(s)` : "Completed"
+          model: entry.model,
+          agentMode: entry.agentMode,
+          effort: entry.effort,
+          durationMs,
+          ...savedOptions?.tokenUsage ? { tokenUsage: savedOptions.tokenUsage } : {},
+          toolTitle,
+          summary: formatDelegateSummary(entry.model, entry.agentMode, entry.effort, tokensLabel ? `${toolTitle} · ${tokensLabel}` : toolTitle)
         }
       };
     } finally {
@@ -42490,12 +45215,17 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
     }
   }
   async sessionAction(input) {
-    const cwd = path76.resolve(input.cwd ?? this.host.directory);
+    const cwd = path78.resolve(input.cwd ?? this.host.directory);
     if (input.action === "list") {
       const payload = this.getStatusPayload();
+      const readyCount = payload.targets.filter((t) => t.available && !t.authIssue).length;
       return {
         content: JSON.stringify(payload, null, 2),
-        metadata: { action: "list", sessionCount: payload.sessions.length }
+        metadata: {
+          action: "list",
+          sessionCount: payload.sessions.length,
+          summary: `${payload.sessions.length} session(s) · ${readyCount} target(s) ready`
+        }
       };
     }
     const agent = input.agent?.trim();
@@ -42503,40 +45233,98 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
       throw new Error(`Parameter "agent" is required for acp_session action "${input.action}"`);
     }
     const sessionKey = (input.sessionKey ?? "default").trim() || "default";
+    if (input.action === "messages") {
+      const liveEntry = this.findExistingEntry(agent, sessionKey, cwd);
+      let acpxRecordId = liveEntry?.handle.acpxRecordId;
+      if (!acpxRecordId) {
+        const saved = listSavedAcpxSessions({
+          sessionsDir: this.sessionsDir,
+          homeDir: this.host.homeDir,
+          includeClosed: true,
+          includeOneshot: true
+        }).find((item) => item.agent === agent && item.sessionKey === sessionKey && path78.resolve(item.cwd) === cwd);
+        acpxRecordId = saved?.acpxRecordId;
+      }
+      if (!acpxRecordId) {
+        throw new Error(`No session record found for ${agent} · ${sessionKey} in ${cwd}.`);
+      }
+      const messages = readSavedAcpxSessionMessages(acpxRecordId, {
+        sessionsDir: this.sessionsDir,
+        homeDir: this.host.homeDir,
+        role: input.role,
+        limit: input.limit ?? 10,
+        last: input.last,
+        includeTools: input.includeTools ?? true,
+        includeThinking: input.includeThinking ?? false
+      });
+      if (!messages) {
+        throw new Error(`No persisted transcript found on disk for ${agent} · ${sessionKey} (${acpxRecordId}).`);
+      }
+      return {
+        content: JSON.stringify(messages, null, 2),
+        metadata: {
+          action: "messages",
+          agent,
+          sessionKey,
+          totalMessages: messages.totalMessages,
+          returned: messages.messages.length,
+          summary: `${messages.messages.length}/${messages.totalMessages} msg(s) · ${agent} · ${sessionKey}`
+        }
+      };
+    }
     const entry = this.requireExistingEntry(agent, sessionKey, cwd);
     switch (input.action) {
       case "status": {
         const runtimeStatus = entry.runtime.getStatus ? await entry.runtime.getStatus({ handle: entry.handle }).catch(() => {
           return;
         }) : undefined;
-        const result = { snapshot: this.toSnapshot(entry), runtimeStatus };
+        const snapshot = this.toSnapshot(entry);
+        const result = { snapshot, runtimeStatus };
         return {
           content: JSON.stringify(result, null, 2),
-          metadata: { action: "status", agent: entry.agent, sessionKey, state: entry.state }
+          metadata: {
+            action: "status",
+            agent: entry.agent,
+            sessionKey,
+            state: snapshot.state,
+            summary: `${snapshot.state} · ${entry.agent} · ${sessionKey}`
+          }
         };
       }
       case "events": {
         const after = input.cursor ?? 0;
         const events = entry.events.filter((ev) => ev.cursor > after);
         const nextCursor = events.at(-1)?.cursor ?? entry.nextCursor - 1;
+        const state = this.effectiveState(entry);
         const result = {
           agent: entry.agent,
           sessionKey,
-          state: entry.state,
+          state,
           nextCursor: Math.max(0, nextCursor),
           events
         };
         return {
           content: JSON.stringify(result, null, 2),
-          metadata: { action: "events", agent: entry.agent, sessionKey, count: events.length }
+          metadata: {
+            action: "events",
+            agent: entry.agent,
+            sessionKey,
+            count: events.length,
+            summary: `${events.length} event(s) · ${entry.agent} · ${sessionKey}`
+          }
         };
       }
       case "cancel": {
         await this.cancelSession(entry.agent, sessionKey, cwd);
-        const result = { cancelled: true, agent: entry.agent, sessionKey, state: entry.state };
+        const result = { cancelled: true, agent: entry.agent, sessionKey, state: this.effectiveState(entry) };
         return {
           content: JSON.stringify(result),
-          metadata: { action: "cancel", agent: entry.agent, sessionKey }
+          metadata: {
+            action: "cancel",
+            agent: entry.agent,
+            sessionKey,
+            summary: `cancelled · ${entry.agent} · ${sessionKey}`
+          }
         };
       }
       case "set_mode": {
@@ -42545,10 +45333,16 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
         if (!entry.runtime.setMode)
           throw new Error("Selected runtime does not support setMode");
         await entry.runtime.setMode({ handle: entry.handle, mode: input.value });
+        entry.agentMode = input.value;
         const result = { updated: "mode", value: input.value, agent: entry.agent, sessionKey };
         return {
           content: JSON.stringify(result),
-          metadata: { action: "set_mode", agent: entry.agent, sessionKey }
+          metadata: {
+            action: "set_mode",
+            agent: entry.agent,
+            sessionKey,
+            summary: `mode=${input.value} · ${entry.agent} · ${sessionKey}`
+          }
         };
       }
       case "set_model": {
@@ -42557,10 +45351,16 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
         if (!entry.runtime.setModel)
           throw new Error("Selected runtime does not support setModel");
         await entry.runtime.setModel({ handle: entry.handle, model: input.value });
+        entry.model = input.value;
         const result = { updated: "model", value: input.value, agent: entry.agent, sessionKey };
         return {
           content: JSON.stringify(result),
-          metadata: { action: "set_model", agent: entry.agent, sessionKey }
+          metadata: {
+            action: "set_model",
+            agent: entry.agent,
+            sessionKey,
+            summary: `model=${input.value} · ${entry.agent} · ${sessionKey}`
+          }
         };
       }
       case "close": {
@@ -42568,14 +45368,18 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
         const result = { closed: true, agent: entry.agent, sessionKey };
         return {
           content: JSON.stringify(result),
-          metadata: { action: "close", agent: entry.agent, sessionKey }
+          metadata: {
+            action: "close",
+            agent: entry.agent,
+            sessionKey,
+            summary: `closed · ${entry.agent} · ${sessionKey}`
+          }
         };
       }
     }
   }
   async cancelSession(agent, sessionKey, cwd) {
-    const key = sessionMapKey(agent, cwd, sessionKey);
-    const entry = this.sessions.get(key);
+    const entry = this.findExistingEntry(agent, sessionKey, cwd);
     if (!entry)
       throw new Error(`No active session found for ${agent} · ${sessionKey}`);
     if (entry.activeTurn) {
@@ -42588,8 +45392,7 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
     entry.updatedAt = Date.now();
   }
   async closeSession(agent, sessionKey, cwd, discardRemote = false) {
-    const key = sessionMapKey(agent, cwd, sessionKey);
-    const entry = this.sessions.get(key);
+    const entry = this.findExistingEntry(agent, sessionKey, cwd);
     if (!entry)
       throw new Error(`No managed session found for ${agent} · ${sessionKey}`);
     await entry.runtime.close({
@@ -42611,10 +45414,7 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
       await new Promise((resolve) => this.server?.close(() => resolve()));
       this.server = null;
     }
-    await Promise.allSettled([
-      this.localRuntime.shutdown?.() ?? Promise.resolve(),
-      this.remoteRuntime.shutdown?.() ?? Promise.resolve()
-    ]);
+    await Promise.allSettled([...this.runtimesByCaps.values()].map((rt) => rt.shutdown?.() ?? Promise.resolve()));
   }
   resolveTargetForCall(agent, cwd) {
     const targets = this.listTargets(cwd);
@@ -42632,7 +45432,7 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
     return found;
   }
   requireExistingEntry(agent, sessionKey, cwd) {
-    const resolvedCwd = path76.resolve(cwd);
+    const resolvedCwd = path78.resolve(cwd);
     const persistent = this.sessions.get(sessionMapKey(agent, resolvedCwd, sessionKey));
     if (persistent)
       return persistent;
@@ -42650,6 +45450,32 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
       return latestRunning;
     throw new Error(`No managed session found for ${agent} · ${sessionKey} in ${resolvedCwd}. Start one with acp_delegate first.`);
   }
+  findExistingEntry(agent, sessionKey, cwd) {
+    const resolvedCwd = path78.resolve(cwd);
+    const exact = this.sessions.get(sessionMapKey(agent, resolvedCwd, sessionKey));
+    if (exact)
+      return exact;
+    let latestRunning;
+    let latestAny;
+    for (const candidate of this.sessions.values()) {
+      if (candidate.agent !== agent || candidate.sessionKey !== sessionKey || candidate.cwd !== resolvedCwd)
+        continue;
+      if (!latestAny || candidate.updatedAt > latestAny.updatedAt) {
+        latestAny = candidate;
+      }
+      if (candidate.activeTurn && (!latestRunning || candidate.updatedAt > latestRunning.updatedAt)) {
+        latestRunning = candidate;
+      }
+    }
+    return latestRunning ?? latestAny;
+  }
+  effectiveState(entry) {
+    if (entry.waiters.size > 0)
+      return "waiting";
+    if (entry.activeTurn)
+      return "running";
+    return entry.state;
+  }
   upsertEntry(target, runtime, handle, sessionKey, cwd, oneshotRequestId) {
     const key = sessionMapKey(target.id, cwd, sessionKey, oneshotRequestId);
     const existing = oneshotRequestId ? undefined : this.sessions.get(key);
@@ -42665,21 +45491,35 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
       cwd,
       target,
       runtime,
+      isOneshot: Boolean(oneshotRequestId),
       handle,
       state: "idle",
       updatedAt: Date.now(),
       nextCursor: 1,
       events: [],
+      waiters: new Map,
       activeTurn: null
     };
     this.sessions.set(key, created);
     return created;
   }
   pushBufferedEvent(entry, event) {
+    const now = Date.now();
+    const prev = entry.events.at(-1);
+    if (prev && (event.type === "text_delta" || event.type === "thought_delta") && prev.type === event.type) {
+      entry.events[entry.events.length - 1] = {
+        ...prev,
+        text: prev.text + event.text,
+        cursor: entry.nextCursor++,
+        timestamp: now
+      };
+      entry.updatedAt = now;
+      return;
+    }
     const record = {
       ...event,
       cursor: entry.nextCursor++,
-      timestamp: Date.now()
+      timestamp: now
     };
     entry.events.push(record);
     if (entry.events.length > EVENT_RING_MAX) {
@@ -42743,11 +45583,37 @@ _(ACP turn cancelled; stopReason: ${result.stopReason ?? "cancelled"})_` : `ACP 
     const description = entry.label ?? `${entry.agent} · ${entry.sessionKey}`;
     try {
       const { text, toolSummary, result } = await this.consumeTurn(entry, turn);
-      const body = result.status === "failed" ? `Error: ${result.error.message}` : formatTurnMarkdown(entry.target, entry.sessionKey, turn.requestId, text, toolSummary);
+      const durationMs = entry.startedAt ? Date.now() - entry.startedAt : undefined;
+      const savedOptions = entry.handle.acpxRecordId ? readSavedAcpxSessionOptions(entry.handle.acpxRecordId, {
+        sessionsDir: this.sessionsDir,
+        homeDir: this.host.homeDir
+      }) : undefined;
+      const model = entry.model ?? savedOptions?.currentModelId;
+      const mode = entry.agentMode ?? savedOptions?.currentAgentMode;
+      const effort = entry.effort ?? savedOptions?.currentThoughtLevel;
+      const stopReason = result.status === "failed" ? undefined : result.stopReason;
+      const body = result.status === "failed" ? `Error: ${result.error.message}` : formatTurnMarkdown(entry.target, entry.sessionKey, turn.requestId, text, toolSummary, {
+        durationMs,
+        savedOptions,
+        model,
+        agentMode: mode,
+        effort
+      });
+      const attrParts = [
+        `agent="${entry.agent}"`,
+        `sessionKey="${entry.sessionKey}"`,
+        `requestId="${turn.requestId}"`,
+        `status="${result.status}"`,
+        ...model ? [`model="${model}"`] : [],
+        ...mode ? [`mode="${mode}"`] : [],
+        ...effort ? [`effort="${effort}"`] : [],
+        ...stopReason ? [`stopReason="${stopReason}"`] : [],
+        ...savedOptions?.acpSessionId ? [`acpSessionId="${savedOptions.acpSessionId}"`] : []
+      ];
       await this.host.session.synthetic({
         sessionID: parentSessionID,
         description,
-        text: `<acp-result agent="${entry.agent}" sessionKey="${entry.sessionKey}" requestId="${turn.requestId}" status="${result.status}">
+        text: `<acp-result ${attrParts.join(" ")}>
 ${body}
 </acp-result>`,
         metadata: {
@@ -42755,7 +45621,14 @@ ${body}
           agent: entry.agent,
           sessionKey: entry.sessionKey,
           requestId: turn.requestId,
-          status: result.status
+          status: result.status,
+          ...model ? { model } : {},
+          ...mode ? { agentMode: mode } : {},
+          ...effort ? { effort } : {},
+          ...stopReason ? { stopReason } : {},
+          ...durationMs !== undefined ? { durationMs } : {},
+          ...savedOptions?.acpSessionId ? { acpSessionId: savedOptions.acpSessionId } : {},
+          ...savedOptions?.tokenUsage ? { tokenUsage: { ...savedOptions.tokenUsage } } : {}
         }
       });
     } catch (err) {
@@ -42793,28 +45666,39 @@ ${message}
       if (toolCall.toolCallId?.startsWith("interaction_") || signal.aborted) {
         return { outcome: "cancel" };
       }
-      const kind = request.inferredKind ?? toolCall.kind ?? "other";
       const title = toolCall.title ?? toolCall.toolCallId ?? "ACP tool call";
+      const waiterKey = `permission:${toolCall.toolCallId ?? randomUUID12()}`;
+      entry.waiters.set(waiterKey, {
+        kind: "permission",
+        id: toolCall.toolCallId ?? waiterKey,
+        title,
+        since: Date.now()
+      });
+      entry.updatedAt = Date.now();
       try {
-        await this.host.permission.assert({
-          action: "acp_tool",
-          resources: [`${agentId}:${kind}:${title}`],
-          save: [`${agentId}:${kind}`, `${agentId}:*`],
-          metadata: {
-            agent: agentId,
-            sessionKey,
-            kind,
-            title,
-            toolCallId: toolCall.toolCallId
-          },
-          sessionID: context.sessionID,
-          agent: context.agent,
-          source: {
-            type: "tool",
-            messageID: context.messageID,
-            id: context.id
-          }
+        const claims = buildPermissionClaims({
+          request,
+          targetId: agentId,
+          isRemote: entry.target.isRemote,
+          cwd: entry.cwd,
+          sessionKey,
+          homeDir: this.host.homeDir
         });
+        for (const claim of claims) {
+          await this.host.permission.assert({
+            action: claim.action,
+            resources: claim.resources,
+            save: claim.save,
+            metadata: claim.metadata,
+            sessionID: context.sessionID,
+            agent: context.agent,
+            source: {
+              type: "tool",
+              messageID: context.messageID,
+              id: context.id
+            }
+          });
+        }
         const allowOpt = request.raw.options.find((opt) => opt.kind === "allow_once") ?? request.raw.options.find((opt) => opt.kind === "allow_always");
         return allowOpt ? { outcome: "selected", optionId: allowOpt.optionId } : { outcome: "allow_once" };
       } catch (err) {
@@ -42824,27 +45708,57 @@ ${message}
           text: `Permission rejected for ${title}: ${message}`
         });
         return signal.aborted ? { outcome: "cancel" } : { outcome: "reject_once" };
+      } finally {
+        entry.waiters.delete(waiterKey);
+        entry.updatedAt = Date.now();
       }
     };
   }
-  createElicitationHandler(targetName, context) {
+  createElicitationHandler(entry, targetName, context) {
     return async (request, { signal }) => {
-      return runSessionElicitation(this.host.session.form, context.sessionID, targetName, request, signal);
+      const waiterKey = `form:${randomUUID12()}`;
+      const title = request.mode === "form" && typeof request.message === "string" && request.message.trim() ? request.message.trim() : `${targetName} input required`;
+      entry.waiters.set(waiterKey, {
+        kind: "form",
+        id: waiterKey,
+        title,
+        since: Date.now()
+      });
+      entry.updatedAt = Date.now();
+      try {
+        return await runSessionElicitation(this.host.session.form, context.sessionID, targetName, request, signal);
+      } finally {
+        entry.waiters.delete(waiterKey);
+        entry.updatedAt = Date.now();
+      }
     };
   }
   toSnapshot(entry) {
+    const saved = entry.handle.acpxRecordId ? readSavedAcpxSessionOptions(entry.handle.acpxRecordId, {
+      sessionsDir: this.sessionsDir,
+      homeDir: this.host.homeDir
+    }) : undefined;
+    const waitingOn = entry.waiters.size > 0 ? [...entry.waiters.values()] : undefined;
     return {
       id: entry.id,
       acpxRecordId: entry.handle.acpxRecordId,
+      acpSessionId: saved?.acpSessionId,
+      title: saved?.title ?? entry.label,
       agent: entry.agent,
       sessionKey: entry.sessionKey,
       cwd: entry.cwd,
       transport: entry.target.transport,
-      state: entry.state,
+      state: this.effectiveState(entry),
+      isOneshot: entry.isOneshot,
       requestId: entry.requestId,
       toolTitle: entry.toolTitle,
       lastText: entry.lastText,
       error: entry.error,
+      ...waitingOn ? { waitingOn } : {},
+      currentModelId: entry.model ?? saved?.currentModelId,
+      currentAgentMode: entry.agentMode ?? saved?.currentAgentMode,
+      currentThoughtLevel: entry.effort ?? saved?.currentThoughtLevel,
+      tokenUsage: saved?.tokenUsage,
       startedAt: entry.startedAt,
       updatedAt: entry.updatedAt,
       eventCount: entry.events.length,
@@ -42856,9 +45770,32 @@ ${message}
       res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ ok: false, error: "Unauthorized" }));
       return;
     }
-    const urlPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const urlPath = parsedUrl.pathname;
     if (req.method === "GET" && urlPath === "/status") {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(this.getStatusPayload()));
+      return;
+    }
+    if (req.method === "GET" && urlPath === "/events") {
+      const agent = parsedUrl.searchParams.get("agent") ?? "";
+      const sessionKey = parsedUrl.searchParams.get("sessionKey") ?? "default";
+      const cwd = parsedUrl.searchParams.get("cwd") ?? this.host.directory;
+      const cursor = Number(parsedUrl.searchParams.get("cursor") ?? "0");
+      const entry = this.findExistingEntry(agent, sessionKey, cwd);
+      if (!entry) {
+        res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ ok: false, error: "Session not found" }));
+        return;
+      }
+      const after = Number.isFinite(cursor) ? cursor : 0;
+      const events = entry.events.filter((ev) => ev.cursor > after);
+      const nextCursor = events.at(-1)?.cursor ?? entry.nextCursor - 1;
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        agent: entry.agent,
+        sessionKey: entry.sessionKey,
+        state: this.effectiveState(entry),
+        nextCursor: Math.max(0, nextCursor),
+        events
+      }));
       return;
     }
     if (req.method === "POST" && (urlPath === "/cancel" || urlPath === "/close")) {
@@ -42882,7 +45819,7 @@ ${message}
   }
 }
 function sessionMapKey(agent, cwd, sessionKey, oneshotRequestId) {
-  const base = `${agent}\x00${path76.resolve(cwd)}\x00${sessionKey}`;
+  const base = `${agent}\x00${path78.resolve(cwd)}\x00${sessionKey}`;
   return oneshotRequestId ? `${base}\x00oneshot\x00${oneshotRequestId}` : base;
 }
 function resolveEffortConfigOptionKey(configOptions) {
@@ -42914,7 +45851,15 @@ function mapRuntimeEvent(ev) {
       return { type: "error", text: ev.message };
   }
 }
-function formatTurnMarkdown(target, sessionKey, requestId, text, toolSummary) {
+function formatDelegateSummary(model, agentMode, effort, tail) {
+  return [model, agentMode, effort, tail].filter(Boolean).join(" · ");
+}
+function formatTokenCount(usage) {
+  if (!usage || typeof usage.totalTokens !== "number")
+    return;
+  return `${usage.totalTokens.toLocaleString("en-US")} tokens`;
+}
+function formatTurnMarkdown(target, sessionKey, requestId, text, toolSummary, meta = {}) {
   const parts = [];
   if (text.trim()) {
     parts.push(text.trim());
@@ -42924,7 +45869,7 @@ function formatTurnMarkdown(target, sessionKey, requestId, text, toolSummary) {
   if (toolSummary.length > 0) {
     const shown = toolSummary.slice(-8).map((line) => `- ${line}`);
     const omitted = toolSummary.length > 8 ? `
-- _(${toolSummary.length - 8} earlier tool calls)_` : "";
+- _(${toolSummary.length - 8} earlier tool calls — inspect via \`acp_session({ action: "messages", agent: "${target.id}", sessionKey: "${sessionKey}" })\`)_` : "";
     parts.push(`<details>
 <summary>ACP Tool Activity (${toolSummary.length})</summary>
 
@@ -42932,7 +45877,18 @@ ${shown.join(`
 `)}${omitted}
 </details>`);
   }
-  parts.push(`<!-- acp: agent=${target.id} sessionKey=${sessionKey} requestId=${requestId} -->`);
+  const commentFields = [
+    `agent=${target.id}`,
+    `sessionKey=${sessionKey}`,
+    `requestId=${requestId}`,
+    ...meta.model ? [`model=${meta.model}`] : [],
+    ...meta.agentMode ? [`mode=${meta.agentMode}`] : [],
+    ...meta.effort ? [`effort=${meta.effort}`] : [],
+    ...meta.durationMs !== undefined ? [`durationMs=${meta.durationMs}`] : [],
+    ...formatTokenCount(meta.savedOptions?.tokenUsage) ? [`tokens=${meta.savedOptions?.tokenUsage?.totalTokens}`] : [],
+    ...meta.savedOptions?.acpSessionId ? [`acpSessionId=${meta.savedOptions.acpSessionId}`] : []
+  ];
+  parts.push(`<!-- acp: ${commentFields.join(" ")} -->`);
   return parts.join(`
 
 `);
@@ -42957,10 +45913,10 @@ function readRequestJson(req) {
 
 // plugin/src/index.ts
 function resolveBridgeScriptPath() {
-  const here = path77.dirname(fileURLToPath5(import.meta.url));
+  const here = path79.dirname(fileURLToPath5(import.meta.url));
   const candidates = [
-    path77.resolve(here, "bridge.js"),
-    path77.resolve(here, "..", "dist", "bridge", "main.js")
+    path79.resolve(here, "bridge.js"),
+    path79.resolve(here, "..", "dist", "bridge", "main.js")
   ];
   return candidates.find((candidate) => existsSync4(candidate));
 }
@@ -42981,7 +45937,7 @@ function createAcpHarnessesPlugin(deps) {
       await ctx.tool.transform((tools) => {
         tools.add({
           name: "acp_delegate",
-          description: "Delegate a task to an external ACP agent harness (local stdio like claude, gemini, agy, opencode, or remote ws/http endpoints configured in ~/.config/openchamber-acpx/targets.json). Starts a fresh isolated oneshot session in the background by default and wakes this session via synthetic notification when done; pass sessionKey to reuse a persistent session across turns.",
+          description: "Delegate a task to an external ACP agent harness (local stdio like claude, gemini, agy, opencode, or remote ws/http endpoints configured in ~/.config/openchamber-acpx/targets.json). Similar to OpenCode subagent / session.send. Starts a fresh isolated oneshot session in the background by default and wakes this session via synthetic notification when done; pass sessionKey to reuse a persistent session across turns.",
           options: { codemode: false },
           input: {
             type: "object",
@@ -43042,7 +45998,7 @@ function createAcpHarnessesPlugin(deps) {
         });
         tools.add({
           name: "acp_session",
-          description: "Inspect, tail events from, control, cancel, or close ACP harness sessions managed by this plugin.",
+          description: "Inspect, read durable transcripts (messages), tail live mid-turn deltas (events), control, cancel, or close ACP harness sessions managed by this plugin.",
           options: { codemode: false },
           input: {
             type: "object",
@@ -43051,8 +46007,8 @@ function createAcpHarnessesPlugin(deps) {
             properties: {
               action: {
                 type: "string",
-                enum: ["list", "status", "events", "cancel", "set_mode", "set_model", "close"],
-                description: "Session control or inspection action."
+                enum: ["list", "status", "events", "messages", "cancel", "set_mode", "set_model", "close"],
+                description: 'Session control or inspection action (OpenCode equivalents: list=session.list, status=session.status, messages=session.messages, cancel=session.interrupt; close terminates like session/close rather than session.archive; events, set_mode, set_model are ACP-specific). Use "events" for live mid-turn deltas; use "messages" for durable persisted history.'
               },
               agent: {
                 type: "string",
@@ -43077,6 +46033,27 @@ function createAcpHarnessesPlugin(deps) {
               discardRemote: {
                 type: "boolean",
                 description: 'For action="close": request remote ACP session discard if supported.'
+              },
+              role: {
+                type: "string",
+                enum: ["all", "user", "assistant"],
+                description: 'For action="messages": filter messages by role (defaults to "all").'
+              },
+              limit: {
+                type: "number",
+                description: 'For action="messages": maximum number of trailing messages to return (defaults to 10).'
+              },
+              last: {
+                type: "boolean",
+                description: 'For action="messages": return only the last matching message.'
+              },
+              includeTools: {
+                type: "boolean",
+                description: 'For action="messages": include tool_use parts (defaults to true).'
+              },
+              includeThinking: {
+                type: "boolean",
+                description: 'For action="messages": include thinking parts (defaults to false).'
               }
             }
           },
@@ -43095,23 +46072,15 @@ function createAcpHarnessesPlugin(deps) {
       await ctx.session.hook("context", injectTargetsContext);
       await ctx.session.hook("compaction", injectTargetsContext);
       await ctx.session.hook("generate", injectTargetsContext);
-      try {
-        await ctx.session.hook("experimental.idle", async (event) => {
-          if (!Array.isArray(event.background))
-            return;
-          for (const item of manager.activeBackgroundDescriptions()) {
-            event.background.push(item);
-          }
-        });
-      } catch {}
       return async () => {
         await manager.shutdown();
       };
     }
   };
 }
-var src_default = createAcpHarnessesPlugin();
+var plugin = createAcpHarnessesPlugin();
+var index_default = plugin;
 export {
   createAcpHarnessesPlugin,
-  src_default as default
+  index_default as default
 };

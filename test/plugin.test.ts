@@ -217,25 +217,27 @@ describe('AcpHarnessManager & OpenCode plugin integration', () => {
     const registeredTools = new Map<string, { description: string; execute: (input: Record<string, unknown>, ctx: any) => Promise<any> }>();
     const sessionHooks = new Map<string, (ev: any) => Promise<void> | void>();
 
-    const mockCtx: RawOpenCodePluginContext = {
+    const mockCtx = {
       location: { directory: root },
       permission: { assert: async () => {} },
       session: {
         synthetic: async () => {},
-        hook: async (name, cb) => {
+        hook: async (name: string, cb: (ev: any) => Promise<void> | void) => {
           sessionHooks.set(name, cb);
+          return { dispose: async () => {} };
         },
       },
       tool: {
-        transform: async (fn) => {
+        transform: async (fn: (editor: { add: (tool: any) => void }) => void) => {
           fn({
             add(tool) {
               registeredTools.set(tool.name, tool);
             },
           });
+          return { dispose: async () => {} };
         },
       },
-    };
+    } as unknown as RawOpenCodePluginContext;
 
     const plugin = createAcpHarnessesPlugin({ managerFactory: () => manager });
     const cleanup = await plugin.setup(mockCtx);
@@ -543,7 +545,7 @@ describe('AcpHarnessManager & OpenCode plugin integration', () => {
     writeFileSync(
       path.join(sessionsDir, `${encodeURIComponent('rec-effort-check')}.json`),
       JSON.stringify({
-        acpxRecordId: 'rec-effort-check',
+        acpx_record_id: 'rec-effort-check',
         acpx: {
           current_model_id: 'gemini-4-carbon',
           config_options: [
@@ -600,6 +602,243 @@ describe('AcpHarnessManager & OpenCode plugin integration', () => {
         key: 'thought_level',
         value: 'high',
       });
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test('tracks waiting/waitingOn during pending permission, coalesces text deltas, and serves acp_session messages', async () => {
+    const root = makeTempDir();
+    const sessionsDir = path.join(root, 'sessions');
+    const targetsFile = path.join(root, 'targets.json');
+    const fakeBridge = path.join(root, 'bridge.js');
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(fakeBridge, '// fake\n', 'utf8');
+    writeFileSync(
+      targetsFile,
+      JSON.stringify({ targets: { 'remote-ws': { transport: 'ws', url: 'wss://example.com/acp' } } }),
+      'utf8',
+    );
+    writeFileSync(
+      path.join(sessionsDir, `${encodeURIComponent('rec-wait')}.json`),
+      JSON.stringify({
+        schema: 'acpx.session.v1',
+        acpx_record_id: 'rec-wait',
+        agent_command: 'agy acp',
+        cwd: root,
+        name: 'wait',
+        messages: [
+          { User: { id: 'u1', content: [{ Text: 'run check' }] } },
+          { Agent: { id: 'a1', content: [{ Text: 'Hello world' }] } },
+        ],
+      }),
+      'utf8',
+    );
+
+    let releasePermission!: () => void;
+    let permObservedState: string | undefined;
+    let permObservedWaitingOn: unknown;
+
+    const factory: RuntimeFactory = () => ({
+      async ensureSession(input) {
+        return {
+          sessionKey: input.sessionKey,
+          backend: 'acpx',
+          runtimeSessionName: 'rt-wait',
+          acpxRecordId: 'rec-wait',
+          cwd: input.cwd,
+        };
+      },
+      startTurn(input) {
+        let settle!: (res: AcpRuntimeTurnResult) => void;
+        const result = new Promise<AcpRuntimeTurnResult>((res) => {
+          settle = res;
+        });
+        async function* stream(): AsyncIterable<AcpRuntimeEvent> {
+          yield { type: 'text_delta', text: 'Hello ' };
+          yield { type: 'text_delta', text: 'world' };
+          await input.onPermissionRequest?.(
+            {
+              sessionId: 'acp-wait',
+              inferredKind: 'edit',
+              raw: {
+                sessionId: 'acp-wait',
+                toolCall: { toolCallId: 'tc-wait-1', title: 'Edit src/main.ts', kind: 'edit' },
+                options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
+              },
+            },
+            { signal: new AbortController().signal },
+          );
+          yield { type: 'text_delta', text: 'done.' };
+          settle({ status: 'completed', stopReason: 'end_turn' });
+        }
+        return {
+          requestId: input.requestId,
+          promptStarted: Promise.resolve(),
+          events: stream(),
+          result,
+          async cancel() {},
+          async closeStream() {},
+        };
+      },
+      async getStatus() {
+        return { acpxRecordId: 'rec-wait', summary: 'ok' };
+      },
+      async cancel() {},
+      async close() {},
+      async shutdown() {},
+    });
+
+    const manager = new AcpHarnessManager(
+      {
+        directory: root,
+        bridgeScriptPath: fakeBridge,
+        targetsFilePath: targetsFile,
+        sessionsDir,
+        liveRegistryDir: path.join(root, 'live'),
+        permission: {
+          assert: async () => {
+            await new Promise<void>((resolve) => {
+              releasePermission = resolve;
+            });
+          },
+        },
+        session: { synthetic: async () => {} },
+      },
+      { runtimeFactory: factory },
+    );
+
+    try {
+      const turnPromise = manager.delegate(
+        { agent: 'remote-ws', sessionKey: 'wait', prompt: 'run check', background: false },
+        {
+          sessionID: 'ses_p',
+          agent: 'orchestrator',
+          messageID: 'm1',
+          id: 'c1',
+          signal: new AbortController().signal,
+          progress: async () => {},
+        },
+      );
+
+      await new Promise((r) => setTimeout(r, 30));
+      const statusMid = await manager.sessionAction({ action: 'status', agent: 'remote-ws', sessionKey: 'wait' });
+      const parsedMid = JSON.parse(statusMid.content) as {
+        snapshot: { state: string; waitingOn?: Array<{ kind: string; title: string }> };
+      };
+      permObservedState = parsedMid.snapshot.state;
+      permObservedWaitingOn = parsedMid.snapshot.waitingOn;
+      const eventsMidRes = await manager.sessionAction({ action: 'events', agent: 'remote-ws', sessionKey: 'wait' });
+      const eventsMidPayload = JSON.parse(eventsMidRes.content) as {
+        nextCursor: number;
+        events: Array<{ type: string; text: string; cursor: number }>;
+      };
+      expect(eventsMidPayload.events.find((e) => e.type === 'text_delta')?.text).toBe('Hello world');
+      const midCursor = eventsMidPayload.nextCursor;
+
+      releasePermission();
+      await turnPromise;
+
+      expect(permObservedState).toBe('waiting');
+      expect((permObservedWaitingOn as Array<{ title: string }>)?.[0]?.title).toBe('Edit src/main.ts');
+
+      const eventsAfterRes = await manager.sessionAction({
+        action: 'events',
+        agent: 'remote-ws',
+        sessionKey: 'wait',
+        cursor: midCursor,
+      });
+      const eventsAfterPayload = JSON.parse(eventsAfterRes.content) as {
+        events: Array<{ type: string; text: string; cursor: number }>;
+      };
+      // Coalesced text_delta must advance cursor so pollers filtering `cursor > midCursor` observe updates.
+      const coalescedAfter = eventsAfterPayload.events.find((e) => e.type === 'text_delta');
+      expect(coalescedAfter?.text).toBe('Hello worlddone.');
+      expect(coalescedAfter?.cursor).toBeGreaterThan(midCursor);
+
+      const eventsRes = await manager.sessionAction({ action: 'events', agent: 'remote-ws', sessionKey: 'wait' });
+      const eventsPayload = JSON.parse(eventsRes.content) as { events: Array<{ type: string; text: string }> };
+      const textEvents = eventsPayload.events.filter((e) => e.type === 'text_delta');
+      // Adjacent "Hello " + "world" + "done." deltas still occupy a single ring slot.
+      expect(textEvents.length).toBe(1);
+      expect(textEvents[0]?.text).toBe('Hello worlddone.');
+
+      const msgRes = await manager.sessionAction({
+        action: 'messages',
+        agent: 'remote-ws',
+        sessionKey: 'wait',
+        last: true,
+      });
+      const msgPayload = JSON.parse(msgRes.content) as { totalMessages: number; messages: Array<{ id?: string }> };
+      expect(msgPayload.totalMessages).toBe(2);
+      expect(msgPayload.messages[0]?.id).toBe('a1');
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test('cancels running oneshot via findExistingEntry and honors per-target fs/terminal on local stdio targets', async () => {
+    const root = makeTempDir();
+    const sessionsDir = path.join(root, 'sessions');
+    const targetsFile = path.join(root, 'targets.json');
+    const fakeBin = path.join(root, 'fake-acp.js');
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(fakeBin, '#!/usr/bin/env node\n', { encoding: 'utf8', mode: 0o755 });
+    writeFileSync(
+      targetsFile,
+      JSON.stringify({
+        targets: {
+          'sandboxed-local': {
+            transport: 'stdio',
+            command: [fakeBin],
+            fs: false,
+            terminal: false,
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const controlled = createControlledRuntime({});
+    const observedCaps: Array<{ fs: boolean; terminal: boolean }> = [];
+    const manager = new AcpHarnessManager(
+      {
+        directory: root,
+        targetsFilePath: targetsFile,
+        sessionsDir,
+        liveRegistryDir: path.join(root, 'live'),
+        permission: { assert: async () => {} },
+        session: { synthetic: async () => {} },
+      },
+      {
+        runtimeFactory: (opts) => {
+          observedCaps.push({ fs: opts.fs, terminal: opts.terminal });
+          return controlled.factory(opts);
+        },
+      },
+    );
+
+    try {
+      const started = await manager.delegate(
+        { agent: 'sandboxed-local', prompt: 'wait-for-cancel', background: true },
+        {
+          sessionID: 'ses_p',
+          agent: 'orchestrator',
+          messageID: 'm1',
+          id: 'c1',
+          signal: new AbortController().signal,
+          progress: async () => {},
+        },
+      );
+      const oneshotKey = String(started.metadata.sessionKey);
+      expect(oneshotKey).toStartWith('oneshot-');
+      expect(observedCaps).toEqual([{ fs: false, terminal: false }]);
+
+      await new Promise((r) => setTimeout(r, 30));
+      await manager.cancelSession('sandboxed-local', oneshotKey, root);
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(controlled.calls.some((c) => c.method === 'turn.cancel')).toBe(true);
     } finally {
       await manager.shutdown();
     }
